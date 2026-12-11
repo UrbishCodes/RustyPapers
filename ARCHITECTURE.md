@@ -1,95 +1,91 @@
 # PDF Viewer — Architecture
 
+Regenerated 2026-12-11 (v0.28.0, GLM redesign). Decision history:
+DECISIONS.md (ADR-001..052).
+
 ## Stack
-- **Language:** Rust (edition 2021), rustc 1.100 on the ASUS.
-- **GUI:** `eframe` 0.38 / `egui` 0.38 — immediate-mode, native Wayland + X11,
-  single binary, fast startup. Default renderer wgpu (Vulkan; Intel ICDs
-  present on the ASUS). Fallback if wgpu fails at runtime: `glow` feature.
-- **PDF rendering:** system **Poppler** (libpoppler-glib 26.11, already
-  installed — the same engine Okular uses, so crispness equals Okular by
-  construction) via a small hand-written FFI module (`src/pdf.rs`, ~150 lines)
-  over the stable C API. See DECISIONS.md for why no poppler-rs crate.
-- **Rasterisation:** `cairo-rs` 0.22 — Poppler renders into a Cairo image
-  surface at `zoom × device_pixel_ratio` DPI; pixels are converted BGRA→RGBA
-  for egui textures.
-- **File dialog:** `rfd` 0.18 (native dialog). Fallback if it misbehaves on
-  GNOME: drag-and-drop + CLI args already work without it.
-- **Persistence:** `serde` + `serde_json` — bookmarks file only.
-- **Paths:** `directories` 6 — XDG data dir for bookmarks + instance socket.
+- **Language:** Rust, edition 2021.
+- **GUI:** `eframe` 0.38 / `egui` 0.38 with the **glow** renderer
+  (OpenGL; the wgpu feature is not enabled — earlier docs claiming
+  wgpu were wrong). Native Wayland + X11, single binary.
+- **PDF:** system **Poppler** (`libpoppler-glib`, the same engine
+  family as Okular) via hand-written FFI in `src/pdf.rs`
+  (~2,100 lines: open, pages, render, text, search, outline,
+  links, metadata). No poppler-rs crate (ADR-001).
+- **Rasterisation:** `cairo-rs` 0.22 — Poppler renders into a Cairo
+  image surface at `zoom × device_pixel_ratio` DPI; pixels convert
+  BGRA→RGBA for egui textures. Dark mode inverts luminance only.
+- **File dialog:** `rfd` 0.18. **Persistence:** `serde` +
+  `serde_json`. **Paths:** `directories` 6 (XDG data/runtime dirs).
 
 ## App flow
 ```
-CLI arg / Open button / drag-drop / single-instance handoff
+CLI arg / Open / drag-drop / single-instance handoff
         → App::open_pdf(path)
-        → PdfDoc::open (FFI) → page count, page sizes
-        → Tab { doc, page, zoom, search state, thumb cache, render cache }
-        → egui frame: tab strip | toolbar | thumbnail rail | page canvas | status bar
-        (+ bottom nav pill over the canvas, ADR-034; + per-doc find-results panel, ADR-036)
+        → PdfDoc::open (FFI) → page count, page sizes, outline
+        → Tab { doc, page, zoom, search, caches, annotations }
+        → egui frame, single chrome (ADR-047):
+          tab strip 36 | toolbar 40 (7 controls) |
+          icon rail 44 + side panel 240 | canvas |
+          results drawer 320 (right, when searching) |
+          status strip 28 (sole page/zoom readout)
 ```
 
 ## Folder structure
 ```
 pdf-viewer/
-  Cargo.toml            # minimal deps, each justified in DEPENDENCIES.md
-  Cargo.lock            # committed
+  Cargo.toml            # minimal deps, justified in DEPENDENCIES.md
   src/
-    main.rs             # CLI args, single-instance check, eframe entry
-    pdf.rs              # Poppler FFI: open, pages, render, find_text
-    app.rs              # egui App: tabs, toolbar, search, bookmarks, thumbs
-    store.rs            # bookmarks JSON load/save
+    main.rs             # CLI args, single-instance, eframe entry
+    lib.rs              # module map
+    app.rs              # egui App: chrome, tabs, drawer, palette,
+                        #   settings, keyboard, self-test driver
+    pdf.rs              # Poppler FFI (only unsafe in the crate)
+    render.rs           # render worker thread + texture caches
+    session.rs          # session state + migration of old formats
+    store.rs            # bookmarks JSON
+    annotations.rs      # highlights/underlines/notes sidecars
+    jsonfile.rs         # atomic JSON write/load with .bak (ADR-045)
+    pathkey.rs          # byte-exact path identity keys (ADR-046)
     single.rs           # Unix-socket single-instance handoff
   tests/
-    render_test.rs      # headless: render page → PNG, assert size/non-blank
-  docs/                 # screenshots + crispness comparison
-  PRD.md ARCHITECTURE.md DESIGN.md PRODUCT.md RULES.md TASKS.md
-  DECISIONS.md TEST_PLAN.md DEPENDENCIES.md MEMORY.md README.md
+    render_test.rs          # headless render assertions
+    single_instance_test.rs # socket handoff round-trip
+  scripts/              # GUI self-test drivers (Dell), build helpers
+  *.md                  # PRD, DESIGN, PRODUCT, DECISIONS, TEST_PLAN,
+                        #   TASKS, MEMORY, README, DEPENDENCIES, RULES
 ```
 
-## Architectural rules
-- One window, always. Second launch hands its path to the first via socket.
-- Rendering is synchronous on page/zoom change; cache up to 8 page renders
-  (LRU) keyed by (doc, page, zoom). Thumbnails render lazily, only for the
-  visible range (+10 around), cached per doc.
-- No rendering on the UI thread for thumbnails outside the visible range.
-- Poppler `PopplerDocument`/`PopplerPage` are `Send` only behind a Mutex —
-  keep all Poppler calls on the main thread in v1 (no worker threads touching
-  Poppler). Simplicity over parallelism for v1. Global search (v2) scans
-  incrementally on the main thread (4 pages/frame) for the same reason —
-  never a background thread touching Poppler.
-- Bookmarks keyed by canonical file path; file content is never copied.
-- `unsafe` lives only in `src/pdf.rs` (FFI) — nowhere else.
+## Rendering and caches
+- Page renders run on a **worker thread** (`render.rs`) that opens
+  its own Poppler `Document`; only RGBA buffers cross the channel.
+  Requests carry an epoch; stale results (zoom/jump/rotation/dark
+  changed since) are dropped. Worker failure falls back to
+  synchronous rendering — the viewer never hangs on the worker.
+- Texture caches are **byte-budgeted** (GLM F2): a 384 MiB total
+  budget, LRU capacity derived from entry size (floored at 8), a
+  separate thumbnail LRU per tab. Thumbnails render lazily for the
+  visible range.
+- Text, search, selection, and outline stay synchronous on the
+  main thread's own `Document`. Global search scans incrementally
+  (pages per frame), never on a background Poppler thread.
+
+## Persistence
+- Session, bookmarks, and annotation sidecars are JSON written
+  **atomically** (temp file + fsync + rename, previous copy kept
+  as `.bak`; load falls back to `.bak`) — ADR-045.
+- Documents are keyed by **byte-exact canonical path** (ADR-046);
+  file content is never copied and PDFs are never modified.
+- Old formats load and migrate: pre-v28 `chrome_mode` is ignored,
+  `dark_mode` migrates to the theme, panel width clamps to
+  180-320. The deleted thumbnail-density keys
+  (`thumbnail_density`, `rail_density`, ADR-056) are ignored on
+  load and absent from the next save.
+
+## Rules
+- One window, always. A second launch hands its path to the first
+  via a 0600 Unix socket in the runtime dir (no `/tmp` fallback).
+- `unsafe` lives only in `src/pdf.rs`.
 - No network access, no telemetry, no bundled assets.
-
-## v2 additions (ADR-009)
-- **Global search:** `GlobalSearchState` on the app (query, committed
-  query, `Vec<GlobalResult>`, current index, scanning flag, per-tab
-  cursors, totals, 500-result cap). `global_scan_step()` runs once per
-  frame, 4 pages per tab per frame, reusing each tab's `run_search()` so
-  per-doc highlights/counts come free. Snippets from `Page::text()` only
-  for hit pages. Right panel (`Panel::right("global_results")`) groups
-  results by document in tab order.
-- **Viewport geometry:** the canvas stores per-tab `ViewportGeom` (page
-  rects in content coords + visible y-range) each frame; the left rail
-  reads the previous frame's geometry and draws the translucent pine
-  overlay over the visible fraction of each thumbnail.
-- **Animation:** zoom target eased with
-  `Context::animate_value_with_time(id, target, 0.15s)`; scroll/jump
-  easing is egui's built-in `ScrollArea::animated` (default). Pre-render
-  margin 1800pt (≈ 2 pages each side); pixel snap gated on velocity <
-  0.05 AND no wheel delta AND no programmatic scroll in flight.
-
-## v2.1 additions (ADR-010)
-- **Wheel acceleration:** per-tab `ScrollGain` (energy 0..=1 + last gain);
-  each frame the canvas reads the raw wheel events (`InputState.raw.events`,
-  `Event::MouseWheel`, normalised to notches) and steps the gain, then
-  scales `InputState.smooth_scroll_delta` via `input_mut` before the
-  canvas `ScrollArea` consumes it — only while the pointer is over the
-  canvas. egui's own wheel physics, animations and snap gate are untouched.
-- **Autoscroll:** per-tab `Autoscroll { anchor }` + `autoscroll_vel` +
-  `scroll_offset` (synced from the area state each frame); the offset is
-  fed back via `scroll_offset` while active. `goto_page` clears it; Esc
-  exits it first; starting it cancels any programmatic scroll animation.
-  Indicator drawn with the panel painter (circle + up/down triangles).
-- **Pre-render margin:** asymmetric in the direction of travel (previous
-  frame's egui velocity): 2600pt ahead / 900pt behind while scrolling
-  fast, 1800pt each side at rest.
+- Canvas is never occluded: panels and the drawer push it; only
+  prompts, toasts, and the selection popover float (ADR-047).

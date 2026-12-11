@@ -14,33 +14,52 @@ at once.
 ## Features
 
 - **Tabs in one window** — single-instance: opening another PDF
-  hands it to the running window as a new tab. Tab width caps,
-  overflow menu, middle-click close, drag-reorder, reopen closed
-  tab (`Ctrl+Shift+T`), session restore.
-- **Split view** — two documents side by side, each pane with its
-  own zoom, fit mode, and scroll. Per-pane filename chip and
-  focus ring; `Alt`-click a tab to load it into the other pane.
-- **Global search** — `Ctrl+Shift+F` searches every open PDF at
-  once, grouped by document. Per-document find (`Ctrl+F`) has a
-  per-page grouped results panel ("Matching pages N").
-- **Two chrome modes, your choice** — a floating bottom pill
-  (page / zoom / rotate) or pane headers + status bar. Switch in
-  Settings; the choice persists. Exactly one page/zoom readout
-  per mode.
+  hands it to the running window as a new tab. Tab width caps
+  (180), overflow menu, middle-click close, drag-reorder, reopen
+  closed tab (`Ctrl+Shift+T`), session restore.
+- **Single calm chrome** — a 7-control toolbar (Open, Find,
+  Bookmark, Fit, Dark, Split, menu), icon rail + side panel
+  (thumbnails, outline, notes, bookmarks), and a status strip
+  that is the only page/zoom readout.
+- **Split view** — two documents side by side (`Ctrl+\`), each
+  pane with its own zoom, fit mode, and scroll; the focused
+  pane carries an accent ring (no title header — tabs already
+  name each PDF).
+- **Floating find bar** — `Ctrl+F` / `/` searches the active
+  document from a compact browser-style bar at the bottom of
+  the window that never shifts the layout (split panes stay
+  put, pane clicks never dismiss it). Search is **live** as
+  you type; `Enter` jumps to the next match, `Shift+Enter`
+  to the previous. Options carries **All documents**
+  (`Ctrl+Shift+F`), Match case, and Show results panel; in
+  All-documents mode the count always names and reflects the
+  active document, following pane/tab focus. The expanded panel
+  groups results by page or by document; in split view the
+  inactive PDF collapses to a clickable strip.
 - **Annotations** — highlights (6 colours), underlines, notes,
-  bookmarks; selection popover; undo/redo (`Ctrl+Z` /
-  `Ctrl+Shift+Z`); export annotations to Markdown. Stored as
-  sidecar JSON next to your documents' identity, never modifying
-  the PDF.
-- **Reading comfort** — continuous scrolling with lazy rendering,
-  scroll acceleration, middle-click autoscroll, thumbnail rail
-  (resizable, collapsible to an icon rail, density slider),
-  outline/TOC with auto-sync, dark mode, fullscreen, rotate,
-  password prompt for encrypted PDFs, internal links with
-  back-navigation.
-- **Keyboard-first** — `V`/`H` Select/Highlight tools, `[`/`]`
-  page keys, `Ctrl+G` go-to page, `Ctrl+D` bookmark, `Ctrl+/`
-  shortcut list, and more.
+  bookmarks; selection popover, `H` highlight / `N` note /
+  `Alt`+drag highlight; undo/redo; export notes to Markdown.
+  Stored as sidecar JSON, never modifying the PDF; all state
+  writes are atomic with a `.bak` fallback.
+- **Bottom scrub bar** — drag the thumb on the row above the
+  status strip to scrub from the first page to the last, with
+  a `Page N / M` label naming the target while you drag; in
+  split view it targets the focused pane.
+- **Reading comfort** — fit-width fills the pane edge-to-edge;
+  the dark theme is lifted off-black greys and dark-mode pages
+  are simply reversed with grey — mid-grey page, white text,
+  figures keep their hue without glowing. Zoom anchors at your reading
+  position
+  (toolbar, keyboard, and fit changes keep the same content
+  centred; Ctrl+wheel zooms at the cursor), continuous scrolling
+  with lazy rendering,
+  scroll acceleration, middle-click autoscroll, outline auto-sync,
+  theme Light/Dark/Auto, fullscreen, rotate, password prompt,
+  internal links with back-navigation, scanned-PDF banner.
+- **Keyboard-first** — `Ctrl+K` command palette (pages, tabs,
+  outline, recents), `w`/`p` fit width/page, `R` rotate, `[`/`]`
+  page keys, `Ctrl+G` go-to, `Ctrl+,` Settings, `Ctrl+/` shortcut
+  list generated from the one binding table.
 
 ## Build & run
 
@@ -58,13 +77,14 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 ## Testing
 
-- `cargo test --release` — 179 unit tests + 17 render tests
-  (render output compared against `pdftoppm`).
+- `cargo test --release` — 228 unit tests + 4 binary tests + 17
+  render tests + 1 single-instance handoff test.
 - A scripted GUI self-test driver is built into the app
   (env-gated: `PDFVIEWER_SELFTEST=1`). It injects real keystrokes
-  and drags and asserts 178 steps across search, split view,
-  annotations, chrome modes, and more — see
-  `scripts/gui-test-v27-dell.sh` and `TEST_PLAN.md`.
+  and drags and asserts steps 0-187 across search, split view,
+  annotations, the floating find bar, zoom anchoring, the
+  scrub bar, and more — see `scripts/gui-test-v31-dell.sh`
+  and `TEST_PLAN.md`.
   `PDFVIEWER_SELFTEST_DELAY_MS=500` paces the steps so a human
   can watch the run.
 
@@ -72,7 +92,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 Design and decision history live in the repo: `PRD.md`,
 `ARCHITECTURE.md`, `DESIGN.md`, `PRODUCT.md`, `DECISIONS.md`
-(44 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
+(57 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
 
 ## Status
 

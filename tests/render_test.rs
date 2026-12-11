@@ -268,7 +268,7 @@ fn worker_render_matches_main_thread() {
             .render(scale, 0)
             .expect("main-thread render");
         let key = (scale * 32.0).round() as u32;
-        let outcome = worker.request(page, scale, key, 0, false);
+        let outcome = worker.request(page, scale, key, 0, false, false);
         assert!(
             matches!(outcome, RequestOutcome::Sent),
             "worker request not sent: {outcome:?}"
@@ -384,7 +384,7 @@ fn worker_rotated_render_matches_main_thread() {
         .expect("main-thread rotated render");
     let mut worker = RenderWorker::spawn(path.clone(), 1001, None);
     let key = (scale * 32.0).round() as u32;
-    let outcome = worker.request(0, scale, key, 1, false);
+    let outcome = worker.request(0, scale, key, 1, false, false);
     assert!(
         matches!(outcome, RequestOutcome::Sent),
         "worker rotated request not sent: {outcome:?}"
@@ -442,7 +442,7 @@ fn worker_dark_render_matches_inverted_main_thread() {
             .expect("main-thread render");
         invert_luminance_rgba(&mut main_img.rgba);
         let key = (scale * 32.0).round() as u32;
-        let outcome = worker.request(page, scale, key, 0, true);
+        let outcome = worker.request(page, scale, key, 0, true, false);
         assert!(
             matches!(outcome, RequestOutcome::Sent),
             "worker dark request not sent: {outcome:?}"
@@ -533,16 +533,21 @@ fn dark_inversion_on_real_page_flips_luminance_and_keeps_hue() {
             img.width,
             img.height
         );
+        // L18: bands derived from the page itself — a light page
+        // (the usual case) must invert to a dark one; any page must
+        // at least darken. No fixed lightness assumed of the doc.
         assert!(
-            light_mean > 180.0,
-            "page {} is not a light page (mean {light_mean:.1})",
+            dark_mean < light_mean,
+            "page {} did not darken (light {light_mean:.1} -> dark {dark_mean:.1})",
             page + 1
         );
-        assert!(
-            dark_mean < 100.0,
-            "page {} did not darken (mean {dark_mean:.1})",
-            page + 1
-        );
+        if light_mean > 180.0 {
+            assert!(
+                dark_mean < 100.0,
+                "light page {} did not invert dark (mean {dark_mean:.1})",
+                page + 1
+            );
+        }
         // Hue: the first saturated pixel on this page, before/after.
         let hue_of = |p: &[u8]| -> f32 {
             let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
@@ -631,7 +636,7 @@ fn worker_opens_protected_pdf_with_password() {
     let mut worker = RenderWorker::spawn(path.clone(), 1003, Some(pw));
     let key = (scale * 32.0).round() as u32;
     assert_eq!(
-        worker.request(0, scale, key, 0, false),
+        worker.request(0, scale, key, 0, false, false),
         RequestOutcome::Sent,
         "worker (with password) request not sent"
     );
@@ -731,6 +736,20 @@ fn text_layout_matches_text_probe() {
     assert!(checked > 0, "no page with text found in test PDF");
 }
 
+/// L18: derive the probe word from the document itself (the first
+/// alphabetic word of 5+ letters on the page that find_text actually
+/// locates) instead of hardcoding one personal PDF's "Compiler" —
+/// any PDFVIEWER_TEST_PDF with text now works.
+fn derive_probe_word(page: &pdfviewer::pdf::Page, text: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    for word in text.split(|c: char| !c.is_alphabetic()) {
+        if word.len() >= 5 && seen.insert(word.to_lowercase()) && !page.find(word).is_empty() {
+            return word.to_string();
+        }
+    }
+    panic!("no findable 5+ letter word on the probe page");
+}
+
 #[test]
 fn text_layout_order_probe() {
     let Some(path) = test_pdf() else {
@@ -741,15 +760,16 @@ fn text_layout_order_probe() {
     let page = doc.page(0).expect("page 1");
     let text = page.text();
     let layout = page.text_layout().expect("layout");
-    // Where does the TEXT say "Compiler" is, and what rects do those
-    // char indices carry?
-    let idx = text.find("Compiler").expect("word in text");
-    eprintln!("[probe] text.find Compiler at char {idx}");
+    // Where does the TEXT say the probe word is, and what rects do
+    // those char indices carry? (L18: word derived from the doc.)
+    let word = derive_probe_word(&page, &text);
+    let idx = text.find(&word).expect("word in text");
+    eprintln!("[probe] text.find {word:?} at char {idx}");
     for (i, r) in layout.iter().enumerate().skip(idx).take(8) {
         eprintln!("[probe] text char {i} {:?} rect {r:?}", text.chars().nth(i));
     }
-    // Where does find_text say "Compiler" is?
-    let hits = page.find("Compiler");
+    // Where does find_text say the probe word is?
+    let hits = page.find(&word);
     eprintln!("[probe] find() hits: {hits:?}");
     // What do the layout rects at the first hit rect spell?
     if let Some(h) = hits.first() {
@@ -772,11 +792,10 @@ fn text_layout_order_probe() {
             // text_layout (flipped to bottom-left in pdf.rs) must agree.
             // Pre-flip this spelled "mismatch)\n" — the layout rects came
             // back top-left, so the find rect enclosed the wrong line.
-            // Case-insensitive: find() is case-insensitive and the first
-            // hit here is lowercase "compiler".
+            // Case-insensitive: find() is case-insensitive.
             assert!(
-                s.to_lowercase().contains("compiler"),
-                "first find rect encloses {s:?}, expected it to spell compiler"
+                s.to_lowercase().contains(&word.to_lowercase()),
+                "first find rect encloses {s:?}, expected it to spell {word:?}"
             );
         }
         // Is the layout in reading order? Sort indices by (top first,
@@ -862,7 +881,8 @@ fn annotation_highlight_rects_match_find() {
     // exactly that way). The layout chars whose centres fall inside
     // the first find hit must spell the word, and `rects_for_range`
     // over their span must reproduce exactly those rects.
-    let hit = page.find("Compiler").into_iter().next().expect("find hit");
+    let word = derive_probe_word(&page, &text);
+    let hit = page.find(&word).into_iter().next().expect("find hit");
     let mut inside: Vec<usize> = layout
         .iter()
         .enumerate()
@@ -881,8 +901,8 @@ fn annotation_highlight_rects_match_find() {
     let (lo, hi) = (*inside.first().unwrap(), *inside.last().unwrap());
     let spelled: String = text.chars().skip(lo).take(hi - lo + 1).collect();
     assert!(
-        spelled.to_lowercase().contains("compiler"),
-        "find rect encloses {spelled:?}, expected it to spell compiler"
+        spelled.to_lowercase().contains(&word.to_lowercase()),
+        "find rect encloses {spelled:?}, expected it to spell {word:?}"
     );
     let rects = rects_for_range(&layout, lo, hi + 1);
     assert_eq!(
@@ -940,10 +960,10 @@ fn laplacian_variance(rgba: &[u8], w: usize, h: usize) -> f64 {
 /// Metadata probe (ADR-033): the info dict end to end. The fixture
 /// (PDFVIEWER_METADATA_TEST_PDF, made by the v25 script with
 /// Ghostscript pdfmarks) carries every field, so all eight getters
-/// must return it; the CDC notes (PDFVIEWER_TEST_PDF) carry no
-/// title and no author at all — the fallback case the display layer
-/// handles — but do carry creator/producer/dates from PDF24, so
-/// `None` here must mean "unset", never "the FFI is broken".
+/// must return it. The general test PDF half (L18: no longer pinned
+/// to one document's PDF24 creator/producer or missing title/author)
+/// only checks the getters' contract: present fields are non-empty,
+/// absent fields are `None` — "unset", never garbage.
 #[test]
 fn metadata_probe() {
     let Some(fixture) = std::env::var_os("PDFVIEWER_METADATA_TEST_PDF").map(PathBuf::from) else {
@@ -971,17 +991,21 @@ fn metadata_probe() {
         eprintln!("skipped: set PDFVIEWER_TEST_PDF (CDC fallback half)");
         return;
     };
-    let notes = Document::open(&path).expect("open CDC notes");
+    let notes = Document::open(&path).expect("open test PDF");
     let nmeta = notes.metadata();
-    eprintln!("[probe] metadata CDC notes: {nmeta:?}");
-    assert_eq!(nmeta.title, None, "CDC notes carry no title");
-    assert_eq!(nmeta.author, None, "CDC notes carry no author");
-    assert_eq!(nmeta.creator.as_deref(), Some("PDF24"));
-    assert_eq!(nmeta.producer.as_deref(), Some("PDF24"));
-    assert!(
-        nmeta.creation_date.is_some(),
-        "CDC notes carry a creation date"
-    );
+    eprintln!("[probe] metadata test PDF: {nmeta:?}");
+    for (name, field) in [
+        ("title", &nmeta.title),
+        ("author", &nmeta.author),
+        ("subject", &nmeta.subject),
+        ("keywords", &nmeta.keywords),
+        ("creator", &nmeta.creator),
+        ("producer", &nmeta.producer),
+    ] {
+        if let Some(v) = field {
+            assert!(!v.trim().is_empty(), "{name} present but empty: {v:?}");
+        }
+    }
 }
 
 /// Thumbnail crispness probe (v15 / Mistral Tier 2): thumbnails must

@@ -1,11 +1,11 @@
-# PDF Viewer — Dependencies (verified 2026-12-09)
+# PDF Viewer — Dependencies (verified 2026-12-09; renderer corrected 2026-12-11)
 
 Every crate below was checked on crates.io before building. Purpose is one
 line each. No filler.
 
 | Crate | Version | Verified | Purpose |
 |---|---|---|---|
-| `eframe` | 0.38.0 | updated 2026-12-01, 28M downloads | app window + Wayland/X11 + wgpu renderer |
+| `eframe` | 0.38.0 | updated 2026-12-01, 28M downloads | app window + Wayland/X11 + glow (OpenGL) renderer |
 | `egui` | 0.38.0 | updated 2026-12-01, 35M downloads | immediate-mode GUI (comes with eframe; listed explicitly for API use) |
 | `cairo-rs` | 0.22.11 | updated 2026-11-14, 58M downloads, gtk-rs | Cairo image surface + context Poppler renders into |
 | `glib` | 0.22 | gtk-rs, pairs with cairo-rs 0.22 | `ToGlibPtr` for passing the Cairo context to Poppler's C render call |

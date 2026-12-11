@@ -1,5 +1,9 @@
 # PDF Viewer — Product Requirements Document
 
+> Historical: the original v1 requirements. The current product
+> is defined by DESIGN.md / PRODUCT.md and DECISIONS.md (ADR-052
+> is the latest); where this file disagrees, those win.
+
 ## Product
 **pdfviewer** — a minimal, fast PDF viewer for Linux. One window, every PDF a tab.
 

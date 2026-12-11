@@ -22,9 +22,12 @@
 //! deleting a document's notes is deleting one file. Same
 //! serde_json pretty-print pattern as `BookmarkStore` (`src/store.rs`).
 
+use crate::jsonfile::{self, LoadOutcome};
+use crate::pathkey;
 use crate::pdf::Rect;
 use crate::store::data_dir;
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -179,7 +182,16 @@ pub struct Highlight {
 /// (1 when the list is empty). No clock involved, so ids are
 /// deterministic and testable.
 pub fn next_id(highlights: &[Highlight]) -> u64 {
-    highlights.iter().map(|h| h.id).max().unwrap_or(0) + 1
+    // Saturating add (L14, GLM's checked_add): a hand-edited
+    // sidecar carrying u64::MAX must not overflow (debug panic /
+    // release wrap breaking the never-reused invariant). The load
+    // path filters u64::MAX ids out, so this is belt-and-braces.
+    highlights
+        .iter()
+        .map(|h| h.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
 }
 
 /// Sort order for the summary panel: page first, then position on
@@ -219,36 +231,61 @@ pub fn snippet_from_text(text: &str, max_chars: usize) -> String {
 /// Maximum snippet characters stored per highlight.
 pub const MAX_SNIPPET_CHARS: usize = 120;
 
-/// 64-bit FNV-1a hash, hex-encoded — the sidecar filename key.
-/// Deterministic across runs (unlike `DefaultHasher` behind a
-/// `RandomState`), no new crate for one hash.
-fn fnv1a_hex(s: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in s.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
-}
-
-/// Canonical path string for a document — the same rule as
-/// `BookmarkStore::key` (canonicalize, fall back to the given path),
-/// so a renamed/moved file simply stops matching its sidecar instead
-/// of silently attaching the notes elsewhere.
-fn canonical_key(path: &Path) -> String {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// The sidecar file for one document: the hash of its canonical path
-/// under the `annotations/` directory. Public so the self-test can
-/// read the file back from disk and verify a save really landed.
+/// The sidecar file for one document: the FNV-1a hash of its
+/// canonical path BYTES under the `annotations/` directory (F12 —
+/// byte-based, so non-UTF-8 names that differ only in invalid bytes
+/// get distinct sidecars; for UTF-8 paths the hash is identical to
+/// the old lossy-string hash, so existing sidecar filenames do not
+/// change). Public so the self-test can read the file back from disk
+/// and verify a save really landed.
 pub fn path_for(path: &Path) -> PathBuf {
-    data_dir()
-        .join("annotations")
-        .join(format!("{}.json", fnv1a_hex(&canonical_key(path))))
+    data_dir().join("annotations").join(format!(
+        "{}.json",
+        pathkey::fnv1a_hex(&pathkey::canonical_bytes(path))
+    ))
+}
+
+/// The pre-F12 sidecar location (hash of the lossy path string),
+/// probed once on load so annotations written by older builds for a
+/// non-UTF-8 filename are migrated, not orphaned.
+fn legacy_path_for(path: &Path) -> PathBuf {
+    data_dir().join("annotations").join(format!(
+        "{}.json",
+        pathkey::fnv1a_hex(pathkey::legacy_lossy(path).as_bytes())
+    ))
+}
+
+/// One-time migration shim (F12): if the byte-keyed sidecar (and its
+/// backup) is absent but the legacy lossy-keyed file exists, rename
+/// it (and its backup) to the new key. A no-op for UTF-8 paths,
+/// where both keys are the same file.
+fn migrate_legacy_sidecar(path: &Path) {
+    let new = path_for(path);
+    let legacy = legacy_path_for(path);
+    if new == legacy || new.exists() || jsonfile::backup_path(&new).exists() {
+        return;
+    }
+    if legacy.exists() {
+        match std::fs::rename(&legacy, &new) {
+            Ok(()) => eprintln!(
+                "[annotations] migrated legacy sidecar {} -> {}",
+                legacy.display(),
+                new.display()
+            ),
+            Err(e) => eprintln!("[annotations] legacy sidecar migration failed: {e}"),
+        }
+    }
+    let legacy_bak = jsonfile::backup_path(&legacy);
+    if legacy_bak.exists() && !jsonfile::backup_path(&new).exists() {
+        let _ = std::fs::rename(&legacy_bak, jsonfile::backup_path(&new));
+    }
+}
+
+fn default_color() -> String {
+    // F11: a missing colour loads as yellow (the struct doc-comment
+    // always promised every field a default; five fields lacked one,
+    // so a single damaged entry failed the whole file).
+    "Yellow".to_string()
 }
 
 /// The sidecar file, as stored. `color` is a plain string here — not
@@ -258,10 +295,15 @@ pub fn path_for(path: &Path) -> PathBuf {
 /// serde default, so a partial/hand-edited file still parses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredHighlight {
+    #[serde(default)]
     id: u64,
+    #[serde(default)]
     page: usize,
+    #[serde(default)]
     start: usize,
+    #[serde(default)]
     end: usize,
+    #[serde(default = "default_color")]
     color: String,
     #[serde(default)]
     kind: String,
@@ -284,6 +326,11 @@ impl TryFrom<StoredHighlight> for Highlight {
 
     fn try_from(s: StoredHighlight) -> Result<Highlight, ()> {
         let color = HighlightColor::from_str(&s.color)?;
+        if s.id == u64::MAX {
+            // L14: never let the overflow sentinel into the live
+            // list, where next_id could not advance past it.
+            return Err(());
+        }
         if s.end <= s.start {
             return Err(());
         }
@@ -300,18 +347,41 @@ impl TryFrom<StoredHighlight> for Highlight {
     }
 }
 
-/// Load a document's highlights from its sidecar. Any failure —
-/// missing file, corrupt JSON, stored path not matching this
-/// document — yields an empty list, never a crash and never another
-/// document's notes. Invalid entries are skipped individually.
-pub fn load_for(path: &Path) -> Vec<Highlight> {
-    let key = canonical_key(path);
-    let stored: StoredAnnotations = std::fs::read_to_string(path_for(path))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if stored.path != key {
-        return Vec::new();
+/// Load a document's highlights from its sidecar, reporting how the
+/// load resolved (F1) so the caller can toast a one-time recovery
+/// instead of hiding it. A missing sidecar is an empty list
+/// (`Missing`); a corrupt one recovers from the `.bak` generation
+/// (`RecoveredFromBackup`) or, when both generations are corrupt,
+/// is quarantined and yields an empty list (`Quarantined`) — never
+/// a silent empty that the next save would bury. A stored path that
+/// does not match this document (hash collision) yields no
+/// highlights: another document's notes never attach here. Invalid
+/// entries are skipped individually.
+pub fn load_for_with_status(path: &Path) -> (Vec<Highlight>, LoadOutcome) {
+    migrate_legacy_sidecar(path);
+    let sidecar = path_for(path);
+    let (stored, outcome): (StoredAnnotations, LoadOutcome) =
+        match jsonfile::load_or_backup(&sidecar) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!(
+                    "[annotations] {} unreadable ({e}) — quarantined, starting empty",
+                    sidecar.display()
+                );
+                return (Vec::new(), LoadOutcome::Quarantined);
+            }
+        };
+    // Accept the current byte identity and (for a just-migrated
+    // legacy sidecar) the old lossy string; anything else is another
+    // document's file.
+    if stored.path != pathkey::identity(path) && stored.path != pathkey::legacy_lossy(path) {
+        if outcome != LoadOutcome::Missing {
+            eprintln!(
+                "[annotations] {} belongs to another document — ignored",
+                sidecar.display()
+            );
+        }
+        return (Vec::new(), outcome);
     }
     let mut out: Vec<Highlight> = stored
         .highlights
@@ -319,21 +389,26 @@ pub fn load_for(path: &Path) -> Vec<Highlight> {
         .filter_map(|h| Highlight::try_from(h).ok())
         .collect();
     sort_highlights(&mut out);
-    out
+    (out, outcome)
+}
+
+/// Load a document's highlights (see `load_for_with_status`).
+pub fn load_for(path: &Path) -> Vec<Highlight> {
+    load_for_with_status(path).0
 }
 
 /// Save a document's highlights to its sidecar (pretty JSON, like
-/// bookmarks/session). Called on every mutation — add, delete, note
-/// edit — so a kill (SIGTERM) never loses a note.
-pub fn save_for(path: &Path, highlights: &[Highlight]) {
+/// bookmarks/session), atomically with one `.bak` generation (F1).
+/// Called on every mutation — add, delete, note edit — so a kill
+/// (SIGTERM) never loses a note. Errors are returned, never
+/// swallowed: the caller surfaces them (toast) so a failed save is
+/// never mistaken for a saved one.
+pub fn save_for(path: &Path, highlights: &[Highlight]) -> io::Result<()> {
     let sidecar = path_for(path);
-    if let Some(parent) = sidecar.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let mut sorted = highlights.to_vec();
     sort_highlights(&mut sorted);
     let stored = StoredAnnotations {
-        path: canonical_key(path),
+        path: pathkey::identity(path),
         highlights: sorted
             .into_iter()
             .map(|h| StoredHighlight {
@@ -348,9 +423,9 @@ pub fn save_for(path: &Path, highlights: &[Highlight]) {
             })
             .collect(),
     };
-    if let Ok(json) = serde_json::to_string_pretty(&stored) {
-        let _ = std::fs::write(&sidecar, json);
-    }
+    let json = serde_json::to_string_pretty(&stored)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    jsonfile::write_atomic(&sidecar, &json)
 }
 
 // --- Export annotations as Markdown (ADR-030) -------------------------
@@ -441,8 +516,17 @@ pub fn export_markdown(doc_name: &str, date: &str, highlights: &[Highlight]) -> 
         } else {
             out.push_str(&format!("\n## p. {} — {}\n", h.page + 1, h.color.label()));
         }
-        if !h.snippet.is_empty() {
-            out.push_str(&format!("\n> {}\n", h.snippet));
+        // L13: collapse the snippet to one line and escape a
+        // leading #/> so a hand-edited sidecar cannot break out of
+        // the blockquote or inject a heading into the export.
+        let snippet = collapse_whitespace(&h.snippet);
+        if !snippet.is_empty() {
+            let snippet = if snippet.starts_with('#') || snippet.starts_with('>') {
+                format!("\\{snippet}")
+            } else {
+                snippet
+            };
+            out.push_str(&format!("\n> {snippet}\n"));
         }
         if !h.note.trim().is_empty() {
             out.push_str(&format!("\nNote: {}\n", collapse_whitespace(&h.note)));
@@ -477,6 +561,9 @@ mod tests {
         // counter-suffixed dir per test instead of sharing one.
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("pdfviewer-annot-test-{name}-{n}"));
+        // Fresh dir even across runs (F1 .bak files must not leak
+        // from a previous run into this one's assertions).
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
@@ -636,7 +723,7 @@ mod tests {
         list[0].color = HighlightColor::Red;
         list[1].snippet = "compiler".to_string();
         with_data_dir(&dir, || {
-            save_for(&doc, &list);
+            save_for(&doc, &list).unwrap();
             let back = load_for(&doc);
             assert_eq!(back.len(), 2);
             assert_eq!(back[0].page, 0, "sorted by page");
@@ -655,8 +742,8 @@ mod tests {
         let a = real_file("pdfviewer-annot-iso-a.pdf");
         let b = real_file("pdfviewer-annot-iso-b.pdf");
         with_data_dir(&dir, || {
-            save_for(&a, &[hl(1, 0, 0, 5)]);
-            save_for(&b, &[hl(1, 1, 0, 5), hl(2, 1, 9, 12)]);
+            save_for(&a, &[hl(1, 0, 0, 5)]).unwrap();
+            save_for(&b, &[hl(1, 1, 0, 5), hl(2, 1, 9, 12)]).unwrap();
             assert_eq!(load_for(&a).len(), 1);
             assert_eq!(load_for(&b).len(), 2);
             assert_eq!(load_for(&b)[0].page, 1);
@@ -674,21 +761,21 @@ mod tests {
         let doc = real_file("pdfviewer-annot-ed.pdf");
         with_data_dir(&dir, || {
             let mut list = vec![hl(1, 0, 0, 5), hl(2, 0, 9, 14)];
-            save_for(&doc, &list);
+            save_for(&doc, &list).unwrap();
             // Note edit: rewrite with the edited note.
             list[0].note = "edited note".to_string();
-            save_for(&doc, &list);
+            save_for(&doc, &list).unwrap();
             let back = load_for(&doc);
             assert_eq!(back[0].note, "edited note");
             // Delete: rewrite without the entry.
             list.retain(|h| h.id != 2);
-            save_for(&doc, &list);
+            save_for(&doc, &list).unwrap();
             let back = load_for(&doc);
             assert_eq!(back.len(), 1);
             assert_eq!(back[0].id, 1);
             // Deleting the last one leaves an empty list on disk.
             list.clear();
-            save_for(&doc, &list);
+            save_for(&doc, &list).unwrap();
             assert!(load_for(&doc).is_empty());
         });
         let _ = std::fs::remove_file(&doc);
@@ -700,7 +787,7 @@ mod tests {
         let dir = tmp_dir("bad-color");
         let doc = real_file("pdfviewer-annot-bad.pdf");
         with_data_dir(&dir, || {
-            save_for(&doc, &[hl(1, 0, 0, 5)]);
+            save_for(&doc, &[hl(1, 0, 0, 5)]).unwrap();
             // Hand-edit the sidecar: a second entry with a colour
             // outside the fixed set, plus a reversed range.
             let sidecar = path_for(&doc);
@@ -833,6 +920,134 @@ mod tests {
         assert!((2026..=2100).contains(&y), "year {y} out of range");
         assert!((1..=12).contains(&m), "month {m} out of range");
         assert!((1..=31).contains(&d), "day {d} out of range");
+    }
+
+    #[test]
+    fn missing_fields_entry_does_not_kill_the_file() {
+        // F11/M1: an entry missing id/page/start/end/color parses
+        // through the serde defaults (colour defaults to Yellow)
+        // instead of failing the whole sidecar; the valid sibling
+        // entry survives either way.
+        let dir = tmp_dir("missing-fields");
+        let doc = real_file("pdfviewer-annot-mf.pdf");
+        with_data_dir(&dir, || {
+            save_for(&doc, &[hl(1, 0, 0, 5)]).unwrap();
+            let sidecar = path_for(&doc);
+            let mut text = std::fs::read_to_string(&sidecar).unwrap();
+            text = text.replace(
+                "\"highlights\": [",
+                "\"highlights\": [{\"start\": 1, \"end\": 4, \"note\": \"no id/page/color\"}, {\"note\": \"empty range\"}, ",
+            );
+            std::fs::write(&sidecar, text).unwrap();
+            let (back, outcome) = load_for_with_status(&doc);
+            assert_eq!(outcome, LoadOutcome::Primary);
+            assert_eq!(
+                back.len(),
+                2,
+                "valid + defaulted entry; empty range skipped"
+            );
+            let defaulted = back.iter().find(|h| h.note == "no id/page/color").unwrap();
+            assert_eq!(defaulted.color, HighlightColor::Yellow);
+            assert_eq!(defaulted.page, 0);
+        });
+        let _ = std::fs::remove_file(&doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_sidecar_recovers_backup_then_quarantines() {
+        // F1/C1: corrupt primary + good .bak recovers (detectably);
+        // corrupt both quarantines and reports, never silent-empty.
+        let dir = tmp_dir("recover");
+        let doc = real_file("pdfviewer-annot-rec.pdf");
+        with_data_dir(&dir, || {
+            save_for(&doc, &[hl(1, 0, 0, 5)]).unwrap();
+            save_for(&doc, &[hl(1, 0, 0, 5), hl(2, 1, 0, 5)]).unwrap();
+            let sidecar = path_for(&doc);
+            std::fs::write(&sidecar, "{ truncated").unwrap();
+            let (back, outcome) = load_for_with_status(&doc);
+            assert_eq!(outcome, LoadOutcome::RecoveredFromBackup);
+            assert_eq!(back.len(), 1, "the .bak generation (one highlight)");
+            // Now corrupt the backup too: quarantine + empty + flag.
+            std::fs::write(jsonfile::backup_path(&sidecar), "{ nope").unwrap();
+            let (back, outcome) = load_for_with_status(&doc);
+            assert_eq!(outcome, LoadOutcome::Quarantined);
+            assert!(back.is_empty());
+        });
+        let _ = std::fs::remove_file(&doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_id_saturates_and_max_id_filtered() {
+        // L14.
+        assert_eq!(next_id(&[hl(u64::MAX - 1, 0, 0, 1)]), u64::MAX);
+        assert_eq!(next_id(&[hl(u64::MAX, 0, 0, 1)]), u64::MAX);
+        let stored = StoredHighlight {
+            id: u64::MAX,
+            page: 0,
+            start: 0,
+            end: 3,
+            color: "Yellow".to_string(),
+            kind: String::new(),
+            note: String::new(),
+            snippet: String::new(),
+        };
+        assert!(Highlight::try_from(stored).is_err());
+    }
+
+    #[test]
+    fn export_markdown_escapes_snippet_markers() {
+        // L13: embedded newlines collapse; a leading # or > is
+        // escaped so the quote cannot inject Markdown structure.
+        let mut h = hl(1, 0, 0, 4);
+        h.snippet = "# not a heading\nsecond line".to_string();
+        let md = export_markdown("Doc", "2026-12-10", &[h]);
+        assert!(md.contains("> \\# not a heading second line\n"), "{md}");
+        let mut h2 = hl(2, 0, 0, 4);
+        h2.snippet = "> nested quote".to_string();
+        let md2 = export_markdown("Doc", "2026-12-10", &[h2]);
+        assert!(md2.contains("> \\> nested quote\n"), "{md2}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_lossy_sidecar_migrates_to_byte_key() {
+        // F12: a sidecar written under the old lossy hash for a
+        // non-UTF-8 filename is renamed to the byte key on load and
+        // its highlights attach to the right document.
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tmp_dir("legacy-migrate");
+        let doc = std::env::temp_dir().join(std::ffi::OsStr::from_bytes(
+            b"pdfviewer-annot-legacy-\xff.pdf",
+        ));
+        std::fs::write(&doc, b"%PDF-1.4 fake").unwrap();
+        with_data_dir(&dir, || {
+            let legacy = legacy_path_for(&doc);
+            assert_ne!(legacy, path_for(&doc));
+            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            let stored = StoredAnnotations {
+                path: pathkey::legacy_lossy(&doc),
+                highlights: vec![StoredHighlight {
+                    id: 1,
+                    page: 0,
+                    start: 0,
+                    end: 5,
+                    color: "Yellow".to_string(),
+                    kind: String::new(),
+                    note: "legacy note".to_string(),
+                    snippet: String::new(),
+                }],
+            };
+            std::fs::write(&legacy, serde_json::to_string_pretty(&stored).unwrap()).unwrap();
+            let back = load_for(&doc);
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0].note, "legacy note");
+            assert!(!legacy.exists(), "renamed away from the legacy key");
+            assert!(path_for(&doc).exists(), "now under the byte key");
+        });
+        let _ = std::fs::remove_file(&doc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

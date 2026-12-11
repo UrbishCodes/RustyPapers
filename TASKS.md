@@ -840,3 +840,71 @@ keep the pill AND build Qwen mode, user-selectable in Settings.
   FAIL, binary sha256
   919544c93fe6ead099d81beac2210494f071b36478a7fc9e719ab00f0b5fa869.
   App left open on Dell PID 197162, three study PDFs, dark, pill.
+
+## Phase 13: GLM redesign (2026-12-11, ADR-045..052)
+Urbish decision: full GLM redesign knowing the delete list;
+single chrome, pill deleted.
+- [x] TASK-038: Atomic persistence + byte path keys (ADR-045/046)
+- [x] TASK-039: Single chrome layout zones; ChromeMode/pill/
+  fullscreen fade deleted (ADR-047)
+- [x] TASK-040: Unified results drawer, both scopes; amber +
+  per-doc panel deleted (ADR-048)
+- [x] TASK-041: Deletions: density slider, V/H switcher (H/N +
+  Alt+drag), V13Baseline; scroll accel/autoscroll kept (ADR-049)
+- [x] TASK-042: Binding table + Ctrl+K palette + focus contract +
+  Esc chain (ADR-050)
+- [x] TASK-043: Tokens/type/motion; Settings 4 groups + theme
+  Auto; empty state; banners (ADR-051/052)
+- [x] TASK-044: Docs/ADR repair, Cargo 0.28.0, single_instance_test
+- [x] TASK-045: v28 verification — fmt clean, clippy zero
+  warnings, 213 unit + 4 bin + 17 render + 1 single-instance
+  tests, GUI launches 1-11 steps 0-172 zero FAIL.
+  Print + 6400% zoom remain deferred.
+
+## Phase 14: v29 fix round (2026-12-11, ADR-055/056)
+Urbish's testing: 2 bugs + 1 removal. (a) margin/centering
+zoom-clip already fixed as ADR-054 (step 170; his instance
+predated it) — re-verified against the anchor change.
+- [x] TASK-046: Zoom anchors at reading position for every
+  entry point (toolbar/keyboard/fit/split); anchor feed uses
+  ADR-054 content width (ADR-055)
+- [x] TASK-047: Thumbnail density + 2-column grid deleted;
+  single column fixed size; old session keys load + vanish
+  (ADR-056)
+- [x] TASK-048: v29 headless verification on Dell — fmt clean,
+  clippy zero warnings, 217 unit + 4 bin + 17 render + 1
+  single-instance tests. Visible GUI run (steps 160-173,
+  `scripts/gui-test-v29-dell.sh`) DEFERRED pending Urbish's
+  resume; his running instance untouched.
+
+## Phase 15: Find UX rework (2026-12-11, ADR-057)
+Urbish live-testing: drawer crushed the right split PDF and
+click-away closed Find.
+- [x] TASK-049: Floating find bar (Options: All documents,
+  Match case, Show results panel); one window find session
+  following the active PDF; expanded panel split layout with
+  collapsed inactive strip + click-swap + restore (ADR-057)
+- [x] TASK-050: v30 headless verification on Dell — unit tests
+  for session/geometry/global-step, fmt/clippy/full test.
+  GUI steps 174-181 written (`scripts/gui-test-v30-dell.sh`);
+  visible run DEFERRED pending Urbish's resume; his running
+  instance (PID 238734) untouched.
+
+## Phase 16: Design fix round (2026-12-12, ADR-059..063)
+Urbish live-testing v0.30.1 (04:22 + 04:26 scrub bar).
+- [x] TASK-051: Fit-width fills pane edge-to-edge (0.85 cap
+  deleted, ADR-054 margins above fit kept); lifted off-black
+  dark theme (no channel < #24, AA unit-tested); soft dark-PDF
+  lightness band [0.14, 0.85] + saturation x0.85 (ADR-059)
+- [x] TASK-052: Live find (per-doc per keystroke, global
+  debounced 250ms) + Enter/Shift+Enter stepping; root cause
+  was has_focus() false on the Enter frame (ADR-060)
+- [x] TASK-053: Find bar moved to window bottom, Options opens
+  upward, clear of the bottom stack (ADR-061)
+- [x] TASK-054: Split title header deleted, 2px accent focus
+  ring; collapsed strip keeps filename (ADR-062)
+- [x] TASK-055: Bottom scrub bar row (24px, track + 20x16
+  thumb, Page N/M label, active-pane targeting) replacing the
+  24x4 status progress nub (ADR-063)
+- [x] TASK-056: v31 verification — GUI steps 182-187
+  (`scripts/gui-test-v31-dell.sh`), unit tests, docs, v0.31.0

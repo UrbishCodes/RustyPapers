@@ -241,7 +241,7 @@
 # Launch 3: SIGTERM survival — kill launch 2, relaunch with NO args and
 # NO self-test; its log must show the restore of the 1 remaining tab
 # (the session file holds 2 same-path Exam Strategy tabs after step 102;
-# restore dedups to 1 tab per ADR-018). The session file holds
+# restore preserves both duplicates per GLM M9). The session file holds
 # dark_mode=true, so launch 3 also restores in dark mode.
 # Then a handoff check. Leaves the app OPEN at the end for a manual check
 # (keyboard shortcuts, go-to-page prompt, split-aware tab cycling,
@@ -324,8 +324,12 @@ export DISPLAY="${DISPLAY:-:0}"
 echo "session: WAYLAND_DISPLAY=$WAYLAND_DISPLAY DISPLAY=$DISPLAY"
 
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
-rm -f "$SESSION"
+rm -f "$SESSION" "$SESSION.bak"  # .bak too: atomic-load resurrects main from it
 sleep 1
 
 echo "== launch 1: three PDFs + self-test (query=compiler) =="
@@ -429,10 +433,13 @@ cat "$SESSION" 2>/dev/null || echo "(no session file)"
 
 echo "== launch 3: SIGTERM survival — kill launch 2, relaunch with NO args, NO self-test =="
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
 sleep 1
-echo "session file after SIGTERM kill (expect 2 same-path Exam Strategy tabs — step 102's duplicate — which restore dedups to 1 tab per ADR-018; and dark_mode=true from step 117):"
+echo "session file after SIGTERM kill (expect 2 same-path Exam Strategy tabs — step 102's duplicate — which restore preserves as 2 tabs per GLM M9; and dark_mode=true from step 117):"
 python3 -c "import json; d=json.load(open('$SESSION')); print('dark_mode=', d.get('dark_mode')); print([(t['path'].split('/')[-1], t['page']+1, t['zoom'], t.get('rotation', 0), round(t.get('scroll_frac', 0), 2)) for t in d['tabs']])" 2>/dev/null || echo "(session file unreadable)"
 "$BIN" > /tmp/pdfviewer-gui-v24-sigterm.log 2>&1 &
 APP_PID=$!
@@ -452,9 +459,12 @@ echo "== launch 4: links fixture PDF + links self-test (steps 119-126) =="
 # the fixture is the single tab — so kill it, drop the session file,
 # and launch with the fixture as the only arg.
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
-rm -f "$SESSION"
+rm -f "$SESSION" "$SESSION.bak"  # .bak too: atomic-load resurrects main from it
 sleep 1
 PDFVIEWER_SELFTEST=1 PDFVIEWER_SELFTEST_LINKS=1 \
   "$BIN" "$LINKS" > /tmp/pdfviewer-gui-v24-links.log 2>&1 &
@@ -483,9 +493,12 @@ echo "== launch 5: three study PDFs + reopen self-test (steps 127-134) =="
 # exactly the three study tabs — so kill it, drop the session file,
 # and launch with the three PDFs as args.
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
-rm -f "$SESSION"
+rm -f "$SESSION" "$SESSION.bak"  # .bak too: atomic-load resurrects main from it
 sleep 1
 PDFVIEWER_SELFTEST=1 PDFVIEWER_SELFTEST_REOPEN=1 PDFVIEWER_SELFTEST_QUERY="compiler" \
   PDFVIEWER_SELFTEST_PROTECTED_PDF="$PROTECTED" \
@@ -514,9 +527,12 @@ echo "== launch 6: three study PDFs + export self-test (steps 135-137) =="
 # exactly the three study tabs — so kill it, drop the session file,
 # and launch with the three PDFs as args.
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
-rm -f "$SESSION"
+rm -f "$SESSION" "$SESSION.bak"  # .bak too: atomic-load resurrects main from it
 sleep 1
 PDFVIEWER_SELFTEST=1 PDFVIEWER_SELFTEST_EXPORT=1 PDFVIEWER_SELFTEST_QUERY="compiler" \
   "$BIN" "$PDF1" "$PDF2" "$PDF3" > /tmp/pdfviewer-gui-v24-export.log 2>&1 &
@@ -546,9 +562,12 @@ echo "== launch 7: three study PDFs + bookmarks self-test (steps 138-142) =="
 # `label`, no `end` — keyed by the canonical path, as the store
 # derives it.
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
-rm -f "$SESSION"
+rm -f "$SESSION" "$SESSION.bak"  # .bak too: atomic-load resurrects main from it
 sleep 1
 if [ -f "$BM" ]; then cp "$BM" "$BM_BAK"; echo "bookmarks.json backed up to $BM_BAK"; fi
 python3 - "$PDF1" "$BM" <<'PYEOF'
@@ -588,7 +607,10 @@ echo "== launch 8: three study PDFs + bookmarks restore run (steps 143-144) =="
 # launch with the three PDFs as args. The session file is absent
 # (launch 7 never saved one), so the args open the tabs.
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
 sleep 1
 PDFVIEWER_SELFTEST=1 PDFVIEWER_SELFTEST_BOOKMARKS_RESTORE=1 \
@@ -626,7 +648,10 @@ else
   echo "(no backup existed — bookmarks.json removed, as found)"
 fi
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
 sleep 1
 "$BIN" "$PDF1" "$PDF2" "$PDF3" > /tmp/pdfviewer-gui-v24-final.log 2>&1 &
@@ -645,7 +670,10 @@ echo "== launch 9: three study PDFs + find-vs-global self-test (steps 145-154) =
 # corrupt, write a minimal one with dark_mode=true (launching with
 # args ignores the tabs, and the mode loads from the file either way).
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
 sleep 1
 python3 - "$SESSION" <<'PYEOF'
@@ -692,7 +720,10 @@ echo "== launch 10: three study PDFs + metadata fixture + metadata self-test (st
 # corrupt, write a minimal one with dark_mode=true (launching with
 # args ignores the tabs, and the mode loads from the file either way).
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
 sleep 1
 python3 - "$SESSION" <<'PYEOF'
@@ -735,7 +766,10 @@ echo "== final plain relaunch: drop the fixture tab, leave the app on the three 
 # plain with the three study PDFs, and the session ends up clean
 # (3 tabs, dark mode on), the same state the v24 run left.
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
 sleep 1
 "$BIN" "$PDF1" "$PDF2" "$PDF3" > /tmp/pdfviewer-gui-v25-final.log 2>&1 &
@@ -751,9 +785,12 @@ echo "== launch 11: three study PDFs + Folio top-3 self-test (steps 160-166) =="
 # socket AND the session file, and launch with the three PDFs as args
 # (the launch-1 pattern).
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
-rm -f "$SESSION"
+rm -f "$SESSION" "$SESSION.bak"  # .bak too: atomic-load resurrects main from it
 sleep 1
 PDFVIEWER_SELFTEST=1 PDFVIEWER_SELFTEST_FOLIO=1 PDFVIEWER_SELFTEST_QUERY="compiler" \
   "$BIN" "$PDF1" "$PDF2" "$PDF3" > /tmp/pdfviewer-gui-v26-folio.log 2>&1 &
@@ -783,7 +820,10 @@ echo "== final plain relaunch: launch 11 closed all tabs, so relaunch WITH the t
 # v25 run left. Launch 11 started light (it deleted the session),
 # so flip dark_mode=true in place first (the launches 9-10 pattern).
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
 sleep 1
 python3 - "$SESSION" <<'PYEOF'
@@ -808,9 +848,12 @@ pgrep -af "target/release/pdfviewer" || echo "none running"
 
 echo "== launch 12: three study PDFs + Qwen spec self-test (steps 167-177) =="
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
-rm -f "$SESSION"
+rm -f "$SESSION" "$SESSION.bak"  # .bak too: atomic-load resurrects main from it
 sleep 1
 PDFVIEWER_SELFTEST=1 PDFVIEWER_SELFTEST_QWEN=1 PDFVIEWER_SELFTEST_QUERY="compiler" \
   "$BIN" "$PDF1" "$PDF2" "$PDF3" > /tmp/pdfviewer-gui-v27-qwen.log 2>&1 &
@@ -828,7 +871,10 @@ pgrep -af "target/release/pdfviewer" || echo "none running"
 
 echo "== final plain relaunch after Qwen run: three study PDFs, dark, pill default =="
 pkill -f "target/release/pdfviewer" 2>/dev/null || true
-sleep 2
+# Wait for exit before touching session.json: the app saves on exit
+# (F5), and deleting the file mid-exit lets that save resurrect it
+# with stale recents/dark-mode for the next launch.
+for _ in $(seq 1 20); do pgrep -f "target/release/pdfviewer" >/dev/null || break; sleep 0.5; done
 rm -f "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pdfviewer.sock"
 sleep 1
 python3 - "$SESSION" <<'PYEOF'

@@ -2767,3 +2767,106 @@ both machines) — visual checks are manual, with the app left open on screen.
   rail + density + Bookmarks tab persisted; selection popover shown;
   underline created + toast; undo/redo round-trip + cleanup delete;
   tab reorder + restore; `]`/`[` page keys; split narrow guard.
+
+## v28 GLM redesign (steps 160-172, launch 11)
+- Unit: zone geometry/tokens, BINDINGS table coverage, palette
+  filter, unified match style both scopes, scope labels, tab cap
+  180, fixed 2-column thumbnails + density factors; session v28
+  settings round-trip + old-format migration (chrome_mode ignored,
+  dark/density migrated, rail clamped); single_instance_test
+  handoff round-trip (bind, second primary refused, path received,
+  socket 0600).
+- GUI steps 160-172 (`PDFVIEWER_SELFTEST_V28=1`): single chrome
+  (toolbar 7, status sole readout, tab cap), fullscreen hide/return,
+  H highlight + N note on selection, drawer document scope groups/
+  snippet/320px/row jump, drawer global scope query-carry +
+  owning-tab click + partial-scan resume, rail collapse 44 +
+  density persist, Ctrl+K palette jump + focus contract + Esc
+  blur/close, tab reorder actually reorders + split pane header +
+  popover/undo, Settings (Ctrl+,) + Help (Ctrl+/), bracket keys +
+  split narrow guard, close-all empty state (recents + restore).
+- Full script `scripts/gui-test-v28-dell.sh`: launches 1-11,
+  steps 0-172, zero FAIL lines (Dell, 2026-12-11). Launch 11
+  deletes session.json AND session.json.bak after process exit.
+
+## v29 fix round (steps 160-173; ADR-054/055/056)
+Three items from Urbish's own testing (2026-12-11): (a) margin/
+centering zoom-clip (ADR-054, already in v28 — his running
+instance predated it), (b) zoom discards reading position
+(ADR-055), (c) thumbnail density + multi-column grid removed
+(ADR-056). The deferred visible GUI run must cover all three
+explicitly:
+- (a) Step 170: 200%/400% single + split — both page edges +
+  symmetric margins reachable. Step 171 phases 4-5 re-assert
+  margins at 400% single + split AFTER anchored zooms (the
+  ADR-054 x ADR-055 interaction).
+- (b) Step 171: mid-page-5 at 150% — zoom in (toolbar path),
+  zoom out (original offset restored), 400%, split, FitWidth;
+  page + centre fraction hold through every change.
+- (c) Step 165: thumbnails single-column fixed-size (one centre
+  x, increasing tops, 150pt width), no density key in the saved
+  session; Settings has no density control (manual glance).
+- Unit: centre-anchor preservation in/out/round-trip, gap/end/
+  empty cases, per-pane independence, anchor x margins at
+  200%/400% x 800/500 pane widths, fixed thumbnail width,
+  session with deleted density keys loads + keys vanish on save.
+- Script `scripts/gui-test-v29-dell.sh` (launch 11 env
+  `PDFVIEWER_SELFTEST_V29=1`, steps 160-173, pacing knob
+  `PDFVIEWER_SELFTEST_DELAY_MS` honoured). Written 2026-12-11;
+  visible run DEFERRED pending Urbish's resume — he was testing
+  on the Dell, so this round verified headlessly only (cargo
+  test/fmt/clippy on the Dell).
+
+## v30 find rework (steps 174-181; ADR-057)
+Floating find bar replaces the drawer default. Launch 12 of
+`scripts/gui-test-v30-dell.sh` (env `PDFVIEWER_SELFTEST_V30=1`,
+three study PDFs, fresh session) asserts:
+- 174: split + Ctrl+F opens the bar, no panel, pane widths
+  unchanged, scope = active PDF only; query searches it.
+- 175: pane focus swap + scroll + zoom — bar stays, query
+  preserved, search retargets to the newly active PDF.
+- 176: Options -> All documents from the bar; scan completes,
+  no panel, count names/reflects the active document.
+- 177: swap focus — global count switches PDF; swap back —
+  switches again; query preserved throughout.
+- 178: tab switch re-scopes the global count; toggling
+  All-documents off returns to active-only, query kept.
+- 179: expand in split — active PDF working size left,
+  inactive 88pt strip (filename + pages); strip swap exchanges.
+- 180: collapse panel — prior split widths restored, bar back.
+- 181: Esc closes Options first, then the bar; Match case
+  narrows matches. Then close-all (172-173).
+Unit: find-session transitions/Esc, retarget preservation,
+bar count, panel-width cap, expanded-split panes, global
+active-doc position/step, Poppler case flag.
+Visible run DEFERRED pending Urbish's resume (he was testing
+on the Dell); this round verified headlessly only.
+
+## v31 design fix round (steps 182-187; ADR-059..063)
+Urbish's live-testing fixes. Launch 13 of
+`scripts/gui-test-v31-dell.sh` (env `PDFVIEWER_SELFTEST_V31=1`,
+three study PDFs, fresh session) asserts:
+- 182: fit-width page width == pane inner width, left gap ~0,
+  content no wider than viewport (no padding box, no h-bar).
+- 183: typing "compiler" searches live (committed + matches +
+  "N matches" count, no current, no Enter/Next pressed); bar
+  sits at the window bottom clear of scrub row + status strip;
+  Enter lands match 0, Enter again match 1, Shift+Enter back
+  to match 0 (real injected text/keys into the focused field).
+- 184: Options opens upward (its bottom <= bar top);
+  All-documents live search debounces (not committed on the
+  keystroke), then scans and finds "lexical".
+- 185: split focus ring on exactly one pane, no title header;
+  expanded-find collapsed strip keeps filename + page count.
+- 186: dark mode on; every dark chrome tier channel >= #24;
+  rendered page: light bg >= 250, dark modal bg in grey band
+  70..110, dark text pixels >= 250 (grey page, white text).
+- 187: scrub bar row height >= 20, full width, bottom edge ==
+  status strip top, "Page N / M" label; simulated drag to 90%
+  jumps the page; split focus swap re-targets the label to the
+  newly active document. Then close-all (172-173).
+Updated older steps: 52 (fit-page cap wording), 167 (focus
+ring instead of pane header), 110 (fit content == viewport).
+Unit: fit-width fills pane, live-find transitions + debounce
++ step targets, scrub geometry/label, theme no-near-black +
+AA contrast, dark-PDF band/monotonic/hue.

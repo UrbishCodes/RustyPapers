@@ -1,30 +1,66 @@
 # PDF Viewer — Project Memory
 
 ## Current Status
-2026-12-11 — Folio top 3 (his pick "Build the top 3", ADR-034/
-035/036) DONE and verified on the Dell: floating bottom nav pill
-(page/zoom/rotate out of the toolbar), Select/Highlight tool
-switcher (V/H keys, Highlight-mode drag commits a highlight on
-release), per-page grouped find results ("Matching pages N",
-55/100 snippets, click jumps to the page's first match). Build
-green (fmt/clippy-zero/tests 170 unit + 17 render, incl. the 8
-new v26 app tests), binary sha256
-`386eb16dc2bd82c94e4c434b7f375c78fb1f32eda33d83a2576ef71835437a8a`.
-GUI self-test steps 160–166 pass with zero `FAIL:` lines in
-launch 11 (script `scripts/gui-test-v26-dell.sh`): the pill is
-bottom-centre of the canvas (centre-x exact, bottom = canvas
-bottom − 10), fades to 0.10 alpha in fullscreen until hovered;
-H commits a yellow highlight on drag, V only selects; the
-results panel shows "Matching pages 36" with CDC p.1 holding 12
-matches and a row jump landing p.96; the pill does not draw with
-no tabs. Contribution to Folio itself was SCRATCHED by his
-2026-12-10 verdict — design/UI/UX inspiration only. Print stays
-deferred (ADR-016 — needs an OS print dialog rfd does not have).
-App left open on the Dell (PID 174820) on the three study PDFs in
-dark mode, for his manual check (the pill at the bottom, V/H to
-switch tools, find + Results for per-page results, F11 to watch
-the pill fade — no screenshot can confirm the look to his eye,
-the standing GNOME 51 limit).
+2026-12-12 — v31 design fix round (v0.31.0, ADR-059..063) from
+Urbish's live testing: fit-width fills pane edge-to-edge (0.85
+padding box gone, ADR-054 margins above fit kept); live find
+(per-doc per keystroke, global 250ms debounce) + Enter steps
+(root cause: has_focus false on Enter frame); find bar at
+window bottom, Options upward; split title header deleted for
+2px accent focus ring (collapsed strip keeps filename);
+lifted off-black dark theme (no channel < #24, AA tested) +
+dark PDF grey-reversed (page white->grey 84, text->white); bottom scrub bar row (24px,
+Page N/M, active-pane targeting) replaces 24x4 progress nub.
+GUI steps 182-187 (PDFVIEWER_SELFTEST_V31=1,
+scripts/gui-test-v31-dell.sh).
+2026-12-12 — FINAL VISIBLE GUI RUN DONE (Urbish authorized 01:50).
+First run: 8 FAILs / 3 root causes (ADR-058): step180 real bug
+(panel collapse auto-unsplit during drawer animation — fixed,
+strip layout persists until drawer closed), step49 stale
+expectation (ADR-057 active-doc stepping), steps70/72/41/73
+annotations isolation (suite now backs up/restores annotations
+dir). v0.30.1, binary sha 7e15d113…; rerun full suite 12
+launches steps 0-181 ZERO FAIL; headless 225+4+17+1, fmt/clippy
+clean; app left open Dell PID 252711, 3 study PDFs, dark.
+2026-12-11 — v30 find rework DONE headless (v0.30.0, ADR-057):
+floating find bar (top-right, Options = All documents / Match
+case / Show results panel), one window find session following
+the active PDF (global count names/reflects active doc, boundary
+advance to next doc), expanded panel split layout (active left
++ 88pt inactive strip, click-swap, restore on close), Esc chain
+Options->scan->close, no click-away. Tests 225 unit + 4 bin +
+17 render + 1 single-instance, fmt/clippy clean on Dell. Binary
+sha256 `b036d2ce303dfb4fa785e99de646b656cc5681afc52d1105e94e14404092f28c`.
+Visible GUI run (steps 174-181, `scripts/gui-test-v30-dell.sh`)
+DEFERRED pending Urbish's resume — his instance PID 238734 was
+not killed/replaced/relaunched by this round.
+2026-12-11 — v29 fix round DONE headless (v0.29.0, ADR-055/056):
+every zoom anchors at the reading position (toolbar/keyboard/
+fit/split; Ctrl+wheel cursor anchor kept), anchor feed uses
+ADR-054 content width so symmetric margins hold at 200%/400%
+single+split; thumbnail density + 2-column grid deleted,
+single column fixed 150pt, old session density keys load and
+vanish on save. Tests 217 unit + 4 bin + 17 render + 1
+single-instance, fmt/clippy clean on Dell. Binary sha256
+`6ecc1c5ff71ed9955c11003df97c8bafd44dbeec621d7a63e05448295ccbec4e`.
+Visible GUI run (steps 160-173, `scripts/gui-test-v29-dell.sh`)
+DEFERRED pending Urbish's resume — he was testing on the Dell;
+his instance was not killed/relaunched by this round.
+2026-12-11 — GLM redesign DONE (v0.28.0, ADR-045..052): single
+chrome (pill + chrome modes deleted), 7-control toolbar, icon
+rail + side panel, unified results drawer both scopes, status
+strip sole readout, Ctrl+K palette, binding-table keyboard
+contract, tokens, Settings theme Light/Dark/Auto. Atomic
+persistence + byte path keys (Phases 1-2). Build green on Dell:
+fmt clean, clippy -D warnings zero, tests 213 unit + 4 bin + 17
+render + 1 single-instance, GUI selftest v28 launches 1-11 steps
+0-172 zero FAIL (`scripts/gui-test-v28-dell.sh`). Binary sha256
+`09f96ddcc646f91bfba739a9f3fe932396cd9a939e7b3f159ffa366e1c26ba22`
+(31,902,472 bytes). App left open on Dell on the three study PDFs,
+dark mode, single chrome, for Urbish's manual check. Print +
+6400% zoom deferred. Old session/sidecars migrate (chrome_mode
+ignored, dark/density migrated).
+
 - Prior state 2026-12-10 ~11:40 NPT — Mistral Think-mode Tier 4
   item (per-document metadata visible, ADR-033) DONE and verified
   on the Dell. This completes the Tier 2–4 list except print.

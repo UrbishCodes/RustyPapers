@@ -64,6 +64,7 @@ Decision: adapt to egui/eframe 0.38's new UI model, no behaviour change.
 - No new crates needed; dependency list unchanged.
 
 ## ADR-008 — Continuous scroll + zoom ladder + pixel snapping (2026-12-09)
+- **Superseded in part by ADR-047/049 (chrome + scroll settings); continuous scroll itself stands.**
 
 Two user-verified bugs on the Dell (17:33), both in the display path —
 the renderer is proven sharp (SSIM 0.976 vs pdftoppm @200 DPI), so
@@ -669,6 +670,7 @@ tests share the screen with him at all.
   `[session] restored 1 tabs`.
 
 ## ADR-015 — UI/UX rework (2026-12-10, Mistral item 5 + user feedback)
+- **Superseded by ADR-047 (single chrome layout zones).**
 
 Mistral's TASK-025 (global-search triage, per-doc hit counts,
 rail restructure, hits-per-page, Ctrl+wheel zoom, Fit page,
@@ -1047,6 +1049,7 @@ The re-run exited cleanly, no segfault.
   FAIL lines.
 
 ## ADR-017 — Annotations: highlights + notes summary (2026-12-10, Mistral Think item 1)
+- **Superseded in part by ADR-049 (H/N keys, popover; no tool switcher).**
 
 First item of the Think-mode phase (roadmap order in
 `docs/mistral-uiux-list-2026-12-10.md`): persistent highlights in
@@ -1218,6 +1221,7 @@ wins over a match scroll and a plain page scroll on its page.
   56–58 / 36–38 / 42–45 / 60–62 run unchanged around them.
 
 ## ADR-018 — Split view / side-by-side comparison (2026-12-10, Mistral Think item 2)
+- **Superseded in part by ADR-047 (split-only pane header, 25-75% divider).**
 
 Second item of the Think-mode phase (roadmap order in
 `docs/mistral-uiux-list-2026-12-10.md`): two panes in one window,
@@ -1677,6 +1681,7 @@ was already open there). Step 91 pins it: after a cross-doc jump,
   was added, per the "no animation that delays reading" rule.
 
 ## ADR-020 — Keyboard coverage + the jump-during-animation race (2026-12-10, Mistral Think item 4)
+- **Superseded by ADR-050 (binding table + focus contract + Esc chain).**
 
 Fourth item of the Think-mode phase (roadmap order in
 `docs/mistral-uiux-list-2026-12-10.md`): every panel and every
@@ -3840,6 +3845,7 @@ path, still saves on every mutation.
   reads.
 
 ## ADR-032 — Find-vs-global visual distinction (2026-12-10, Mistral Think Tier 4 item)
+- **Superseded by ADR-048 (unified drawer, pine outline both scopes).**
 
 Mistral's Tier 4 line: "Find-in-page vs. global search distinction
 made visually obvious (different panel, different accent color), so
@@ -4220,6 +4226,7 @@ the filename is what the tab strip has always shown.
   the standing limit since v1). The visual judgement is his.
 
 ## ADR-034 — Floating bottom nav pill (2026-12-11, Folio top-3 item 1)
+- **Superseded by ADR-047 (pill deleted).**
 
 His pick 2026-12-11 10:39 ("Build the top 3") from the Folio
 design study (`~/workspace/folio-study/DESIGN-INSPIRATION.md`
@@ -4305,6 +4312,7 @@ inspiration from its open-source code instead).
   run's "12 matches on p.1" pin (step 163) holds.
 
 ## ADR-035 — Select / Highlight tool switcher (2026-12-11, Folio top-3 item 2)
+- **Superseded by ADR-049 (V/H switcher deleted; H/N + Alt+drag).**
 
 Folio study §2.2: a mode switcher (Select / Highlight) so a
 text drag in Highlight mode commits a highlight on release —
@@ -4355,6 +4363,7 @@ ADR-017), never a third-party editor mode machine.
   left as found (create + delete = the original file).
 
 ## ADR-036 — Per-page grouped find results (2026-12-11, Folio top-3 item 3)
+- **Superseded by ADR-048 (drawer serves both scopes).**
 
 Folio study §2.4: per-document find results grouped by page —
 "Page N · M matches" + a snippet with the match highlighted,
@@ -4475,6 +4484,7 @@ wider window.
   The visual judgement is his.
 
 ## ADR-037: Two user-selectable chrome modes (Qwen spec round, 2026-12-11)
+- **Superseded by ADR-047 (one chrome; modes deleted).**
 - Context: Qwen's spec deletes the floating bottom pill; Urbish chose
   both: "create both let user choose" "in the app setting".
 - Decision: Settings (toolbar button, ☰ menu, empty-state button)
@@ -4512,6 +4522,7 @@ wider window.
   reorders (active/split indices remapped). Reopen stays ADR-029.
 
 ## ADR-040: Sidebar collapse, Bookmarks tab, thumbnail density/grid
+- **Superseded in part by ADR-047/049 (panel 180-320, density 1-3, fixed 2-column thumbnails).**
 - Sidebar collapses to a 44pt icon rail (×, Ctrl+Alt+S, toolbar,
   Settings, menu); collapsed state + expanded width + density
   persist; collapsed width never overwrites expanded width.
@@ -4557,6 +4568,7 @@ wider window.
   fit shortcuts); Ctrl+4 = Bookmarks.
 
 ## ADR-044: Find bar placement (reaffirmed)
+- **Superseded by ADR-048 (results drawer replaces find bar + panels).**
 - Find bar stays a top panel, not pane-header/floating: floating it
   shifts canvas geometry pinned by many self-test steps and can
   occlude page text — the exact fault Qwen flags for the pill.
@@ -4578,3 +4590,399 @@ wider window.
   235→~209 with icon tabs; export wording highlights→annotations.
 - App left open on Dell (PID 197162) on three study PDFs, dark,
   pill default. Visual judgement is Urbish's (screenshots blocked).
+
+## ADR-045: Atomic persistence (GLM Phase 1, 2026-12-11)
+- All JSON state (session, bookmarks, annotation sidecars) writes
+  through `src/jsonfile.rs`: write to a temp file in the same
+  directory, fsync, rename over the target, keep the previous good
+  copy as `.bak`. Load falls back to `.bak` when the main file is
+  missing or corrupt, so a crash mid-save can no longer truncate
+  the only copy (the critical flaw GLM found).
+- Consequence for tests: deleting `session.json` alone resurrects
+  the `.bak`; scripts delete both, after waiting for process exit.
+
+## ADR-046: Byte-exact path keys (GLM Phase 1, 2026-12-11)
+- Document identity in session/bookmarks/sidecars is the canonical
+  path encoded as raw bytes (`src/pathkey.rs`), not a lossy UTF-8
+  string: non-UTF-8 filenames round-trip, and two distinct paths
+  can never collide through replacement characters. Old string
+  keys still load (migrated on next save).
+
+## ADR-047: Chrome unification — one chrome, pill deleted (GLM redesign, 2026-12-11)
+- Supersedes ADR-034 (floating pill) and ADR-037 (two chrome
+  modes). Urbish's binding call: full GLM redesign knowing the
+  delete list. `ChromeMode`, the pill, its fullscreen fade, and
+  every mode branch are deleted; old `chrome_mode` session keys
+  are ignored on load.
+- Layout zones are exact: tab strip 36 (tabs cap 180, middle
+  ellipsis, overflow chevron, drag reorder, `+` dialog), toolbar
+  40 with exactly 7 controls (Open / Find / Bookmark / Fit / Dark
+  / Split / menu), icon rail 44 (T/O/N/B 36px targets, pine 3px
+  active bar, collapse chevron), side panel 240 (resizable
+  180-320, divider commits on release, double-click collapses,
+  width persists), results drawer 320 right, status strip 28.
+- The status strip is the sole page/zoom readout (`p. N/M` click
+  = go-to, zoom -/%/+, fit; right: document name + pages, 24x4
+  progress with guarded drag). Pane headers (24px filename chip +
+  close) exist only while split. Split is 50/50, divider clamped
+  25-75%, panes under 320px auto-unsplit with a toast.
+- Canvas is paper `#e9e9e9`; fit-width pages centre at max 0.85
+  pane width. Panels push the canvas — it is never occluded; only
+  prompts, toasts, and the selection popover float.
+
+## ADR-048: Unified results drawer (GLM redesign, 2026-12-11)
+- Supersedes ADR-032 (find-vs-global visual distinction), ADR-036
+  (per-page results panel), and ADR-044 (find bar placement). One
+  320px right drawer serves both scopes: field, segmented
+  [This document | All documents], counter. The query carries
+  across scopes; `/` opens document scope, Ctrl+Shift+F global,
+  F3/Shift+F3 and Enter step.
+- Same row anatomy in both scopes (`Page N · M matches` + snippet
+  with the hit tinted); document scope groups by page, global by
+  document. The current match carries the pine outline in both
+  scopes — the amber identity is deleted. Scanning shows a
+  `Scanning… n/m documents · Esc stops` footer; a partial scan
+  offers Resume. Esc blurs the field first, then closes; click
+  away closes. The drawer pushes the canvas (150ms), never floats.
+
+## ADR-049: Deletions (GLM redesign, 2026-12-11)
+- Deleted: chrome modes + pill (ADR-047), amber identity +
+  separate global panel (ADR-048), per-doc find panel + Results
+  toggle, the rail density slider (Settings density 1-3 instead;
+  thumbnails are a fixed 2-column grid, current-page pine border
+  and viewport overlay kept), the V/H toolbar switcher, and dead
+  self-test bookkeeping (`V13Baseline`).
+- Tools are not toolbar buttons: Select is the default drag,
+  Alt+drag highlights while dragging, the selection popover and
+  H (highlight selection, last colour) / N (note on selection)
+  cover annotation. Hold Space remains temporary hand pan.
+- Scroll acceleration and middle-click autoscroll are KEPT (the
+  GLM mouse map + Settings Reading toggles); an earlier paraphrase
+  said delete, the report says keep — the report wins.
+
+## ADR-050: Keyboard contract + binding table (GLM redesign, 2026-12-11)
+- One `BINDINGS` const is the single source for the Ctrl+/ help
+  window. Table 11 bindings include `p` fit page, `w` fit width,
+  `R` rotate, Ctrl+K command palette (pages/tabs/outline/recents,
+  filtered), Ctrl+, Settings, Ctrl+Tab split-aware cycle,
+  `g`/Ctrl+G go-to, `/` find.
+- Focus contract: a focused text field suppresses single-letter
+  bindings; Enter/Esc/Tab pass through. One Esc chain, in order:
+  selection popover, command palette, go-to/password/document-info
+  modals, stop global scan, drawer blur then close, autoscroll,
+  fullscreen, Settings, Help.
+
+## ADR-051: Tokens, type, motion (GLM redesign, 2026-12-11)
+- Colour tokens (light/dark): canvas, page, ink, ink-2, hairline,
+  pine `#0c3b3c`, pine-wash, match, match-cur, select. Type
+  13 semibold / 12 / 11. Spacing 4/8/12/16. Radii 4 inputs, 8
+  panels/popovers/toasts/modals; 12 retired with the pill. One
+  elevation level. Motion: 150ms drawer/panel/zoom, 120ms rail
+  collapse, instant everything else. No gradients, emoji icons,
+  pulsing dots, or placeholder copy.
+
+## ADR-052: Settings, theme, empty state (GLM redesign, 2026-12-11)
+- One Settings window, four groups: Theme Light/Dark/Auto (Auto
+  follows `ctx.system_theme()` live), Rail density 1-3 + panel
+  width, Reading (scroll acceleration on/off, autoscroll speed),
+  Advanced (self-test toggle, data folder path). The chrome-mode
+  setting is deleted; old `dark_mode`/density fields migrate.
+- Empty state: wordmark, Restore last session (n docs) when
+  restorable, Open PDF, up to 6 recents (`name — folder · p.last`,
+  keys 1/2/3), muted "or drop a PDF anywhere". Empty search shows
+  copy + Try All documents. Scanned PDFs get a no-text-layer
+  banner on first open; render failures get a Retry button.
+- Go-to/password are centred modals with a dim scrim and uniform
+  validation; the password prompt shows the filename. Toasts are
+  bottom-left, max 3, 5s. Print remains deferred (greyed "not
+  yet" in the menu); 6400% zoom remains deferred.
+
+## ADR-053: Material tonal surfaces, no pure black/white (Urbish, 2026-12-11)
+- Urbish's direction: the theme must not be pure black or pure
+  white — offset grey/off-white tones, with "some Material theme
+  addition" adapted into the pine identity, not Material wholesale.
+- Named surface tokens: `surface`, `surface-container-low`,
+  `surface-container`, `surface-container-high`, `on-surface`
+  (ink/ink-2), plus state layers (hover 8-10%, pressed 12-16%
+  pine overlay blended over the surface).
+- Light: off-white surface `#f7f5f0`, container tiers
+  `#f1eee7`/`#eae6dc`/`#e2ddd1`, canvas surround `#e3dfd4`, page
+  paper near-white `#fcfaf5` (not pure #fff).
+- Dark: lifted grey surface `#1c1f1e`, tiers
+  `#222625`/`#282d2b`/`#313735`, canvas `#191c1b`, page slab
+  `#2e3331`. No pure #000 anywhere in chrome.
+- Applied consistently: tab strip/icon rail/status = container,
+  toolbar = surface, side panel/drawer = container-low,
+  popover/toasts/modals/settings = container-high (elevated),
+  canvas = surround tier. Text contrast stays AA on every tier.
+
+## ADR-054: Symmetric zoom margins, no clipped page edges (Urbish bug, 2026-12-11)
+- Bug (his use): at any zoom other than fit, line starts clipped;
+  left margin scaled with zoom, right margin zero. Root cause:
+  the canvas used `vertical_centered`, which centres an over-wide
+  page with its left edge at negative content x — outside the
+  ScrollArea's scroll range, unreachable.
+- Fix: explicit canvas content width = widest page + a symmetric
+  margin on both sides (5% of page width, clamped 24-120px, so
+  margins scale with zoom); each page row is allocated at content
+  width and the page centred inside it. At fit, centring within
+  the viewport already gives symmetric margins and no extra
+  content width is added. Both edges and both margins are always
+  inside the horizontal scroll range, single pane and split.
+- Self-test step 170 asserts 200%/400% single + split margins.
+
+## ADR-055: Every zoom anchors at the reading position (Urbish bug, 2026-12-11)
+- Bug (his testing, v0.28.0): scroll to mid-page-5, zoom in from
+  the toolbar — view jumps pages away; zoom out jumps back the
+  other way. Root cause: only Ctrl+wheel captured a zoom anchor
+  (ADR-024, cursor-centred). Toolbar zoom, `+`/`-` keys, and
+  fit-mode changes went through `set_zoom` with no anchor, so the
+  ScrollArea offset (in points) stayed put while the content
+  rescaled under it — the same offset names a different page at
+  every zoom.
+- Fix: `set_zoom` itself captures a viewport-centre anchor
+  (`anchor_for_viewport_centre`: page + fractions within it, the
+  ADR-024 shape) before changing mode, unless an anchor is
+  already live (Ctrl+wheel's cursor anchor wins; rapid repeat
+  steps keep the original point) or a jump is pending (the
+  jump's landing is the intent). The canvas re-derives the
+  offset from the anchor every frame of the 0.15s ease. Covers
+  toolbar, status strip, keyboard, fit width/page/actual, and
+  each split pane independently (the anchor is per tab).
+- Interaction with ADR-054: the anchor feed was passing the
+  VIEWPORT width as the content width, so above fit zoom the
+  anchored x and its clamp ignored the symmetric margins (right
+  margin unreachable via anchored zoom). It now computes the
+  content width from the current frame's page sizes
+  (`canvas_content_width`), and `anchor_scroll_offset` clamps x
+  to content width − viewport. Unit tests pin centre-fraction
+  preservation (in/out/round-trip) and margin symmetry +
+  reachability at 200%/400%, single (800) and split (500)
+  pane widths. Self-test step 171 asserts the same live:
+  mid-page-5 at 150%, zoom in, out (offset restored), 400%,
+  split, FitWidth — page + centre fraction hold, margins hold
+  at 400% single + split. Step 170 (ADR-054) unchanged.
+- Visible GUI run of step 171 deferred: Urbish was testing on
+  the Dell during this fix round; headless verification only.
+
+## ADR-056: Thumbnail density + multi-column grid deleted (Urbish, 2026-12-11)
+- Urbish's call, superseding the GLM density design (ADR-049's
+  fixed 2-column grid, ADR-052's Settings density 1-3, and
+  ADR-040's density/grid in full): thumbnails are a single
+  column at a fixed size (`THUMB_IMAGE_W` 150pt, centred in the
+  panel; only a panel narrower than image + padding shrinks it,
+  floor 40pt). No density control anywhere.
+- Deleted: Settings "Thumbnail density" radios, `rail_density`
+  app state + setter, `THUMB_COLS` grid loop, density factor.
+  Session fields `rail_density` and legacy `thumbnail_density`
+  are removed from the schema; old session files carrying either
+  key still load (serde ignores unknown fields) with tabs,
+  theme, rail width and recents intact, and the keys are absent
+  from the next save — pinned by
+  `session_with_deleted_density_keys_still_loads`.
+- Self-test step 165 now asserts single-column fixed-size
+  thumbnail rects (one centre x, strictly increasing tops,
+  fixed width) and no density key in the saved session, in
+  place of the old density-persist assertion.
+
+## ADR-057: Floating find bar; panel only on expand (Urbish, 2026-12-11)
+- His live-testing report: clicking Find opened the side panel,
+  crushing the right split PDF to a sliver; clicking that PDF
+  closed Find (click-away). Supersedes the drawer-default parts
+  of ADR-015/036/047 (drawer on open, Esc-blur-then-close,
+  click-away close, split-closes-find) and the per-tab find
+  ownership. The grouped results list, yellow/orange highlights,
+  Enter/Shift+Enter, F3, synchronous Poppler search, and global
+  dedupe/tab-keying/wrong-tab guard are unchanged.
+- Default find is a compact floating bar (egui::Area, top-right
+  of the canvas below the toolbar — never over the status
+  strip; container-high tonal surface, 8px radius, soft
+  shadow): x, field, count, Next, Previous, Options. Ctrl+F,
+  `/`, and toolbar Find open it; it shifts no layout (split
+  panes stay exactly as they are) and pane clicks/scroll/zoom/
+  focus swaps never dismiss it. Clicking a split pane now also
+  focuses it. Only x, Esc, or the toolbar toggle closes it.
+- Options dropdown (no panel needed): All documents toggle,
+  Match case toggle (Poppler `find_text_with_options`,
+  CASE_SENSITIVE), Show results panel. Global search is fully
+  usable from the bar. Ctrl+Shift+F opens the bar with
+  All-documents on (panel only if already expanded).
+- Scope follows the active PDF (his 22:49 refinement): default
+  scope is the focused pane's document only. In All-documents
+  mode the query applies everywhere, but the bar's count names
+  and reflects the ACTIVE document ("3 of 42 in CDC.pdf", plus
+  an "All documents" chip); swapping pane focus, switching
+  tabs, or opening a PDF re-scopes instantly (a newly opened
+  document triggers a rescan). Next/Previous walk the active
+  document's matches; at its boundary they advance to the next
+  document, which becomes active (wrapping) — chosen over
+  wrap-within-document so cross-document walking still works,
+  predictably, with the count label announcing the switch.
+  Toggling All-documents off returns to active-only, query kept.
+- Only expanding to the full results panel changes layout:
+  single-pane keeps the 320 drawer, capped so the canvas keeps
+  a 320 working width; split puts the active PDF on the left at
+  working size and collapses the inactive PDF to an 88pt
+  button-like strip (filename + page count, hover state);
+  clicking the strip swaps focus. Closing/collapsing the panel
+  restores the prior split (the split_left PanelState held the
+  width; pane assignment is untouched, focus follows the
+  current active PDF if the user swapped via the strip).
+- One find session for the window (query, match-case, UI state
+  Closed/Bar/Options/Panel; scope stays `global_open`)
+  targeting the focused pane/tab. Per-tab SearchState still
+  owns matches/highlights; `Tab::find_open` is now only a
+  mirror on the focused tab (session save + F3 gate).
+  Retargeting recomputes matches without jumping/scrolling.
+  Persistence unchanged in shape: only the focused tab's open
+  find saves (query + cursor); panel-expanded, scope, and
+  match-case are not persisted, and old session files load
+  (a restored find opens as the bar).
+- Esc chain: Options dropdown first, then a running global
+  scan stops, then bar/panel closes. No blur step, no
+  click-away anywhere in find.
+- Unit tests: session transitions/Esc, retarget preservation,
+  bar count wording, panel-width cap, expanded-split geometry,
+  global active-doc position/step (boundary advance + wrap),
+  Poppler flag mapping. GUI steps 174-181
+  (`PDFVIEWER_SELFTEST_V30=1`, `scripts/gui-test-v30-dell.sh`)
+  cover bar-in-split no-shift, focus/scroll/zoom survival,
+  Options global, focus-follow both ways, tab re-scope,
+  toggle-off, expand/strip/swap, restore, Esc chain, match
+  case. Visible run DEFERRED: Urbish was testing on the Dell
+  (PID 238734 untouched); headless verification only.
+
+## ADR-058 — Panel-collapse keeps strip layout until drawer closes; suite annotations isolation (2026-12-12)
+
+First visible v30 suite run (Urbish authorized 01:50): 8 FAILs,
+three root causes.
+
+- Step 180 (real bug): collapsing the expanded results panel in
+  split mode dropped to the normal split layout while the drawer
+  was still animating closed. Panes laid out in the
+  drawer-squeezed width (448/149), the stored split_left width
+  was clamped, and the 320px auto-unsplit guard killed the
+  split — closing the panel destroyed the layout it promised to
+  restore. Fix: the ADR-057 strip layout persists while
+  `drawer_drawn_width > 2.0`, and the auto-unsplit guard also
+  stands down during the animation. The transition to the
+  restored split happens only once the drawer is fully closed.
+- Step 49 (stale test): expected global triage from no current
+  result to land on result 0 / wrap to last. ADR-057 changed
+  stepping to follow the active document; the step now asserts
+  landing on the active document's first result, then the
+  previous result (wrapping at list start).
+- Steps 70/72/41/73 (test isolation): a leftover "test note:
+  compiler def" highlight in the real annotations dir broke
+  exact-count assertions (and the steps delete highlights, a
+  risk to Urbish's own). The suite now backs up the whole
+  annotations directory before launch 1 (recovering an
+  interrupted run's backup first) and restores it before the
+  final relaunch, like bookmarks.json.
+- Version 0.30.1.
+
+## ADR-059: Fit-width fills the pane; lifted off-black theme; soft dark PDF (Urbish, 2026-12-12)
+
+- His live-testing report (v0.30.1): the page sat in an empty
+  padded frame on both sides and he had to zoom to fill it;
+  the dark theme was almost pure black; dark-PDF inversion was
+  harsh. Supersedes the 0.85-pane-width fit cap (GLM 5.3) and
+  pushes ADR-053 further.
+- Fit-width is now exactly pane width (`fit_width_pct`): the
+  page fills the pane edge-to-edge, no dead frame, no page
+  border/shadow box. Scrollbars float (egui 0.38), so no
+  horizontal scrollbar appears at fit. ADR-054 is preserved
+  above fit: symmetric margins, both edges reachable.
+  Fit-page is capped by the (now full) fit-width zoom.
+- Dark tokens lifted again, no channel below #24 in any tier:
+  canvas `#242827`, surface `#2a2e2d`, container-low `#303534`,
+  container `#363c3a`, container-high `#414845`, page slab
+  `#3a403e`, ink `#eceeec`, ink-2 `#b8beba`, dark accent
+  `#5fb8a6`. Light theme stays off-white. Ink/ink-2 AA (>=4.5:1)
+  on every tier is unit-tested with real contrast math.
+- Dark PDF: inversion compresses lightness into a soft band
+  [0.14, 0.85] (`dark_pdf_lightness`) and scales saturation by
+  0.85 — white page becomes dark grey (36), black text soft
+  grey-white (217), figures keep hue without glowing. Contrast
+  ~11:1. One-way softening: double inversion no longer returns
+  the original (test updated to pin the band, monotonicity,
+  and hue dominance instead).
+
+## ADR-060: Live find; Enter steps (Urbish bug, 2026-12-12)
+
+- Bug: click Find, type, Enter did nothing; searching only
+  started on Next. Root cause: egui's singleline TextEdit
+  surrenders focus on Enter, so `resp.has_focus()` was already
+  false on the Enter frame and the handler never fired (both
+  the bar and the panel field). Fix: accept `lost_focus()` too,
+  and refocus the field after stepping so repeated Enter works.
+- Typing now searches live: per-document on the keystroke
+  (synchronous Poppler, highlights + count update, view does
+  not jump, no current match yet); All-documents debounced
+  250ms so fast typing does not restart the multi-document
+  scan per character. First Enter lands on the first match,
+  Shift+Enter on the last, later Enters step/wrap. Enter
+  inside the debounce window starts the scan and queues the
+  step behind it, so it still lands on a match.
+- An uncommitted query stepped with F3/Enter now goes through
+  the same live recompute + step (Shift+Enter lands on the
+  last match, not the first).
+
+## ADR-061: Find bar at the bottom (Urbish, 2026-12-12)
+
+- Supersedes ADR-057's top-right placement only: the floating
+  bar anchors bottom-right, clear of the bottom stack (status
+  strip + scrub row, ADR-063); Options opens upward from the
+  bar. Everything else in ADR-057 stands (no layout shift, no
+  click-away, active-PDF scope, expand-to-panel, strip).
+
+## ADR-062: No PDF title header; split focus ring (Urbish, 2026-12-12)
+
+- The split pane header (filename chip + close, 24px above
+  every split page) is deleted — tabs already name the PDF.
+  Focus in split is a 2px accent ring inside the focused
+  pane's edges; the unfocused pane has none. Close-split
+  remains on the toolbar toggle and Ctrl+\. The collapsed
+  inactive strip in expanded-find split KEEPS its filename:
+  there the strip is the button (ADR-057 unchanged).
+- Self-test step 167 now asserts exactly one ringed pane
+  instead of a header; step 185 re-asserts ring + strip.
+
+## ADR-063: Bottom scrub bar (Urbish, 2026-12-12)
+
+- The horizontal page scroller was a 24x4 progress nub in the
+  status strip — too tiny to grab. It is now its own 24px row
+  above the status strip: visible track (6px), grabbable
+  thumb (20x16, accent outline, hover/drag state layer), the
+  whole row is the hit area, and a `Page N / M` label at the
+  left names the target page while dragging. Click/drag jumps
+  through the same `jump_to_doc_frac` path; history records
+  once per gesture. Thumb geometry is pure/unit-tested (thumb
+  fully on track at both ends, x<->frac inverse, clamping).
+- Bottom stack, no overlaps: status strip (28) at the very
+  bottom, scrub row (24) above it, find bar floating above
+  both when open (ADR-061), Options above the find bar.
+  Fullscreen hides status + scrub as before.
+- Split: the bar targets the active tab, which follows pane
+  focus — a focus swap re-targets it (label page count
+  follows the newly active document; step 187 asserts this).
+- Version 0.31.0. GUI steps 182-187
+  (`PDFVIEWER_SELFTEST_V31=1`, `scripts/gui-test-v31-dell.sh`):
+  fit fills pane, live find + Enter/Shift+Enter + bottom bar,
+  Options upward + debounced global live, ring + strip,
+  theme/band, scrub geometry + simulated drag + re-target.
+
+### ADR-059 correction (Urbish, 2026-12-12 04:35)
+
+His exact dark-mode spec supersedes the soft-band values
+above: simply reversed with grey. Light mode unchanged (white
+page, dark text). Dark mode: page white maps to mid grey
+(lightness 0.33 = 84 — clearly grey, visibly lighter than the
+off-black canvas `#242827`, not near-black), black text maps
+to white (255), mid-tones interpolate linearly, saturation
+x0.85 for figures. White-on-grey contrast ~7.8:1. The pending
+page slab matches the grey page (`#545856`). Step 115 now
+asserts the inverted mean in the grey band (60..130); step 186
+asserts rendered-page modal background in 70..110 with text
+pixels >= 250, light background >= 250. Chrome/canvas stays
+off-black grey as before.

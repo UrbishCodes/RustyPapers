@@ -36,7 +36,10 @@
 //! - an out-of-range page or a non-finite/out-of-range fixed zoom →
 //!   clamped / treated as FitWidth at restore time.
 
+use crate::jsonfile::{self, LoadOutcome};
+use crate::pathkey;
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Maximum recent files kept (most-recent-first).
@@ -82,17 +85,21 @@ pub enum SavedLeftTab {
     Bookmarks,
 }
 
-/// Which page/zoom chrome the user selected (Qwen spec round):
-/// the floating bottom pill, or pane headers plus the status bar.
-/// Pill is the default so existing sessions keep the v26 chrome.
+/// Theme choice (GLM redesign, ADR-048): Light / Dark / Auto.
+/// Auto follows the system preference where egui can read it.
+/// Sessions written before v28 carry only `dark_mode`; that field
+/// migrates to Dark/Light on load (see `SessionStore::theme`).
+/// The pre-v28 `chrome_mode` key is simply ignored on load
+/// (serde skips unknown fields) — one chrome now, nothing to pick.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub enum SavedChromeMode {
+pub enum SavedTheme {
     #[default]
-    Pill,
-    PaneHeader,
+    Light,
+    Dark,
+    Auto,
 }
 
-fn default_thumbnail_density() -> f32 {
+fn default_autoscroll_speed() -> f32 {
     1.0
 }
 
@@ -129,10 +136,11 @@ fn default_true() -> bool {
     true
 }
 
-/// Default rail width (points) when the session file has none — the
-/// same `default_size(170.0)` the panel used before ADR-021.
+/// Default side-panel width (points) when the session file has
+/// none — GLM zone geometry: panel 240 beside the 44 icon rail,
+/// resizable 180-320.
 pub fn default_rail_width() -> f32 {
-    170.0
+    240.0
 }
 
 /// One open tab, as saved.
@@ -222,18 +230,35 @@ pub struct Session {
     /// — in one per-app flag, not per tab. A file written before
     /// this field existed restores light (the default), so old
     /// sessions never surprise the user with an inverted page.
+    /// Legacy dark-mode flag (ADR-026), kept for downgrade
+    /// compatibility and migrated into `theme` when that key is
+    /// absent. New writes mirror the resolved theme here.
     #[serde(default)]
     pub dark_mode: bool,
-    /// Selected chrome mode. Old files default to the pill.
+    /// Theme choice (v28). `None` = pre-v28 file: migrate from
+    /// `dark_mode`.
     #[serde(default)]
-    pub chrome_mode: SavedChromeMode,
-    /// Whether the left rail is collapsed to its 44pt icon rail.
+    pub theme: Option<SavedTheme>,
+    /// Whether the side panel is collapsed to the 44pt icon rail.
     /// The expanded width remains in `rail_width` while collapsed.
     #[serde(default)]
     pub sidebar_collapsed: bool,
-    /// Thumbnail cell density, 0.8..=2.0 (1.0 is the v26 size).
-    #[serde(default = "default_thumbnail_density")]
-    pub thumbnail_density: f32,
+    // ADR-056: the thumbnail density setting is deleted
+    // (single-column fixed-size thumbnails). Old session files
+    // carrying `thumbnail_density` / `rail_density` keys still
+    // load — serde ignores unknown fields — and the keys are
+    // gone from the next save. Nothing migrates; there is no
+    // setting left to migrate into.
+    /// Reading: wheel scroll acceleration on/off (kept per GLM
+    /// mouse map; Settings toggle).
+    #[serde(default = "default_true")]
+    pub scroll_acceleration: bool,
+    /// Reading: middle-click autoscroll speed multiplier.
+    #[serde(default = "default_autoscroll_speed")]
+    pub autoscroll_speed: f32,
+    /// Advanced: honour PDFVIEWER_SELFTEST on the next launch.
+    #[serde(default = "default_true")]
+    pub selftest_enabled: bool,
     /// Last-used annotation colour name. Stored as a string so an
     /// unknown future value can fall back in the UI layer.
     #[serde(default = "default_highlight_color")]
@@ -248,9 +273,11 @@ impl Default for Session {
             recent: Vec::new(),
             rail_width: 0.0,
             dark_mode: false,
-            chrome_mode: SavedChromeMode::default(),
+            theme: None,
             sidebar_collapsed: false,
-            thumbnail_density: default_thumbnail_density(),
+            scroll_acceleration: true,
+            autoscroll_speed: default_autoscroll_speed(),
+            selftest_enabled: true,
             highlight_color: default_highlight_color(),
         }
     }
@@ -263,6 +290,9 @@ fn default_session_path() -> PathBuf {
 pub struct SessionStore {
     path: PathBuf,
     session: Session,
+    /// How the on-disk file loaded (F1) — the app toasts a recovery
+    /// once instead of hiding it.
+    load_outcome: LoadOutcome,
 }
 
 impl SessionStore {
@@ -273,12 +303,30 @@ impl SessionStore {
     }
 
     /// Load from an explicit path (the unit tests' entry point).
+    /// A corrupt file recovers from its `.bak` generation or is
+    /// quarantined (F1) — never silently empty-then-overwritten by
+    /// the first scroll's save, which was the C1 data-loss chain.
     pub fn load_at(path: PathBuf) -> SessionStore {
-        let session = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        SessionStore { path, session }
+        let (session, load_outcome) = match jsonfile::load_or_backup(&path) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!(
+                    "[session] {} unreadable ({e}) — quarantined, starting empty",
+                    path.display()
+                );
+                (Session::default(), LoadOutcome::Quarantined)
+            }
+        };
+        SessionStore {
+            path,
+            session,
+            load_outcome,
+        }
+    }
+
+    /// How `session.json` loaded at startup (F1 recovery notice).
+    pub fn load_outcome(&self) -> LoadOutcome {
+        self.load_outcome
     }
 
     /// Path of the session file (the self-test reads it back to verify
@@ -299,7 +347,7 @@ impl SessionStore {
         self.session
             .tabs
             .iter()
-            .filter(|t| Path::new(&t.path).exists())
+            .filter(|t| pathkey::decode_stored(&t.path).exists())
             .cloned()
             .collect()
     }
@@ -313,33 +361,30 @@ impl SessionStore {
     /// deduped by canonical path, capped at `MAX_RECENT_FILES`.
     /// Persists immediately — the recent list must survive a kill
     /// (SIGTERM), not just a clean exit.
-    pub fn touch_recent(&mut self, path: &Path) {
-        let canon = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
+    pub fn touch_recent(&mut self, path: &Path) -> io::Result<()> {
+        // Byte-based identity (F12): UTF-8 paths store as themselves
+        // (identical to older builds); non-UTF-8 names store their
+        // raw bytes hex-encoded, so distinct files stay distinct
+        // and decode_stored reopens the exact file.
+        let canon = pathkey::identity(path);
         self.session.recent.retain(|p| p != &canon);
         self.session.recent.insert(0, canon);
         self.session.recent.truncate(MAX_RECENT_FILES);
-        self.save();
+        self.save()
     }
 
     /// Remove a path from the recent list (if present) and persist.
     /// The password self-test uses this to undo opening its throwaway
     /// protected test PDF, so the recent list still holds exactly the
     /// three study PDFs afterwards.
-    pub fn remove_recent(&mut self, path: &Path) {
-        let canon = path
-            .canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
+    pub fn remove_recent(&mut self, path: &Path) -> io::Result<()> {
+        let canon = pathkey::identity(path);
         let before = self.session.recent.len();
         self.session.recent.retain(|p| p != &canon);
         if self.session.recent.len() != before {
-            self.save();
+            return self.save();
         }
+        Ok(())
     }
 
     /// Replace the saved tab list + active index, keeping the recent
@@ -347,10 +392,10 @@ impl SessionStore {
     /// state changes (snapshot-diffed, at most once per frame) and on
     /// clean exit — so a kill after any visible state change still
     /// restores that state.
-    pub fn snapshot(&mut self, tabs: Vec<SavedTab>, active: usize) {
+    pub fn snapshot(&mut self, tabs: Vec<SavedTab>, active: usize) -> io::Result<()> {
         self.session.tabs = tabs;
         self.session.active = active;
-        self.save();
+        self.save()
     }
 
     /// Current saved tabs + active index, for the app's snapshot diff.
@@ -363,7 +408,9 @@ impl SessionStore {
     /// or the file predates the field.
     pub fn rail_width(&self) -> f32 {
         if self.session.rail_width > 0.0 {
-            self.session.rail_width
+            // Pre-v28 files stored the whole rail incl. what is now
+            // the separate icon rail; clamp into the panel range.
+            self.session.rail_width.clamp(180.0, 320.0)
         } else {
             default_rail_width()
         }
@@ -372,88 +419,129 @@ impl SessionStore {
     /// Record a new rail width and persist it when it changed
     /// (ADR-021) — the snapshot-diffed save point, so a resized rail
     /// survives a SIGTERM kill exactly like a tab change does.
-    pub fn set_rail_width(&mut self, width: f32) {
+    pub fn set_rail_width(&mut self, width: f32) -> io::Result<()> {
+        let width = width.clamp(180.0, 320.0);
         if (width - self.session.rail_width).abs() > 0.5 {
             self.session.rail_width = width;
-            self.save();
+            return self.save();
         }
+        Ok(())
     }
 
-    /// Saved dark mode (ADR-026).
+    /// Saved dark mode (ADR-026), resolved from the theme choice.
     pub fn dark_mode(&self) -> bool {
         self.session.dark_mode
     }
 
-    /// Record a dark-mode change and persist it when it changed
-    /// (ADR-026) — the snapshot-diffed save point, so a mode toggle
-    /// survives a SIGTERM kill exactly like a tab change does.
-    pub fn set_dark_mode(&mut self, dark: bool) {
-        if self.session.dark_mode != dark {
-            self.session.dark_mode = dark;
-            self.save();
-        }
+    /// Theme choice, migrating a pre-v28 `dark_mode` flag.
+    pub fn theme(&self) -> SavedTheme {
+        self.session.theme.unwrap_or(if self.session.dark_mode {
+            SavedTheme::Dark
+        } else {
+            SavedTheme::Light
+        })
     }
 
-    pub fn chrome_mode(&self) -> SavedChromeMode {
-        self.session.chrome_mode
+    /// Record a theme change; `resolved_dark` mirrors into the
+    /// legacy flag so an older build still opens in the same mode.
+    pub fn set_theme(&mut self, theme: SavedTheme, resolved_dark: bool) -> io::Result<()> {
+        if self.theme() != theme || self.session.dark_mode != resolved_dark {
+            self.session.theme = Some(theme);
+            self.session.dark_mode = resolved_dark;
+            return self.save();
+        }
+        Ok(())
     }
 
-    pub fn set_chrome_mode(&mut self, mode: SavedChromeMode) {
-        if self.session.chrome_mode != mode {
-            self.session.chrome_mode = mode;
-            self.save();
-        }
+    /// Record a dark-mode change (toolbar Dark toggle): an explicit
+    /// Light/Dark choice, persisted like any theme change.
+    pub fn set_dark_mode(&mut self, dark: bool) -> io::Result<()> {
+        self.set_theme(
+            if dark {
+                SavedTheme::Dark
+            } else {
+                SavedTheme::Light
+            },
+            dark,
+        )
     }
 
     pub fn sidebar_collapsed(&self) -> bool {
         self.session.sidebar_collapsed
     }
 
-    pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool) -> io::Result<()> {
         if self.session.sidebar_collapsed != collapsed {
             self.session.sidebar_collapsed = collapsed;
-            self.save();
+            return self.save();
         }
+        Ok(())
     }
 
-    pub fn thumbnail_density(&self) -> f32 {
-        if self.session.thumbnail_density.is_finite() {
-            self.session.thumbnail_density.clamp(0.8, 2.0)
+    pub fn scroll_acceleration(&self) -> bool {
+        self.session.scroll_acceleration
+    }
+
+    pub fn set_scroll_acceleration(&mut self, on: bool) -> io::Result<()> {
+        if self.session.scroll_acceleration != on {
+            self.session.scroll_acceleration = on;
+            return self.save();
+        }
+        Ok(())
+    }
+
+    pub fn autoscroll_speed(&self) -> f32 {
+        if self.session.autoscroll_speed.is_finite() {
+            self.session.autoscroll_speed.clamp(0.25, 3.0)
         } else {
             1.0
         }
     }
 
-    pub fn set_thumbnail_density(&mut self, density: f32) {
-        let density = if density.is_finite() {
-            density.clamp(0.8, 2.0)
+    pub fn set_autoscroll_speed(&mut self, speed: f32) -> io::Result<()> {
+        let speed = if speed.is_finite() {
+            speed.clamp(0.25, 3.0)
         } else {
             1.0
         };
-        if (self.session.thumbnail_density - density).abs() > 0.001 {
-            self.session.thumbnail_density = density;
-            self.save();
+        if (self.autoscroll_speed() - speed).abs() > 0.001 {
+            self.session.autoscroll_speed = speed;
+            return self.save();
         }
+        Ok(())
+    }
+
+    pub fn selftest_enabled(&self) -> bool {
+        self.session.selftest_enabled
+    }
+
+    pub fn set_selftest_enabled(&mut self, on: bool) -> io::Result<()> {
+        if self.session.selftest_enabled != on {
+            self.session.selftest_enabled = on;
+            return self.save();
+        }
+        Ok(())
     }
 
     pub fn highlight_color(&self) -> &str {
         &self.session.highlight_color
     }
 
-    pub fn set_highlight_color(&mut self, color: &str) {
+    pub fn set_highlight_color(&mut self, color: &str) -> io::Result<()> {
         if self.session.highlight_color != color {
             self.session.highlight_color = color.to_string();
-            self.save();
+            return self.save();
         }
+        Ok(())
     }
 
-    fn save(&self) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&self.session) {
-            let _ = std::fs::write(&self.path, json);
-        }
+    /// Persist atomically with one `.bak` generation (F1). Errors
+    /// are returned, never swallowed. (Phase 2 debounces how often
+    /// the app calls the mutators that land here — H4/F5.)
+    fn save(&self) -> io::Result<()> {
+        let json = serde_json::to_string_pretty(&self.session)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        jsonfile::write_atomic(&self.path, &json)
     }
 }
 
@@ -464,7 +552,12 @@ mod tests {
     fn tmp_path(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!("pdfviewer-session-test-{name}.json"));
+        // Remove the .bak/.corrupt generations too (F1): a leftover
+        // backup from a previous run would (correctly) be recovered
+        // and poison this run's fresh-start assertions.
         let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(jsonfile::backup_path(&p));
+        let _ = std::fs::remove_file(format!("{}.corrupt", p.display()));
         p
     }
 
@@ -503,9 +596,11 @@ mod tests {
             recent: vec!["/tmp/b.pdf".to_string(), "/tmp/a.pdf".to_string()],
             rail_width: 260.0,
             dark_mode: true,
-            chrome_mode: SavedChromeMode::PaneHeader,
+            theme: Some(SavedTheme::Dark),
             sidebar_collapsed: true,
-            thumbnail_density: 1.4,
+            scroll_acceleration: true,
+            autoscroll_speed: 1.0,
+            selftest_enabled: true,
             highlight_color: "Pink".to_string(),
         }
     }
@@ -515,7 +610,7 @@ mod tests {
         let path = tmp_path("roundtrip");
         let mut store = SessionStore::load_at(path.clone());
         let want = sample_session();
-        store.snapshot(want.tabs.clone(), want.active);
+        store.snapshot(want.tabs.clone(), want.active).unwrap();
         // Recent is not part of snapshot(); set it via touch_recent
         // order instead — here just check the tab/active half round-trips.
         let reloaded = SessionStore::load_at(path.clone());
@@ -538,9 +633,9 @@ mod tests {
     fn recent_list_most_recent_first_deduped() {
         let path = tmp_path("recent-order");
         let mut store = SessionStore::load_at(path.clone());
-        store.touch_recent(Path::new("/tmp/a.pdf"));
-        store.touch_recent(Path::new("/tmp/b.pdf"));
-        store.touch_recent(Path::new("/tmp/a.pdf"));
+        store.touch_recent(Path::new("/tmp/a.pdf")).unwrap();
+        store.touch_recent(Path::new("/tmp/b.pdf")).unwrap();
+        store.touch_recent(Path::new("/tmp/a.pdf")).unwrap();
         assert_eq!(
             store.recent(),
             &["/tmp/a.pdf".to_string(), "/tmp/b.pdf".to_string()],
@@ -557,7 +652,9 @@ mod tests {
         let path = tmp_path("recent-cap");
         let mut store = SessionStore::load_at(path.clone());
         for i in 0..12 {
-            store.touch_recent(Path::new(&format!("/tmp/f{i:02}.pdf")));
+            store
+                .touch_recent(Path::new(&format!("/tmp/f{i:02}.pdf")))
+                .unwrap();
         }
         assert_eq!(store.recent().len(), MAX_RECENT_FILES);
         assert_eq!(store.recent()[0], "/tmp/f11.pdf");
@@ -580,6 +677,21 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_session_recovers_from_bak() {
+        // F1/C1: corrupt primary + good .bak recovers detectably.
+        let path = tmp_path("recover");
+        let mut store = SessionStore::load_at(path.clone());
+        store.touch_recent(Path::new("/tmp/a.pdf")).unwrap();
+        store.touch_recent(Path::new("/tmp/b.pdf")).unwrap();
+        std::fs::write(&path, "{ truncated").unwrap();
+        let recovered = SessionStore::load_at(path.clone());
+        assert_eq!(recovered.load_outcome(), LoadOutcome::RecoveredFromBackup);
+        assert_eq!(recovered.recent(), &["/tmp/a.pdf".to_string()]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(jsonfile::backup_path(&path));
+    }
+
+    #[test]
     fn missing_session_file_means_empty_state() {
         let path = tmp_path("missing");
         let _ = std::fs::remove_file(&path);
@@ -596,25 +708,27 @@ mod tests {
         std::fs::write(&kept, b"%PDF-1.4 fake").unwrap();
         let path = tmp_path("missing-paths");
         let mut store = SessionStore::load_at(path.clone());
-        store.snapshot(
-            vec![
-                SavedTab {
-                    path: kept.to_string_lossy().into_owned(),
-                    page: 3,
-                    zoom: SavedZoom::FitWidth,
-                    rotation: 0,
-                    ..Default::default()
-                },
-                SavedTab {
-                    path: dir.join("gone.pdf").to_string_lossy().into_owned(),
-                    page: 0,
-                    zoom: SavedZoom::FitWidth,
-                    rotation: 0,
-                    ..Default::default()
-                },
-            ],
-            0,
-        );
+        store
+            .snapshot(
+                vec![
+                    SavedTab {
+                        path: kept.to_string_lossy().into_owned(),
+                        page: 3,
+                        zoom: SavedZoom::FitWidth,
+                        rotation: 0,
+                        ..Default::default()
+                    },
+                    SavedTab {
+                        path: dir.join("gone.pdf").to_string_lossy().into_owned(),
+                        page: 0,
+                        zoom: SavedZoom::FitWidth,
+                        rotation: 0,
+                        ..Default::default()
+                    },
+                ],
+                0,
+            )
+            .unwrap();
         let restorable = SessionStore::load_at(path.clone()).restorable_tabs();
         assert_eq!(restorable.len(), 1);
         assert_eq!(restorable[0].page, 3);
@@ -646,16 +760,18 @@ mod tests {
         // and not as FitWidth.
         let path = tmp_path("fitpage");
         let mut store = SessionStore::load_at(path.clone());
-        store.snapshot(
-            vec![SavedTab {
-                path: "/tmp/a.pdf".to_string(),
-                page: 2,
-                zoom: SavedZoom::FitPage,
-                rotation: 0,
-                ..Default::default()
-            }],
-            0,
-        );
+        store
+            .snapshot(
+                vec![SavedTab {
+                    path: "/tmp/a.pdf".to_string(),
+                    page: 2,
+                    zoom: SavedZoom::FitPage,
+                    rotation: 0,
+                    ..Default::default()
+                }],
+                0,
+            )
+            .unwrap();
         let reloaded = SessionStore::load_at(path.clone());
         assert_eq!(reloaded.session.tabs[0].zoom, SavedZoom::FitPage);
         let _ = std::fs::remove_file(&path);
@@ -668,16 +784,18 @@ mod tests {
         // still parses — it defaults to 0, unrotated.
         let path = tmp_path("rotation");
         let mut store = SessionStore::load_at(path.clone());
-        store.snapshot(
-            vec![SavedTab {
-                path: "/tmp/a.pdf".to_string(),
-                page: 2,
-                zoom: SavedZoom::FitWidth,
-                rotation: 3,
-                ..Default::default()
-            }],
-            0,
-        );
+        store
+            .snapshot(
+                vec![SavedTab {
+                    path: "/tmp/a.pdf".to_string(),
+                    page: 2,
+                    zoom: SavedZoom::FitWidth,
+                    rotation: 3,
+                    ..Default::default()
+                }],
+                0,
+            )
+            .unwrap();
         let reloaded = SessionStore::load_at(path.clone());
         assert_eq!(reloaded.session.tabs[0].rotation, 3);
         let _ = std::fs::remove_file(&path);
@@ -715,8 +833,8 @@ mod tests {
         let path = tmp_path("v13-roundtrip");
         let mut store = SessionStore::load_at(path.clone());
         let want = sample_session();
-        store.snapshot(want.tabs.clone(), want.active);
-        store.set_rail_width(want.rail_width);
+        store.snapshot(want.tabs.clone(), want.active).unwrap();
+        store.set_rail_width(want.rail_width).unwrap();
         let reloaded = SessionStore::load_at(path.clone());
         assert_eq!(reloaded.session.tabs, want.tabs);
         assert_eq!(reloaded.rail_width(), 260.0);
@@ -767,7 +885,7 @@ mod tests {
         assert!(tab.outline_expanded.is_empty());
         assert_eq!(tab.find, None);
         assert_eq!(tab.selection, None);
-        assert_eq!(old.rail_width(), 170.0);
+        assert_eq!(old.rail_width(), 240.0);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -777,8 +895,8 @@ mod tests {
         // pattern): setting the same width twice writes once.
         let path = tmp_path("rail-width");
         let mut store = SessionStore::load_at(path.clone());
-        assert_eq!(store.rail_width(), 170.0);
-        store.set_rail_width(260.0);
+        assert_eq!(store.rail_width(), 240.0);
+        store.set_rail_width(260.0).unwrap();
         assert_eq!(store.rail_width(), 260.0);
         let reloaded = SessionStore::load_at(path.clone());
         assert_eq!(reloaded.rail_width(), 260.0);
@@ -786,28 +904,80 @@ mod tests {
     }
 
     #[test]
-    fn qwen_settings_round_trip_and_default_on_old_format() {
-        let path = tmp_path("qwen-settings");
+    fn v28_settings_round_trip_and_migrate_old_format() {
+        // GLM redesign: theme/reading settings persist; a
+        // pre-v28 file (chrome_mode + density slider + dark_mode)
+        // loads with chrome_mode ignored and dark migrated to
+        // the Dark theme. ADR-056: density is deleted entirely —
+        // old density keys load as unknown fields and vanish
+        // from the next save (asserted below).
+        let path = tmp_path("v28-settings");
         let mut store = SessionStore::load_at(path.clone());
-        assert_eq!(store.chrome_mode(), SavedChromeMode::Pill);
+        assert_eq!(store.theme(), SavedTheme::Light);
         assert!(!store.sidebar_collapsed());
-        assert_eq!(store.thumbnail_density(), 1.0);
+        assert!(store.scroll_acceleration());
+        assert_eq!(store.autoscroll_speed(), 1.0);
+        assert!(store.selftest_enabled());
         assert_eq!(store.highlight_color(), "Yellow");
-        store.set_chrome_mode(SavedChromeMode::PaneHeader);
-        store.set_sidebar_collapsed(true);
-        store.set_thumbnail_density(9.0);
-        store.set_highlight_color("Purple");
+        store.set_theme(SavedTheme::Auto, true).unwrap();
+        store.set_sidebar_collapsed(true).unwrap();
+        store.set_scroll_acceleration(false).unwrap();
+        store.set_autoscroll_speed(1.5).unwrap();
+        store.set_highlight_color("Purple").unwrap();
         let reloaded = SessionStore::load_at(path.clone());
-        assert_eq!(reloaded.chrome_mode(), SavedChromeMode::PaneHeader);
+        assert_eq!(reloaded.theme(), SavedTheme::Auto);
+        assert!(reloaded.dark_mode(), "legacy flag mirrors resolved theme");
         assert!(reloaded.sidebar_collapsed());
-        assert_eq!(reloaded.thumbnail_density(), 2.0);
+        assert!(!reloaded.scroll_acceleration());
+        assert_eq!(reloaded.autoscroll_speed(), 1.5);
         assert_eq!(reloaded.highlight_color(), "Purple");
-        std::fs::write(&path, r#"{"tabs":[],"active":0,"recent":[]}"#).unwrap();
+        // Pre-v28 file: chrome_mode must be ignored, not crash.
+        std::fs::write(
+            &path,
+            r#"{"tabs":[],"active":0,"recent":[],"dark_mode":true,"chrome_mode":"Pill","thumbnail_density":0.8,"rail_width":170.0}"#,
+        )
+        .unwrap();
         let old = SessionStore::load_at(path.clone());
-        assert_eq!(old.chrome_mode(), SavedChromeMode::Pill);
-        assert!(!old.sidebar_collapsed());
-        assert_eq!(old.thumbnail_density(), 1.0);
+        assert_eq!(old.theme(), SavedTheme::Dark, "dark_mode migrates");
+        assert_eq!(
+            old.rail_width(),
+            180.0,
+            "old rail width clamps to panel range"
+        );
         assert_eq!(old.highlight_color(), "Yellow");
+        std::fs::write(&path, r#"{"tabs":[],"active":0,"recent":[]}"#).unwrap();
+        let bare = SessionStore::load_at(path.clone());
+        assert_eq!(bare.theme(), SavedTheme::Light);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_with_deleted_density_keys_still_loads() {
+        // ADR-056 backward compatibility: a v28 session file
+        // carrying both density keys (and real tabs/settings)
+        // must load with everything else intact, and the next
+        // save must not write the deleted keys back.
+        let path = tmp_path("density-deleted");
+        std::fs::write(
+            &path,
+            r#"{"tabs":[],"active":0,"recent":["/tmp/a.pdf"],"dark_mode":true,"theme":"Dark","sidebar_collapsed":true,"thumbnail_density":1.6,"rail_density":3,"rail_width":260.0,"scroll_acceleration":false}"#,
+        )
+        .unwrap();
+        let mut store = SessionStore::load_at(path.clone());
+        assert_eq!(store.theme(), SavedTheme::Dark);
+        assert!(store.sidebar_collapsed());
+        assert_eq!(store.rail_width(), 260.0);
+        assert!(!store.scroll_acceleration());
+        assert_eq!(store.recent(), ["/tmp/a.pdf".to_string()].as_slice());
+        store.set_sidebar_collapsed(false).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("rail_density") && !saved.contains("thumbnail_density"),
+            "deleted density keys must not be written back: {saved}"
+        );
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.theme(), SavedTheme::Dark);
+        assert!(!reloaded.sidebar_collapsed());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -819,11 +989,11 @@ mod tests {
         let path = tmp_path("dark-mode");
         let mut store = SessionStore::load_at(path.clone());
         assert!(!store.dark_mode());
-        store.set_dark_mode(true);
+        store.set_dark_mode(true).unwrap();
         assert!(store.dark_mode());
         let reloaded = SessionStore::load_at(path.clone());
         assert!(reloaded.dark_mode());
-        store.set_dark_mode(false);
+        store.set_dark_mode(false).unwrap();
         assert!(!SessionStore::load_at(path.clone()).dark_mode());
         let _ = std::fs::remove_file(&path);
         // Old-format JSON: no dark_mode key at all.

@@ -10,8 +10,11 @@
 //! (ADR-031); the auto-label is the page's first text line, or
 //! "Page N" when the page has no text.
 
+use crate::jsonfile::{self, LoadOutcome};
+use crate::pathkey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// How long an auto-label may run before it is cut with an ellipsis
@@ -97,15 +100,31 @@ fn normalize(list: &mut [Bookmark]) {
 pub struct BookmarkStore {
     path: PathBuf,
     map: HashMap<String, Vec<Bookmark>>,
+    /// How the on-disk file loaded (F1) — the app toasts a recovery
+    /// once instead of hiding it.
+    load_outcome: LoadOutcome,
 }
 
 impl BookmarkStore {
     pub fn load() -> BookmarkStore {
-        let path = data_file_path();
-        let mut map: HashMap<String, Vec<Bookmark>> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        Self::load_at(data_file_path())
+    }
+
+    /// Load from an explicit path (the unit tests' entry point).
+    /// A corrupt file recovers from its `.bak` generation or is
+    /// quarantined (F1) — never silently empty-then-overwritten.
+    pub fn load_at(path: PathBuf) -> BookmarkStore {
+        let (mut map, load_outcome): (HashMap<String, Vec<Bookmark>>, LoadOutcome) =
+            match jsonfile::load_or_backup(&path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!(
+                        "[bookmarks] {} unreadable ({e}) — quarantined, starting empty",
+                        path.display()
+                    );
+                    (HashMap::new(), LoadOutcome::Quarantined)
+                }
+            };
         // Back-compat (ADR-031): an old file without `label` /
         // `end` parses through the serde defaults above, and
         // normalize fills the "Page N" label — the restore never
@@ -113,23 +132,33 @@ impl BookmarkStore {
         for list in map.values_mut() {
             normalize(list);
         }
-        BookmarkStore { path, map }
-    }
-
-    fn save(&self) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&self.map) {
-            let _ = std::fs::write(&self.path, json);
+        BookmarkStore {
+            path,
+            map,
+            load_outcome,
         }
     }
 
+    /// How `bookmarks.json` loaded at startup (F1 recovery notice).
+    pub fn load_outcome(&self) -> LoadOutcome {
+        self.load_outcome
+    }
+
+    /// Persist atomically with one `.bak` generation (F1). Errors
+    /// are returned, never swallowed.
+    fn save(&self) -> io::Result<()> {
+        let json = serde_json::to_string_pretty(&self.map)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        jsonfile::write_atomic(&self.path, &json)
+    }
+
+    /// Byte-based identity key (F12): a UTF-8 canonical path keys as
+    /// itself — identical to the old lossy key, so existing
+    /// bookmarks.json entries keep matching — while a non-UTF-8
+    /// name keys by its raw bytes and can no longer collide with a
+    /// different file that lossy-converts to the same string.
     fn key(path: &Path) -> String {
-        path.canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .into_owned()
+        pathkey::identity(path)
     }
 
     pub fn get(&self, path: &Path) -> Vec<Bookmark> {
@@ -145,7 +174,7 @@ impl BookmarkStore {
             .unwrap_or(false)
     }
 
-    pub fn add(&mut self, path: &Path, page: usize, label: String) {
+    pub fn add(&mut self, path: &Path, page: usize, label: String) -> io::Result<()> {
         let k = Self::key(path);
         let list = self.map.entry(k).or_default();
         if !list.iter().any(|b| b.page == page) {
@@ -155,8 +184,9 @@ impl BookmarkStore {
                 end: None,
             });
             list.sort_by_key(|b| b.page);
-            self.save();
+            return self.save();
         }
+        Ok(())
     }
 
     /// Rename a bookmark in place (ADR-031): the inline edit in the
@@ -164,17 +194,18 @@ impl BookmarkStore {
     /// half-typed label is never lost to a kill. A missing bookmark
     /// (or an empty new label — the row keeps the old one) is a
     /// no-op, not an error.
-    pub fn rename(&mut self, path: &Path, page: usize, label: String) {
+    pub fn rename(&mut self, path: &Path, page: usize, label: String) -> io::Result<()> {
         if label.trim().is_empty() {
-            return;
+            return Ok(());
         }
         let k = Self::key(path);
         if let Some(list) = self.map.get_mut(&k) {
             if let Some(b) = list.iter_mut().find(|b| b.page == page) {
                 b.label = label;
-                self.save();
+                return self.save();
             }
         }
+        Ok(())
     }
 
     /// Set (or clear, with `None`) the end page of a range bookmark
@@ -184,27 +215,27 @@ impl BookmarkStore {
     /// when the end does not extend past the start (a range must
     /// cover at least two pages); the caller leaves the button
     /// disabled in that case, so false is the guard, not an error.
-    pub fn set_end(&mut self, path: &Path, page: usize, end: Option<usize>) -> bool {
+    pub fn set_end(&mut self, path: &Path, page: usize, end: Option<usize>) -> io::Result<bool> {
         if let Some(e) = end {
             if e <= page {
-                return false;
+                return Ok(false);
             }
         }
         let k = Self::key(path);
         let Some(list) = self.map.get_mut(&k) else {
-            return false;
+            return Ok(false);
         };
         let Some(b) = list.iter_mut().find(|b| b.page == page) else {
-            return false;
+            return Ok(false);
         };
         b.end = end;
-        self.save();
-        true
+        self.save()?;
+        Ok(true)
     }
 
     /// Replace one document's whole bookmark list (undo/redo).
     /// An empty list removes the document entry, matching `remove`.
-    pub fn replace_all(&mut self, path: &Path, mut bookmarks: Vec<Bookmark>) {
+    pub fn replace_all(&mut self, path: &Path, mut bookmarks: Vec<Bookmark>) -> io::Result<()> {
         let k = Self::key(path);
         bookmarks.sort_by_key(|b| b.page);
         normalize(&mut bookmarks);
@@ -213,18 +244,19 @@ impl BookmarkStore {
         } else {
             self.map.insert(k, bookmarks);
         }
-        self.save();
+        self.save()
     }
 
-    pub fn remove(&mut self, path: &Path, page: usize) {
+    pub fn remove(&mut self, path: &Path, page: usize) -> io::Result<()> {
         let k = Self::key(path);
         if let Some(list) = self.map.get_mut(&k) {
             list.retain(|b| b.page != page);
             if list.is_empty() {
                 self.map.remove(&k);
             }
-            self.save();
+            return self.save();
         }
+        Ok(())
     }
 }
 
@@ -235,9 +267,20 @@ fn data_file_path() -> PathBuf {
 /// The XDG data dir shared by bookmarks (`bookmarks.json`) and the
 /// session (`session.json`, ADR-014).
 pub(crate) fn data_dir() -> PathBuf {
-    directories::ProjectDirs::from("", "", "pdfviewer")
-        .map(|d| d.data_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(".local/share/pdfviewer"))
+    if let Some(dirs) = directories::ProjectDirs::from("", "", "pdfviewer") {
+        return dirs.data_dir().to_path_buf();
+    }
+    // L12: never fall back to a RELATIVE path — with HOME unset the
+    // old ".local/share/pdfviewer" wrote under the current working
+    // directory, where the data then "vanished" on the next launch
+    // from elsewhere. Use an absolute $HOME-based path when HOME is
+    // set; otherwise an absolute temp-dir path (still findable, and
+    // the save error path reports failures instead of hiding them).
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(home).join(".local/share/pdfviewer");
+    }
+    eprintln!("[store] no XDG data dir and no HOME — using a temp data dir");
+    std::env::temp_dir().join("pdfviewer-data")
 }
 
 #[cfg(test)]
@@ -346,6 +389,36 @@ mod tests {
     fn auto_label_falls_back_to_page_n_without_text() {
         assert_eq!(auto_label("", 0), "Page 1");
         assert_eq!(auto_label("\n  \n\t\n", 4), "Page 5");
+    }
+
+    #[test]
+    fn corrupt_bookmarks_recover_from_bak() {
+        // F1/C1: corrupt primary + good .bak recovers detectably;
+        // corrupt both quarantines instead of silent-empty.
+        let dir = std::env::temp_dir().join(format!("pdfviewer-store-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bookmarks.json");
+        let doc = Path::new("/tmp/store-test-doc.pdf");
+        let mut store = BookmarkStore::load_at(path.clone());
+        assert_eq!(store.load_outcome(), LoadOutcome::Missing);
+        store.add(doc, 1, "one".to_string()).unwrap();
+        store.add(doc, 2, "two".to_string()).unwrap();
+        std::fs::write(&path, "{ truncated").unwrap();
+        let recovered = BookmarkStore::load_at(path.clone());
+        assert_eq!(recovered.load_outcome(), LoadOutcome::RecoveredFromBackup);
+        assert_eq!(recovered.get(doc).len(), 1, "the .bak generation");
+        std::fs::write(jsonfile::backup_path(&path), "{ nope").unwrap();
+        let quarantined = BookmarkStore::load_at(path.clone());
+        assert_eq!(quarantined.load_outcome(), LoadOutcome::Quarantined);
+        assert!(quarantined.get(doc).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_dir_is_always_absolute() {
+        // L12.
+        assert!(data_dir().is_absolute(), "{:?}", data_dir());
     }
 
     #[test]

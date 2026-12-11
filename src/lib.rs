@@ -2,6 +2,8 @@
 
 pub mod annotations;
 pub mod app;
+pub mod jsonfile;
+pub mod pathkey;
 pub mod pdf;
 pub mod render;
 pub mod session;

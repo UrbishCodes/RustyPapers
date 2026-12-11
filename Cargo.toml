@@ -1,6 +1,6 @@
 [package]
 name = "pdfviewer"
-version = "0.1.0"
+version = "0.31.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 description = "Minimal single-window tabbed PDF viewer (Poppler + egui)"

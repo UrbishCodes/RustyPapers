@@ -357,7 +357,13 @@ extern "C" {
     fn poppler_page_get_size(page: *mut PopplerPage, width: *mut c_double, height: *mut c_double);
     fn poppler_page_render(page: *mut PopplerPage, cairo: *mut cairo::ffi::cairo_t);
     fn poppler_page_get_text(page: *mut PopplerPage) -> *mut c_char;
-    fn poppler_page_find_text(page: *mut PopplerPage, text: *const c_char) -> *mut GList;
+    /// C: `poppler_page_find_text_with_options(page, text, flags)`
+    /// (`poppler-page.h`); flags are `PopplerFindFlags` (c_int).
+    fn poppler_page_find_text_with_options(
+        page: *mut PopplerPage,
+        text: *const c_char,
+        options: c_int,
+    ) -> *mut GList;
     /// C: `gboolean poppler_page_get_text_layout(PopplerPage *page,
     /// PopplerRectangle **rectangles, guint *n_rectangles);`
     /// (`/usr/include/poppler/glib/poppler-page.h`, poppler-glib 26.11.0)
@@ -702,7 +708,7 @@ impl Document {
             return Vec::new();
         }
         let n_pages = self.n_pages();
-        let entries = self.walk_index_iter(iter, n_pages);
+        let entries = self.walk_index_iter(iter, n_pages, 0);
         unsafe { poppler_index_iter_free(iter) };
         entries
     }
@@ -711,7 +717,12 @@ impl Document {
     /// sibling (and its children, recursively) to `OutlineEntry`s.
     /// The caller owns `iter` and frees it; child iterators are
     /// freed here.
-    fn walk_index_iter(&self, iter: *mut PopplerIndexIter, n_pages: usize) -> Vec<OutlineEntry> {
+    fn walk_index_iter(
+        &self,
+        iter: *mut PopplerIndexIter,
+        n_pages: usize,
+        depth: usize,
+    ) -> Vec<OutlineEntry> {
         let mut out = Vec::new();
         loop {
             let action = unsafe { poppler_index_iter_get_action(iter) };
@@ -746,14 +757,22 @@ impl Document {
                     });
                 }
             }
+            // L19: cap recursion depth — a deliberately deep
+            // outline must not stack-overflow the UI thread at open.
+            // Entries past the cap are flattened away (their parents
+            // remain, childless); real outlines are nowhere near 64.
+            const MAX_OUTLINE_DEPTH: usize = 64;
             let child = unsafe { poppler_index_iter_get_child(iter) };
-            let children = if child.is_null() {
+            let children = if child.is_null() || depth >= MAX_OUTLINE_DEPTH {
                 Vec::new()
             } else {
-                let c = self.walk_index_iter(child, n_pages);
+                let c = self.walk_index_iter(child, n_pages, depth + 1);
                 unsafe { poppler_index_iter_free(child) };
                 c
             };
+            if !child.is_null() && depth >= MAX_OUTLINE_DEPTH {
+                unsafe { poppler_index_iter_free(child) };
+            }
             match entry {
                 Some(mut e) => {
                     e.children = children;
@@ -955,14 +974,20 @@ impl Page {
         Some(v)
     }
 
-    /// Find `query` on this page. Returns one rect per match, in PDF points
+    /// Find `query` on this page, honouring match-case (ADR-057). Returns one rect per match, in PDF points
     /// (origin bottom-left). Case-insensitive (Poppler's default for
     /// `poppler_page_find_text`).
     pub fn find(&self, query: &str) -> Vec<Rect> {
+        self.find_with_options(query, false)
+    }
+
+    pub fn find_with_options(&self, query: &str, match_case: bool) -> Vec<Rect> {
         let Ok(q) = CString::new(query) else {
             return Vec::new();
         };
-        let list = unsafe { poppler_page_find_text(self.ptr, q.as_ptr()) };
+        let list = unsafe {
+            poppler_page_find_text_with_options(self.ptr, q.as_ptr(), find_flags(match_case))
+        };
         let mut out = Vec::new();
         let mut node = list;
         while !node.is_null() {
@@ -1004,9 +1029,13 @@ impl Page {
     /// dropped on the calling thread and never shared.
     pub fn render(&self, scale: f64, rotation: u8) -> Result<RenderedImage, String> {
         let raw = self.render_raw(scale)?;
-        let (width, height, stride, bgra) =
-            rotate_4byte(&raw.bgra, raw.width, raw.height, raw.stride, rotation);
-        let rgba = bgra_to_rgba(&bgra, stride, width, height);
+        // L15: rotation + BGRA->RGBA conversion fused into one pass
+        // over one output buffer (was: surface copy -> rotation
+        // buffer -> RGBA buffer, three full-size copies; at 400%
+        // ~90 MB of transient allocations per page). Byte-identical
+        // to the two-step path — pinned by unit test.
+        let (width, height, rgba) =
+            bgra_to_rgba_rotated(&raw.bgra, raw.stride, raw.width, raw.height, rotation);
         Ok(RenderedImage {
             width,
             height,
@@ -1151,6 +1180,61 @@ fn bgra_to_rgba(data: &[u8], stride: usize, width: usize, height: usize) -> Vec<
     rgba
 }
 
+/// Fused rotation + BGRA->RGBA conversion (L15): one pass, one
+/// output buffer. Rotation 0 delegates to `bgra_to_rgba` (keeping
+/// its opaque-row fast path); rotated output writes each converted
+/// pixel straight to its rotated position, with the same
+/// unpremultiply semantics. Returns (width, height, rgba).
+fn bgra_to_rgba_rotated(
+    data: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    rotation: u8,
+) -> (usize, usize, Vec<u8>) {
+    let rot = normalise_rotation(rotation);
+    if rot == 0 {
+        return (width, height, bgra_to_rgba(data, stride, width, height));
+    }
+    let (nw, nh) = if rot % 2 == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut rgba = vec![0u8; nw * nh * 4];
+    for v2 in 0..nh {
+        for u2 in 0..nw {
+            // Same source mapping as rotate_4byte.
+            let (u, v) = match rot {
+                1 => (v2, height - 1 - u2),
+                2 => (width - 1 - u2, height - 1 - v2),
+                _ => (width - 1 - v2, u2),
+            };
+            let src = &data[v * stride + u * 4..v * stride + u * 4 + 4];
+            let (b, g, r, a) = (src[0], src[1], src[2], src[3]);
+            let o = (v2 * nw + u2) * 4;
+            if a == 0 {
+                rgba[o] = 255;
+                rgba[o + 1] = 255;
+                rgba[o + 2] = 255;
+                rgba[o + 3] = 0;
+            } else if a == 255 {
+                rgba[o] = r;
+                rgba[o + 1] = g;
+                rgba[o + 2] = b;
+                rgba[o + 3] = 255;
+            } else {
+                let inv = 255.0 / a as f32;
+                rgba[o] = ((r as f32 * inv).round() as u32).min(255) as u8;
+                rgba[o + 1] = ((g as f32 * inv).round() as u32).min(255) as u8;
+                rgba[o + 2] = ((b as f32 * inv).round() as u32).min(255) as u8;
+                rgba[o + 3] = a;
+            }
+        }
+    }
+    (nw, nh, rgba)
+}
+
 /// Rotate a 4-bytes-per-pixel image (BGRA or RGBA — the permutation
 /// does not care about channel order) by quarter-turns clockwise.
 /// Returns (new width, new height, new stride, new bytes); the output
@@ -1213,33 +1297,52 @@ pub struct RenderedImage {
     pub rgba: Vec<u8>,
 }
 
-/// Invert a rendered page's luminance only, preserving hue (ADR-026,
-/// dark mode): black text on white becomes white text on near-black,
-/// and a red diagram stays reddish instead of turning cyan (the naive
-/// per-channel `255 - v` invert flips the hue — red becomes cyan —
-/// which is exactly what "radioactive figures" means).
+/// Dark-PDF lightness band (ADR-059, corrected by Urbish
+/// 2026-12-12 04:35 — his exact spec): simply reversed with
+/// grey. Page white maps to a mid grey (L 0.33 = 84, clearly
+/// grey and visibly lighter than the off-black chrome/canvas
+/// around it, NOT near-black), black text maps to white
+/// (L 1.0 = 255), mid-tones interpolate linearly, saturated
+/// figures lose a little saturation so they stop glowing.
+/// White on the grey page is ~7.8:1 contrast — comfortable
+/// for long reading, well past AA.
+pub const DARK_PDF_L_MIN: f32 = 0.33;
+pub const DARK_PDF_L_MAX: f32 = 1.0;
+const DARK_PDF_SATURATION: f32 = 0.85;
+
+/// Map an inverted lightness into the soft dark band. Pure.
+pub fn dark_pdf_lightness(inverted_l: f32) -> f32 {
+    DARK_PDF_L_MIN + inverted_l.clamp(0.0, 1.0) * (DARK_PDF_L_MAX - DARK_PDF_L_MIN)
+}
+
+/// Invert a rendered page's luminance only, preserving hue
+/// (ADR-026, grey-reversed by ADR-059): black text on white
+/// becomes white text on a mid-grey page, and a red diagram
+/// stays reddish
+/// instead of turning cyan (the naive per-channel `255 - v`
+/// invert flips the hue — red becomes cyan — which is exactly
+/// what "radioactive figures" means).
 ///
-/// Per pixel: RGB -> HSL, `L' = 1 - L`, back to RGB. Hue and
-/// saturation are preserved exactly (in HSL terms); only the
-/// lightness flips. Grey pixels (`r == g == b`, the overwhelming
-/// majority of a text page) take a fast path: with saturation 0 the
-/// HSL result is exactly `255 - v`, so no float math at all. Alpha
-/// is untouched. The buffer length must be a multiple of 4 (RGBA).
+/// Per pixel: RGB -> HSL, `L' = dark_pdf_lightness(1 - L)`,
+/// saturation scaled by 0.85, back to RGB. Hue is preserved.
+/// Grey pixels (`r == g == b`, the overwhelming majority of a
+/// text page) take a fast path through the same band mapping.
+/// Alpha is untouched. The buffer length must be a multiple of
+/// 4 (RGBA). Note the compression means double inversion no
+/// longer returns the original — it is a one-way softening.
 pub fn invert_luminance_rgba(rgba: &mut [u8]) {
     debug_assert_eq!(rgba.len() % 4, 0);
     for px in rgba.as_chunks_mut::<4>().0 {
         let (r, g, b) = (px[0], px[1], px[2]);
         if r == g && g == b {
-            // Grey: HSL inversion is exactly 255-v (saturation 0,
-            // lightness v/255 -> 1-v/255) — no float math, and the
-            // overwhelming majority of a text page is grey.
-            let v = 255 - r;
+            // Grey fast path: same band mapping, no HSL round-trip.
+            let v = (dark_pdf_lightness(1.0 - r as f32 / 255.0) * 255.0).round() as u8;
             px[0] = v;
             px[1] = v;
             px[2] = v;
         } else {
             let (h, s, l) = rgb_to_hsl(r, g, b);
-            let (r2, g2, b2) = hsl_to_rgb(h, s, 1.0 - l);
+            let (r2, g2, b2) = hsl_to_rgb(h, s * DARK_PDF_SATURATION, dark_pdf_lightness(1.0 - l));
             px[0] = r2;
             px[1] = g2;
             px[2] = b2;
@@ -1298,10 +1401,20 @@ impl RenderedImage {
 /// Build a `file://` URI, percent-encoding everything except the safe set.
 /// (Poppler takes a URI, not a bare path — spaces and non-ASCII must be encoded.)
 fn path_to_file_uri(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let mut out = String::with_capacity(s.len() + 7);
+    // F12: percent-encode the RAW path bytes. The old lossy string
+    // turned every invalid byte into U+FFFD before encoding, so a
+    // non-UTF-8 filename reached Poppler as a different (nonexistent)
+    // file. Unix paths are bytes; the URI must carry those bytes.
+    #[cfg(unix)]
+    let bytes: Vec<u8> = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes: Vec<u8> = path.to_string_lossy().into_owned().into_bytes();
+    let mut out = String::with_capacity(bytes.len() + 7);
     out.push_str("file://");
-    for &b in s.as_bytes() {
+    for &b in &bytes {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b'~' | b':' => {
                 out.push(b as char)
@@ -1312,9 +1425,27 @@ fn path_to_file_uri(path: &Path) -> String {
     out
 }
 
+/// PopplerFindFlags for a search (ADR-057): POPPLER_FIND_DEFAULT
+/// (0) or POPPLER_FIND_CASE_SENSITIVE (1<<0) — values from
+/// poppler.h. Pure, unit-tested.
+fn find_flags(match_case: bool) -> c_int {
+    if match_case {
+        1
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_flags_match_case_mapping() {
+        // POPPLER_FIND_DEFAULT=0, CASE_SENSITIVE=1<<0 (poppler.h).
+        assert_eq!(find_flags(false), 0);
+        assert_eq!(find_flags(true), 1);
+    }
 
     /// Synthetic nested tree: A(2 children, B has 1 child) + C (leaf).
     fn fake_tree() -> Vec<OutlineEntry> {
@@ -1689,6 +1820,37 @@ mod tests {
     }
 
     #[test]
+    fn fused_rotate_convert_matches_two_step() {
+        // L15 identity proof: the fused pass must be byte-identical
+        // to rotate_4byte + bgra_to_rgba for every rotation, on
+        // random bytes (mixed alpha) with a padded stride.
+        let (w, h) = (7usize, 5usize);
+        let stride = w * 4 + 8;
+        let data = pseudo_random(stride * h, 0x1234_5678);
+        for rot in 0..4u8 {
+            let (fw, fh, fused) = bgra_to_rgba_rotated(&data, stride, w, h, rot);
+            let (rw, rh, rstride, bgra) = rotate_4byte(&data, w, h, stride, rot);
+            let two_step = bgra_to_rgba(&bgra, rstride, rw, rh);
+            assert_eq!((fw, fh), (rw, rh), "rotation {rot} dims");
+            assert_eq!(fused, two_step, "rotation {rot} bytes");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_uri_encodes_raw_path_bytes() {
+        // F12: invalid bytes percent-encode as themselves, never as
+        // the U+FFFD replacement character's UTF-8 bytes.
+        use std::os::unix::ffi::OsStrExt;
+        let p = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad-\xff name.pdf"));
+        assert_eq!(path_to_file_uri(p), "file:///tmp/bad-%FF%20name.pdf");
+        assert_eq!(
+            path_to_file_uri(Path::new("/tmp/plain.pdf")),
+            "file:///tmp/plain.pdf"
+        );
+    }
+
+    #[test]
     fn bgra_to_rgba_fast_row_matches_old_loop() {
         // Case 1: every row fully opaque (the fast path's target).
         let opaque: Vec<u8> = (0..(3 * 2 * 4)).map(|i| (i * 37 % 256) as u8).collect();
@@ -1849,53 +2011,64 @@ mod tests {
         assert!(!page.text().is_empty(), "protected doc page 1 has no text");
     }
 
-    /// Luminance-only inversion (ADR-026): black/white/grey flip,
-    /// alpha is untouched.
+    /// Grey-reversed dark inversion (ADR-026/059, Urbish's
+    /// spec): black text -> white (255), white page -> mid
+    /// grey (84, clearly grey, not near-black); alpha
+    /// untouched; order flips monotonically.
     #[test]
     fn invert_luminance_flips_grey_and_keeps_alpha() {
         let mut px = vec![
-            0u8, 0, 0, 255, // black -> white
-            255, 255, 255, 255, // white -> black
-            200, 200, 200, 128, // light grey -> dark grey, alpha kept
-            0, 0, 0, 0, // transparent black -> transparent white
+            0u8, 0, 0, 255, // black text -> white
+            255, 255, 255, 255, // white page -> mid grey
+            200, 200, 200, 128, // light grey -> mid-dark, alpha kept
+            0, 0, 0, 0, // transparent black -> transparent soft white
         ];
         invert_luminance_rgba(&mut px);
-        assert_eq!(&px[0..4], &[255, 255, 255, 255]);
-        assert_eq!(&px[4..8], &[0, 0, 0, 255]);
-        assert_eq!(&px[8..12], &[55, 55, 55, 128]);
-        assert_eq!(&px[12..16], &[255, 255, 255, 0]);
+        let hi = (DARK_PDF_L_MAX * 255.0).round() as u8;
+        let lo = (DARK_PDF_L_MIN * 255.0).round() as u8;
+        assert_eq!(&px[0..4], &[hi, hi, hi, 255]);
+        assert_eq!(&px[4..8], &[lo, lo, lo, 255]);
+        assert!(px[8] > lo && px[8] < hi && px[8] == px[9] && px[9] == px[10]);
+        assert_eq!(px[11], 128, "alpha kept");
+        assert_eq!(&px[12..16], &[hi, hi, hi, 0]);
+        // Page grey is unmistakably grey (not near-black, not
+        // white); text is white.
+        assert!((70..=110).contains(&lo), "page grey {lo} outside grey band");
+        assert!(hi >= 250, "text {hi} is not white");
+        // Monotonic: a grey ramp inverts to a descending ramp.
+        let mut ramp: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v, 255]).collect();
+        invert_luminance_rgba(&mut ramp);
+        let greys: Vec<u8> = ramp.iter().step_by(4).copied().collect();
+        assert!(greys.windows(2).all(|w| w[0] >= w[1]));
+        assert_eq!(greys[0], hi);
+        assert_eq!(greys[255], lo);
     }
 
-    /// Luminance-only inversion (ADR-026): hue preservation — the
-    /// whole point of the feature. A naive per-channel `255 - v`
-    /// invert turns red into cyan (and blue into yellow); the
-    /// luminance invert must keep red reddish, blue blueish and
-    /// green greenish. Pure primaries sit at L=0.5, so they are
-    /// unchanged outright; darker shades lighten but keep their hue.
+    /// Luminance-only inversion (ADR-026/059): hue preservation
+    /// — the whole point of the feature. A naive per-channel
+    /// `255 - v` invert turns red into cyan (and blue into
+    /// yellow); the soft invert must keep red reddish, blue
+    /// blueish and green greenish, inside the lightness band
+    /// (no channel pinned at 0 or 255 — not garish).
     #[test]
     fn invert_luminance_preserves_hue() {
-        // Pure red: naive invert gives cyan (0,255,255) — the
-        // "radioactive" failure. Luminance inversion leaves it red.
         let mut red = vec![255u8, 0, 0, 255];
         invert_luminance_rgba(&mut red);
-        assert_eq!(
-            red,
-            vec![255, 0, 0, 255],
-            "pure red must stay red, not turn cyan"
+        assert!(
+            red[0] > 200 && red[1] == red[2] && red[0] - red[1] > 100,
+            "pure red must stay soft red, not cyan/garish: {red:?}"
         );
         let mut blue = vec![0u8, 0, 255, 255];
         invert_luminance_rgba(&mut blue);
-        assert_eq!(
-            blue,
-            vec![0, 0, 255, 255],
-            "pure blue must stay blue, not turn yellow"
+        assert!(
+            blue[2] > 200 && blue[0] == blue[1] && blue[2] - blue[0] > 100,
+            "pure blue must stay soft blue, not yellow: {blue:?}"
         );
         let mut green = vec![0u8, 255, 0, 255];
         invert_luminance_rgba(&mut green);
-        assert_eq!(
-            green,
-            vec![0, 255, 0, 255],
-            "pure green must stay green, not turn magenta"
+        assert!(
+            green[1] > 200 && green[0] == green[2] && green[1] - green[0] > 100,
+            "pure green must stay soft green, not magenta: {green:?}"
         );
         // Dark red (128,0,0): must lighten to a light red/pink —
         // still hue 0 (r clearly dominant, g == b), never cyan-ish.
@@ -1919,24 +2092,31 @@ mod tests {
         );
     }
 
-    /// Luminance-only inversion (ADR-026): inverting twice returns
-    /// the original pixels (±1 per channel — the HSL round-trip
-    /// quantises through f32 and back).
+    /// Soft inversion (ADR-059) is one-way: the band compression
+    /// means inverting twice does NOT return the original — but
+    /// every output stays inside the soft band (lightness
+    /// between the band ends, so no near-black/pure-white pixel
+    /// and no fully saturated channel pair).
     #[test]
-    fn invert_luminance_is_its_own_inverse() {
-        let orig = vec![
+    fn invert_luminance_output_stays_in_soft_band() {
+        let mut px = vec![
             200u8, 30, 90, 255, 10, 200, 60, 255, 128, 128, 0, 255, 45, 67, 210, 255, 0, 0, 0, 255,
             255, 255, 255, 255,
         ];
-        let mut px = orig.clone();
         invert_luminance_rgba(&mut px);
-        invert_luminance_rgba(&mut px);
-        for (i, (a, b)) in orig.iter().zip(px.iter()).enumerate() {
+        for p in px.as_chunks::<4>().0 {
+            let (_, _, l) = rgb_to_hsl(p[0], p[1], p[2]);
             assert!(
-                (*a as i32 - *b as i32).abs() <= 1,
-                "double inversion drifted at byte {i}: {a} -> {b}"
+                (DARK_PDF_L_MIN - 0.01..=DARK_PDF_L_MAX + 0.01).contains(&l),
+                "lightness {l} outside soft band for {p:?}"
             );
         }
+        // Band mapping itself: ends + midpoint + clamping.
+        assert_eq!(dark_pdf_lightness(0.0), DARK_PDF_L_MIN);
+        assert_eq!(dark_pdf_lightness(1.0), DARK_PDF_L_MAX);
+        assert!((dark_pdf_lightness(0.5) - 0.665).abs() < 0.001);
+        assert_eq!(dark_pdf_lightness(-1.0), DARK_PDF_L_MIN);
+        assert_eq!(dark_pdf_lightness(2.0), DARK_PDF_L_MAX);
     }
 
     /// File-backed (ADR-033): the metadata fixture PDF carries a

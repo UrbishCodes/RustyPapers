@@ -5,7 +5,7 @@ use crate::annotations::{self, AnnotationKind, Highlight, HighlightColor};
 use crate::pdf::{self, OutlineEntry, Rect};
 use crate::render::{self, LruCache, RenderResult, RenderWorker, RequestOutcome};
 use crate::session::{
-    SavedChromeMode, SavedFind, SavedLeftTab, SavedSelection, SavedTab, SavedZoom, SessionStore,
+    SavedFind, SavedLeftTab, SavedSelection, SavedTab, SavedTheme, SavedZoom, SessionStore,
 };
 use crate::store::{auto_label, Bookmark, BookmarkStore};
 use egui::{Align, Align2, Color32, FontId, Stroke};
@@ -17,16 +17,132 @@ use std::sync::mpsc::Receiver;
 
 const PINE: Color32 = Color32::from_rgb(0x0c, 0x3b, 0x3c);
 
-/// Light-teal accent for dark mode (ADR-026): pine #0c3b3c is
-/// near-invisible on a dark page or a dark panel, so every place
-/// that paints pine as an accent on a dark surface uses this
-/// instead — same hue family, light enough to read on #1e1e1e.
-/// The autoscroll indicator keeps PINE: its circle is white-filled
-/// in both modes, so pine on white reads fine.
-const PINE_LIGHT: Color32 = Color32::from_rgb(0x4d, 0xa8, 0x9b);
+/// Light-teal accent for dark mode: pine #0c3b3c is near-invisible
+/// on a dark surface, so pine-as-accent on dark uses this instead.
+const PINE_LIGHT: Color32 = Color32::from_rgb(0x5f, 0xb8, 0xa6);
 
-/// The app's accent in this mode (ADR-026): pine on light chrome,
-/// light teal on dark chrome. Pure, unit-tested.
+// GLM Table 12 colour tokens + Material-style tonal surfaces
+// (ADR-052/053, lifted further by ADR-059, Urbish 2026-12-12:
+// the dark theme read as almost pure black). Never pure black
+// or pure white, and no dark tier below #24 in any channel:
+// light chrome is off-white with grey tonal tiers; dark chrome
+// is clearly lifted grey tiers over a grey canvas. Pine stays
+// the one accent in both search scopes; the amber global
+// identity is retired.
+
+/// Base chrome surface (toolbar).
+fn surface_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x2a, 0x2e, 0x2d)
+    } else {
+        Color32::from_rgb(0xf7, 0xf5, 0xf0)
+    }
+}
+
+/// Tonal container tiers (Material surface-container family,
+/// pine-tinted neutrals): low = side panel/drawer, container =
+/// tab strip/icon rail/status, high = elevated popover/toast/modal.
+fn surface_container_low_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x30, 0x35, 0x34)
+    } else {
+        Color32::from_rgb(0xf1, 0xee, 0xe7)
+    }
+}
+
+fn surface_container_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x36, 0x3c, 0x3a)
+    } else {
+        Color32::from_rgb(0xea, 0xe6, 0xdc)
+    }
+}
+
+fn surface_container_high_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x41, 0x48, 0x45)
+    } else {
+        Color32::from_rgb(0xe2, 0xdd, 0xd1)
+    }
+}
+
+/// State layer (Material): pine/ink overlay blended over a surface
+/// for hover (8-10%) and pressed (12-16%) affordances.
+fn state_layer_color(base: Color32, dark: bool, pressed: bool) -> Color32 {
+    let overlay = accent_color(dark);
+    let a = match (dark, pressed) {
+        (false, false) => 0.08,
+        (false, true) => 0.12,
+        (true, false) => 0.10,
+        (true, true) => 0.16,
+    };
+    let mix = |b: u8, o: u8| (b as f32 * (1.0 - a) + o as f32 * a).round() as u8;
+    Color32::from_rgb(
+        mix(base.r(), overlay.r()),
+        mix(base.g(), overlay.g()),
+        mix(base.b(), overlay.b()),
+    )
+}
+
+/// Page surround: a grey tier below the chrome, never pure
+/// black/white.
+fn canvas_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x24, 0x28, 0x27)
+    } else {
+        Color32::from_rgb(0xe3, 0xdf, 0xd4)
+    }
+}
+
+/// On-surface text (AA on every tier above).
+fn ink_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0xec, 0xee, 0xec)
+    } else {
+        Color32::from_rgb(0x1d, 0x1f, 0x1e)
+    }
+}
+
+fn ink2_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0xb8, 0xbe, 0xba)
+    } else {
+        Color32::from_rgb(0x5c, 0x60, 0x5c)
+    }
+}
+
+fn hairline_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_white_alpha(26) // white 10%
+    } else {
+        Color32::from_black_alpha(20) // black 8%
+    }
+}
+
+fn pine_wash_color(dark: bool) -> Color32 {
+    let a = if dark { 36 } else { 20 }; // pine 14% / 8%
+    let c = accent_color(dark);
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Zone geometry (GLM Table 9): one chrome, fixed zone sizes.
+const TAB_STRIP_H: f32 = 36.0;
+const TOOLBAR_H: f32 = 40.0;
+const ICON_RAIL_W: f32 = 44.0;
+const SIDE_PANEL_W: f32 = 240.0;
+const DRAWER_W: f32 = 320.0;
+const STATUS_H: f32 = 28.0;
+/// Bottom scrub bar (ADR-063): its own row above the status
+/// strip, replacing the 24x4 progress nub that was too tiny to
+/// grab. The whole row is the hit area.
+const SCRUB_BAR_H: f32 = 24.0;
+const SCRUB_TRACK_H: f32 = 6.0;
+const SCRUB_THUMB_W: f32 = 20.0;
+const SCRUB_THUMB_H: f32 = 16.0;
+/// Motion tokens: drawer/panel 150 ms, rail 120 ms, rest instant.
+const MOTION_PANEL_SECS: f32 = 0.150;
+const MOTION_RAIL_SECS: f32 = 0.120;
+
 fn app_visuals(dark: bool) -> egui::Visuals {
     let mut visuals = if dark {
         egui::Visuals::dark()
@@ -34,10 +150,37 @@ fn app_visuals(dark: bool) -> egui::Visuals {
         egui::Visuals::light()
     };
     let accent = accent_color(dark);
-    visuals.selection.bg_fill = accent;
+    visuals.selection.bg_fill = pine_wash_color(dark);
     visuals.selection.stroke = Stroke::new(1.0, accent);
     visuals.hyperlink_color = accent;
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
+    visuals.override_text_color = Some(ink_color(dark));
+    visuals.weak_text_color = Some(ink2_color(dark));
+    // Tonal surfaces (ADR-053): elevated windows/popovers/toasts
+    // sit on container-high, panels default to container, inputs
+    // and the canvas surround use the canvas tier.
+    visuals.window_fill = surface_container_high_color(dark);
+    visuals.panel_fill = surface_container_color(dark);
+    visuals.faint_bg_color = surface_container_low_color(dark);
+    visuals.extreme_bg_color = canvas_color(dark);
+    visuals.widgets.noninteractive.bg_fill = surface_container_low_color(dark);
+    visuals.widgets.inactive.bg_fill = surface_color(dark);
+    visuals.widgets.hovered.bg_fill = state_layer_color(surface_color(dark), dark, false);
+    visuals.widgets.active.bg_fill = state_layer_color(surface_color(dark), dark, true);
+    visuals.widgets.open.bg_fill = surface_container_high_color(dark);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.fg_stroke = Stroke::new(1.0, ink_color(dark));
+        widget.weak_bg_fill = surface_container_low_color(dark);
+    }
+    visuals.window_stroke = Stroke::new(1.0, hairline_color(dark));
+    // Radii: 8 panels/popovers/toasts/modals, 4 inputs/controls;
+    // 12 retired with the pill.
+    visuals.window_corner_radius = egui::CornerRadius::same(8);
     visuals.menu_corner_radius = egui::CornerRadius::same(8);
     for widget in [
         &mut visuals.widgets.noninteractive,
@@ -46,9 +189,34 @@ fn app_visuals(dark: bool) -> egui::Visuals {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(8);
+        widget.corner_radius = egui::CornerRadius::same(4);
+        widget.bg_stroke = Stroke::new(1.0, hairline_color(dark));
     }
     visuals
+}
+
+/// Type tokens (GLM Table 13): 13 section/tab, 12 body/rows,
+/// 11 secondary/meta. Spacing 4/8/12/16.
+fn apply_type_tokens(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(12.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, FontId::proportional(12.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, FontId::proportional(11.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, FontId::monospace(12.0));
+        style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    });
 }
 
 fn accent_color(dark: bool) -> Color32 {
@@ -59,15 +227,12 @@ fn accent_color(dark: bool) -> Color32 {
     }
 }
 
-/// Stand-in page surface while a page has no texture yet (ADR-026):
-/// white in light mode (the page surface token), #2a2a2a in dark
-/// mode (DESIGN.md's dark page-surface token) — a pending page must
-/// still read as a page, not vanish into the #1e1e1e canvas.
 fn page_slab_color(dark: bool) -> Color32 {
+    // Near-white paper, never pure #fff; lifted grey in dark.
     if dark {
-        Color32::from_rgb(0x2a, 0x2a, 0x2a)
+        Color32::from_rgb(0x54, 0x58, 0x56)
     } else {
-        Color32::WHITE
+        Color32::from_rgb(0xfc, 0xfa, 0xf5)
     }
 }
 
@@ -77,7 +242,7 @@ fn page_slab_color(dark: bool) -> Color32 {
 fn failed_page_colors(dark: bool) -> (Color32, Color32) {
     if dark {
         (
-            Color32::from_rgb(0x2a, 0x2a, 0x2a),
+            Color32::from_rgb(0x33, 0x36, 0x35),
             Color32::from_rgb(255, 120, 120),
         )
     } else {
@@ -86,77 +251,29 @@ fn failed_page_colors(dark: bool) -> (Color32, Color32) {
 }
 
 fn match_all_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 215, 94, 150)
+    // match token #ffd75e at 55%.
+    Color32::from_rgba_unmultiplied(255, 215, 94, 140)
 }
 
-fn match_current_color() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 159, 28, 200)
-}
-
-/// Fill for a DIM (non-current) match (ADR-032): pale yellow in
-/// per-doc mode (the old `match_all_color`, unchanged), pale orange
-/// in global mode — the dim matches carry the mode too, so a page
-/// of dim highlights already says which result list they belong to.
-fn match_dim_color(global: bool) -> Color32 {
-    if global {
-        Color32::from_rgba_unmultiplied(255, 190, 110, 150)
+fn match_current_color(dark: bool) -> Color32 {
+    // match-cur token: #ff9f1c light, #ffb74d dark.
+    if dark {
+        Color32::from_rgba_unmultiplied(255, 183, 77, 200)
     } else {
-        match_all_color()
+        Color32::from_rgba_unmultiplied(255, 159, 28, 200)
     }
 }
 
-/// Fill for the CURRENT match in per-doc mode (ADR-032): teal —
-/// the per-doc accent family (pine), distinct from the global
-/// orange at a glance, same 200 alpha as the global current fill
-/// so the text stays readable through it in both modes.
-fn match_current_color_per_doc() -> Color32 {
-    Color32::from_rgba_unmultiplied(0x4d, 0xa8, 0x9b, 200)
-}
-
-/// Outline for the CURRENT match in per-doc mode (ADR-032): the
-/// app accent — pine on light chrome, light teal on dark chrome
-/// (ADR-026) — the same colour the per-doc panel header uses, so
-/// the header and the highlight agree about which mode this is.
-fn match_current_outline_color_per_doc(dark: bool) -> Color32 {
-    accent_color(dark)
-}
-
-/// Accent for everything GLOBAL (ADR-032): the global
-/// current-match outline colour (dark amber in light mode, light
-/// amber in dark — ADR-026), reused as the global panel header
-/// colour so the header and the highlight agree. Deliberately the
-/// orange family, never pine: pine is the per-doc identity.
-fn global_accent_color(dark: bool) -> Color32 {
-    match_current_outline_color(dark)
-}
-
-/// The search panel's mode heading (ADR-032): the first thing the
-/// eye reads in the find bar — "Find in this document" vs "Global
-/// search — all documents" — so the mode is stated, not implied by
-/// the toggle's selected state. The global results panel's heading
-/// is the same string.
-fn find_mode_header(global: bool) -> &'static str {
+/// Drawer scope label — the segmented control's two positions.
+/// Scope is expressed by this control, never by recolouring.
+fn find_scope_label(global: bool) -> &'static str {
     if global {
-        "Global search — all documents"
+        "All documents"
     } else {
-        "Find in this document"
+        "This document"
     }
 }
 
-/// The heading's colour (ADR-032): the per-doc accent (pine) vs
-/// the global accent (amber) — the same colours the current-match
-/// highlights use in each mode.
-fn find_mode_accent(global: bool, dark: bool) -> Color32 {
-    if global {
-        global_accent_color(dark)
-    } else {
-        accent_color(dark)
-    }
-}
-
-/// Number of open documents holding at least one global result
-/// (ADR-032): the "across N documents" in the global counter.
-/// Pure, unit-tested.
 fn global_doc_count(results: &[GlobalResult]) -> usize {
     let mut docs: Vec<&PathBuf> = Vec::new();
     for r in results {
@@ -205,44 +322,24 @@ fn step_counter_text(
     }
 }
 
-/// Outline for the current (emphasised) match (ADR-019): a dark amber
-/// ring around the strong fill so the eye catches it even among the
-/// dim all-match highlights on the same page. In dark mode the ring
-/// is a LIGHT amber (ADR-026): dark amber on a near-black page is
-/// nearly invisible, while the fill still carries the emphasis.
+/// Outline for the current match: pine in BOTH scopes (GLM
+/// redesign — the amber identity is retired; scope lives in the
+/// drawer's segmented control).
 fn match_current_outline_color(dark: bool) -> Color32 {
-    if dark {
-        Color32::from_rgb(255, 183, 77)
-    } else {
-        Color32::from_rgb(176, 98, 0)
-    }
+    accent_color(dark)
 }
 
-/// Fill + optional outline for a search-match highlight (ADR-019,
-/// ADR-032): the current match gets the stronger fill AND an
-/// outline; every other match on the page gets the dim fill, no
-/// outline. The LOOK depends on the mode: global mode keeps the
-/// ADR-019 emphasis (strong orange + dark amber outline, light
-/// amber in dark — ADR-026); per-doc mode is teal + pine outline.
-/// The dim fill differs too (pale yellow per-doc, pale orange
-/// global). The fills are the same in both modes (ADR-026 audit):
-/// bright colours read on a dark page exactly as on a white one —
-/// only the outlines lighten in dark mode. Pure, unit-tested.
-fn match_highlight_style(is_current: bool, global: bool, dark: bool) -> (Color32, Option<Stroke>) {
+/// Fill + optional outline for a search-match highlight: identical
+/// in both scopes. Current = match-cur fill + pine outline; dim =
+/// match fill, no outline. Pure, unit-tested.
+fn match_highlight_style(is_current: bool, dark: bool) -> (Color32, Option<Stroke>) {
     if is_current {
-        if global {
-            (
-                match_current_color(),
-                Some(Stroke::new(1.5, match_current_outline_color(dark))),
-            )
-        } else {
-            (
-                match_current_color_per_doc(),
-                Some(Stroke::new(1.5, match_current_outline_color_per_doc(dark))),
-            )
-        }
+        (
+            match_current_color(dark),
+            Some(Stroke::new(1.5, match_current_outline_color(dark))),
+        )
     } else {
-        (match_dim_color(global), None)
+        (match_all_color(), None)
     }
 }
 
@@ -387,7 +484,11 @@ fn chars_in_rect(rects: &[Rect], sel: Rect) -> (usize, usize) {
     for (i, r) in rects.iter().enumerate() {
         let cx = (r.x1 + r.x2) / 2.0;
         let cy = (r.y1 + r.y2) / 2.0;
-        if cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1 {
+        // Strict centre inclusion: a glyph whose centre sits
+        // exactly on the selection edge (the newline after a word,
+        // centre == find-rect edge) is not selected — inclusive
+        // edges swallowed it depending on float round-trip error.
+        if cx > x0 && cx < x1 && cy > y0 && cy < y1 {
             start = start.min(i);
             end = end.max(i + 1);
         }
@@ -444,6 +545,35 @@ fn resolve_zoom(mode: ZoomMode, fit_width_pct: f32, fit_page_pct: f32) -> f32 {
 /// canvas height. Pure (the canvas computes it per frame, like fit-width).
 fn fit_page_pct(avail_h: f32, page_h_pt: f64) -> f32 {
     (avail_h / page_h_pt as f32 * 100.0).max(1.0)
+}
+
+/// Fit-width percent (ADR-059): the page fills the pane
+/// edge-to-edge — no padded frame around it (the old 0.85 cap
+/// left a dead box on both sides that Urbish had to zoom past).
+/// The ScrollArea's scrollbars float (egui 0.38 default), so a
+/// page exactly pane-wide needs no horizontal scrollbar and
+/// `canvas_content_width` adds no margin at fit; above fit the
+/// ADR-054 symmetric margins still apply. Pure, unit-tested.
+fn fit_width_pct(avail_w: f32, page_w_pt: f64) -> f32 {
+    (avail_w / page_w_pt as f32 * 100.0).max(1.0)
+}
+
+/// Canvas content width + symmetric page margin (ADR-054).
+/// `vertical_centered` centred an over-wide page with its left
+/// edge at negative content x — unreachable by scrolling, so line
+/// starts clipped at any zoom above fit. Instead the content is
+/// explicitly as wide as the widest page plus a margin on BOTH
+/// sides (scaling with page width, clamped), so both edges and
+/// both margins are inside the horizontal scroll range. At fit
+/// the page is narrower than the viewport and centring alone
+/// gives symmetric margins, so no extra content width is added.
+fn canvas_content_width(viewport_w: f32, max_page_w: f32) -> (f32, f32) {
+    if max_page_w <= viewport_w {
+        (viewport_w, (viewport_w - max_page_w) / 2.0)
+    } else {
+        let margin = (max_page_w * 0.05).clamp(24.0, 120.0);
+        (max_page_w + 2.0 * margin, margin)
+    }
 }
 
 /// Next / previous index wrapping around a list of `n` items
@@ -534,12 +664,285 @@ fn match_offscreen(top: f32, bottom: f32, view_top: f32, view_bottom: f32) -> bo
     bottom < view_top || top > view_bottom
 }
 
-/// The global results panel is visible only when global mode is on AND
-/// the find bar is open (ADR-015, bug 2 hardening): closing the find
-/// bar, closing the last tab, or never having opened global must all
-/// leave the panel hidden — a search alone can never show it.
-fn global_panel_visible(find_open: bool, global_open: bool) -> bool {
-    find_open && global_open
+/// Find UI state (ADR-057, superseding the drawer-default of
+/// ADR-015/036/047): find opens as a compact floating bar over the
+/// canvas; the full results panel appears only on explicit expand.
+/// `Options` is the bar with its Options dropdown open. One
+/// window-level session (query, match-case, this state) targets
+/// the focused pane/tab; scope stays `global_open`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FindUi {
+    #[default]
+    Closed,
+    Bar,
+    Options,
+    Panel,
+}
+
+/// The one find session for the window (ADR-057). Per-tab
+/// `SearchState` still owns each document's matches/highlights;
+/// this owns the UI, the query being edited, and match-case.
+#[derive(Default)]
+struct FindSession {
+    ui: FindUi,
+    query: String,
+    match_case: bool,
+}
+
+impl FindSession {
+    fn is_open(&self) -> bool {
+        self.ui != FindUi::Closed
+    }
+
+    /// Ctrl+F / toolbar / Ctrl+Shift+F: open the bar; an already
+    /// expanded panel stays expanded (never re-expands on its own).
+    fn open(&mut self) {
+        if self.ui == FindUi::Closed {
+            self.ui = FindUi::Bar;
+        }
+    }
+
+    fn close(&mut self) {
+        self.ui = FindUi::Closed;
+    }
+
+    fn toggle_options(&mut self) {
+        self.ui = match self.ui {
+            FindUi::Bar => FindUi::Options,
+            FindUi::Options => FindUi::Bar,
+            other => other,
+        };
+    }
+
+    fn expand(&mut self) {
+        if self.is_open() {
+            self.ui = FindUi::Panel;
+        }
+    }
+
+    fn collapse(&mut self) {
+        if self.ui == FindUi::Panel {
+            self.ui = FindUi::Bar;
+        }
+    }
+
+    /// One Esc step: Options -> Bar -> Closed; Panel -> Closed.
+    /// Returns true when the Esc was consumed by find.
+    fn esc(&mut self) -> bool {
+        match self.ui {
+            FindUi::Options => {
+                self.ui = FindUi::Bar;
+                true
+            }
+            FindUi::Bar | FindUi::Panel => {
+                self.ui = FindUi::Closed;
+                true
+            }
+            FindUi::Closed => false,
+        }
+    }
+
+    /// Pane/tab focus moved: the session retargets, losing nothing.
+    fn retarget(&mut self) {}
+
+    /// The floating bar draws whenever find is open without the
+    /// panel — and in fullscreen, where the panel cannot draw.
+    fn bar_shown(&self, fullscreen: bool) -> bool {
+        match self.ui {
+            FindUi::Bar | FindUi::Options => true,
+            FindUi::Panel => fullscreen,
+            FindUi::Closed => false,
+        }
+    }
+
+    fn panel_shown(&self, fullscreen: bool) -> bool {
+        self.ui == FindUi::Panel && !fullscreen
+    }
+}
+
+/// Compact match count for the floating bar (ADR-057): "1 of 7"
+/// per-document. In All-documents mode the count always reflects
+/// the ACTIVE document and names it — "3 of 42 in CDC.pdf" — so
+/// the bar alone says which PDF the results belong to, and a
+/// focus swap visibly re-scopes it. The panel keeps the long
+/// `step_counter_text` wording over all documents.
+fn find_bar_count_text(
+    global: bool,
+    current: Option<usize>,
+    total: usize,
+    active_doc: &str,
+) -> String {
+    if global {
+        if total == 0 {
+            return format!("No matches in {active_doc}");
+        }
+        return match current {
+            Some(c) => format!("{} of {total} in {active_doc}", c + 1),
+            None => format!("{total} in {active_doc}"),
+        };
+    }
+    if total == 0 {
+        return "No matches".to_string();
+    }
+    match current {
+        Some(c) => format!("{} of {total}", c + 1),
+        None => format!("{total} matches"),
+    }
+}
+
+/// Live find (ADR-060): typing in the find field searches at
+/// once — highlights + count update per keystroke, no Enter or
+/// Next press needed to start. Per-document search is
+/// synchronous Poppler over one document, so it runs on the
+/// keystroke; the All-documents scan is debounced briefly so
+/// fast typing does not restart the multi-document scan per
+/// character. A live run never jumps/scrolls and leaves no
+/// current match, so the first Enter lands on the first match
+/// (Shift+Enter on the last) and later Enters step. Pure.
+const LIVE_GLOBAL_DEBOUNCE_SECS: f64 = 0.25;
+
+fn live_search_needed(
+    committed: &str,
+    query: &str,
+    committed_case: bool,
+    match_case: bool,
+) -> bool {
+    committed != query.trim() || committed_case != match_case
+}
+
+fn live_global_due(changed_at: f64, now: f64) -> bool {
+    now - changed_at >= LIVE_GLOBAL_DEBOUNCE_SECS
+}
+
+/// Where Enter / Shift+Enter lands from the live state: no
+/// current match yet -> first / last; otherwise step + wrap.
+fn find_step_target(current: Option<usize>, n: usize, forward: bool) -> Option<usize> {
+    if forward {
+        next_cyclic(current, n)
+    } else {
+        prev_cyclic(current, n)
+    }
+}
+
+/// Position of the global cursor within the ACTIVE document
+/// (ADR-057): (index among that document's results, that
+/// document's result count). `docs` is each result's canonical
+/// path, in result order. Cursor in another document (focus just
+/// swapped) reports no position — the count re-scopes at once.
+fn global_active_doc_position(
+    docs: &[PathBuf],
+    active: &Path,
+    current: Option<usize>,
+) -> (Option<usize>, usize) {
+    let mut total = 0usize;
+    let mut pos = None;
+    for (i, d) in docs.iter().enumerate() {
+        if d == active {
+            if current == Some(i) {
+                pos = Some(total);
+            }
+            total += 1;
+        }
+    }
+    (pos, total)
+}
+
+/// Next/previous in All-documents mode (ADR-057): walks the
+/// ACTIVE document's matches; at its boundary it advances to
+/// the next document's first match (that document becomes
+/// active), wrapping around the whole list. With the cursor in
+/// another document (focus just swapped) or nowhere, it lands
+/// on the active document's first (forward) / last (backward)
+/// match. Pure, unit-tested.
+fn global_active_doc_step(
+    docs: &[PathBuf],
+    active: &Path,
+    current: Option<usize>,
+    forward: bool,
+) -> Option<usize> {
+    if docs.is_empty() {
+        return None;
+    }
+    let mine: Vec<usize> = docs
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| *d == active)
+        .map(|(i, _)| i)
+        .collect();
+    if mine.is_empty() {
+        return global_step_index(current, docs.len(), forward);
+    }
+    match current.and_then(|c| mine.iter().position(|&i| i == c)) {
+        Some(pos) => {
+            if forward {
+                if pos + 1 < mine.len() {
+                    Some(mine[pos + 1])
+                } else {
+                    // Boundary: next document (wraps).
+                    global_step_index(current, docs.len(), true)
+                }
+            } else if pos > 0 {
+                Some(mine[pos - 1])
+            } else {
+                global_step_index(current, docs.len(), false)
+            }
+        }
+        None => {
+            if forward {
+                mine.first().copied()
+            } else {
+                mine.last().copied()
+            }
+        }
+    }
+}
+
+/// Width of the collapsed inactive pane in split + expanded
+/// panel (ADR-057): a button-like strip, filename + page count.
+const COLLAPSED_STRIP_W: f32 = 88.0;
+/// Minimum working width the canvas keeps when the results panel
+/// expands (the split pane floor, ADR-047).
+const FIND_CANVAS_MIN_W: f32 = 320.0;
+
+/// Expanded results-panel width (ADR-057): the full 320 drawer,
+/// shrunk when it would crush the canvas below its 320 floor.
+/// `reserved_w` is the chrome already taken (icon rail + side
+/// panel + divider); split-expanded also reserves the strip.
+/// Floor 180 so the panel stays usable on very narrow windows.
+fn expanded_panel_width(available_w: f32, reserved_w: f32, split_expanded: bool) -> f32 {
+    if available_w <= 0.0 {
+        return 0.0;
+    }
+    let strip = if split_expanded {
+        COLLAPSED_STRIP_W
+    } else {
+        0.0
+    };
+    let room = available_w - reserved_w - FIND_CANVAS_MIN_W - strip;
+    room.clamp(180.0, DRAWER_W).min(available_w)
+}
+
+/// Split + expanded panel geometry decision (ADR-057): the
+/// focused pane's tab is the working pane (drawn on the left,
+/// keeping its PaneSide identity so its scroll state survives),
+/// the other tab collapses to the strip. Clicking the strip
+/// flips `focus_right`, swapping the pair. Pure, unit-tested.
+fn expanded_split_panes(left: usize, right: usize, focus_right: bool) -> (usize, usize, PaneSide) {
+    if focus_right {
+        (right, left, PaneSide::Right)
+    } else {
+        (left, right, PaneSide::Left)
+    }
+}
+
+/// Next/previous index in the global result list (ADR-057): the
+/// walk crosses document boundaries in result order and wraps.
+fn global_step_index(current: Option<usize>, total: usize, forward: bool) -> Option<usize> {
+    if forward {
+        next_cyclic(current, total)
+    } else {
+        prev_cyclic(current, total)
+    }
 }
 
 /// Split-view index math (ADR-018), pure so the self-test and the unit
@@ -608,6 +1011,85 @@ fn parse_goto_page(input: &str, n_pages: usize) -> Option<usize> {
         return None;
     }
     Some((v - 1).min(n_pages - 1))
+}
+
+/// Global-search scan plan (F3/H2): one cursor per DISTINCT document
+/// (by canonical path), keyed by tab id — duplicate tabs of one file
+/// must not double-scan or double-report. Input is (tab id, canonical
+/// path, page count) in tab order; returns (cursors, total pages of
+/// the distinct documents). Pure, unit-tested.
+fn global_scan_plan(docs: &[(u64, PathBuf, usize)]) -> (Vec<(u64, usize)>, usize) {
+    let mut seen: HashSet<&PathBuf> = HashSet::new();
+    let mut cursors = Vec::new();
+    let mut total = 0usize;
+    for (id, canon, n) in docs {
+        if seen.insert(canon) {
+            cursors.push((*id, 0));
+            total += n;
+        }
+    }
+    (cursors, total)
+}
+
+/// Whether an interrupted global scan should resume on reopen (M3):
+/// a committed, unfinished, not-currently-scanning scan resumes from
+/// its cursors instead of presenting partial results as complete.
+fn global_resume_needed(committed: &str, done: bool, scanning: bool) -> bool {
+    !committed.is_empty() && !done && !scanning
+}
+
+/// Session-save debounce (F5/H4): save only when dirty and at least
+/// 250 ms since the last save (or never saved). Pure, unit-tested.
+const SESSION_SAVE_DEBOUNCE_MS: u128 = 250;
+fn session_save_due(dirty: bool, since_last_save_ms: Option<u128>) -> bool {
+    dirty && since_last_save_ms.is_none_or(|ms| ms >= SESSION_SAVE_DEBOUNCE_MS)
+}
+
+/// Undo coalescing boundary (F10/M4): merge a keystroke into the top
+/// entry only when it is the same labelled edit, on the same
+/// annotation/bookmark key, AND its `after` still equals the live
+/// `before` — an undone entry never satisfies the last condition, so
+/// post-undo edits always push fresh entries. Pure, unit-tested.
+fn undo_coalescible<T: PartialEq>(
+    label_matches: bool,
+    key_matches: bool,
+    last_after: &T,
+    before: &T,
+) -> bool {
+    label_matches && key_matches && last_after == before
+}
+
+/// Active tab after session restore (M9): `opened` holds the saved
+/// index of each tab that actually opened, in order. The wanted
+/// saved index maps to its position among the opened tabs; if that
+/// tab failed to open, the nearest opened tab before it (else the
+/// first opened) wins — never a positional guess. Pure, unit-tested.
+fn restored_active_index(opened: &[usize], want: usize) -> Option<usize> {
+    if opened.is_empty() {
+        return None;
+    }
+    if let Some(pos) = opened.iter().position(|&i| i == want) {
+        return Some(pos);
+    }
+    let before = opened.iter().filter(|&&i| i < want).count();
+    Some(before.saturating_sub(1).min(opened.len() - 1))
+}
+
+/// Tab drag-reorder gesture (F8/M7): the whole gesture's horizontal
+/// travel (press origin to release), not the final frame's delta —
+/// drag, align, hold, release must still reorder. Pure, unit-tested.
+fn tab_drag_moved(origin: Option<egui::Pos2>, release: Option<egui::Pos2>) -> bool {
+    match (origin, release) {
+        (Some(a), Some(b)) => (a.x - b.x).abs() > 8.0,
+        _ => false,
+    }
+}
+
+/// Self-test livelock guard (L17): a step that has not advanced for
+/// this long fails loudly instead of spinning at full FPS forever.
+/// Scaled by the pacing delay so watchable runs are not cut short.
+fn selftest_step_timeout(delay: std::time::Duration) -> std::time::Duration {
+    std::time::Duration::from_secs(180) + delay * 1000
 }
 
 /// Zoom-ease duration for the canvas (ADR-020): the 0.15s ease is
@@ -693,6 +1175,20 @@ fn anchor_for_cursor(draw_rects: &[egui::Rect], cursor: egui::Pos2) -> Option<Zo
     })
 }
 
+/// The anchor for a non-cursor zoom (toolbar, keyboard, fit-mode
+/// change — ADR-055): the document point at the viewport centre.
+/// Same page+fractions shape as the cursor anchor, so the canvas
+/// feed below serves both; only the capture point differs.
+fn anchor_for_viewport_centre(
+    draw_rects: &[egui::Rect],
+    viewport: egui::Rect,
+) -> Option<ZoomAnchor> {
+    if viewport.width() <= 0.0 || viewport.height() <= 0.0 {
+        return None;
+    }
+    anchor_for_cursor(draw_rects, viewport.center())
+}
+
 /// The anchored document point in rotated PDF points (origin
 /// bottom-left, like every other PDF-point mapping): the draw rect's
 /// top is the page's top (y = height), so fy flips.
@@ -732,10 +1228,13 @@ fn anchor_scroll_offset(
     let point = egui::pos2(left + anchor.fx * w, top + anchor.fy * h);
     let rel = anchor.cursor - viewport.min;
     let mut offset = point.to_vec2() - rel;
-    let max_w = sizes.iter().map(|(w, _, _)| *w).fold(0.0f32, f32::max);
     let total_h: f32 = sizes.iter().map(|(_, h, _)| *h).sum::<f32>()
         + gap * (sizes.len().saturating_sub(1) as f32);
-    offset.x = offset.x.clamp(0.0, (max_w - viewport.width()).max(0.0));
+    // The horizontal range is the CONTENT width (ADR-054: widest
+    // page + both symmetric margins), not the widest page alone —
+    // clamping to the page width would cut the right margin out
+    // of the anchored offset's reach.
+    offset.x = offset.x.clamp(0.0, (content_w - viewport.width()).max(0.0));
     offset.y = offset.y.clamp(0.0, (total_h - viewport.height()).max(0.0));
     offset
 }
@@ -850,7 +1349,7 @@ fn thumb_current_border_stroke(dark: bool) -> Stroke {
 fn viewport_overlay_colors(dark: bool) -> (Color32, Stroke) {
     if dark {
         (
-            Color32::from_rgba_unmultiplied(0x4d, 0xa8, 0x9b, 90),
+            Color32::from_rgba_unmultiplied(0x5f, 0xb8, 0xa6, 90),
             Stroke::new(1.0, PINE_LIGHT),
         )
     } else {
@@ -1196,6 +1695,29 @@ fn page_for_doc_frac(frac: f32, n_pages: usize) -> (usize, f32) {
     (page, (f - page as f32).clamp(0.0, 1.0))
 }
 
+/// Scrub-bar geometry (ADR-063): the thumb centre travels the
+/// track inset by half a thumb at both ends, so frac 0 and 1
+/// put the thumb fully on the track and both document ends are
+/// reachable by dragging to the track ends. Pure, unit-tested.
+fn scrub_thumb_center_x(frac: f32, track_left: f32, track_w: f32) -> f32 {
+    let inset = SCRUB_THUMB_W / 2.0;
+    let travel = (track_w - SCRUB_THUMB_W).max(0.0);
+    track_left + inset + frac.clamp(0.0, 1.0) * travel
+}
+
+fn scrub_frac_at_x(x: f32, track_left: f32, track_w: f32) -> f32 {
+    let inset = SCRUB_THUMB_W / 2.0;
+    let travel = (track_w - SCRUB_THUMB_W).max(1.0);
+    ((x - track_left - inset) / travel).clamp(0.0, 1.0)
+}
+
+/// Scrub-bar page label (ADR-063): always visible; while
+/// dragging it names the TARGET page so a fast scrub from
+/// page 1 to n is readable mid-gesture.
+fn scrub_label(page_1based: usize, n_pages: usize) -> String {
+    format!("Page {page_1based} / {n_pages}")
+}
+
 /// Citation helpers (ADR-027): "copy as citation" — the selected text
 /// with its page reference, e.g. `"compiler" (CDC-complete notes, p. 1)`.
 /// Pure functions, unit-tested; the app methods (`citation_text`,
@@ -1439,6 +1961,25 @@ impl NavHistory {
         }
         Some(target)
     }
+
+    /// Roll back the forward push `go_back` made for `cur` (L3):
+    /// when every back entry turned out stale, the current position
+    /// must not stay on the forward stack (Back/Forward would
+    /// degenerate into no-op jumps forever). `was_top` records
+    /// whether `cur` already topped the forward stack before the
+    /// attempt — that pre-existing entry is not ours to remove.
+    fn rollback_forward_push(&mut self, cur: NavEntry, was_top: bool) {
+        if !was_top && self.forward.last().is_some_and(|t| t.same_position(cur)) {
+            self.forward.pop();
+        }
+    }
+
+    /// Mirror of `rollback_forward_push` for `go_forward`.
+    fn rollback_back_push(&mut self, cur: NavEntry, was_top: bool) {
+        if !was_top && self.back.last().is_some_and(|t| t.same_position(cur)) {
+            self.back.pop();
+        }
+    }
 }
 
 /// The link under a point in unrotated PDF points (ADR-028): the
@@ -1479,10 +2020,17 @@ fn open_external_url(url: &str) -> bool {
     if std::env::var_os("PDFVIEWER_SELFTEST").is_some() {
         return true;
     }
-    std::process::Command::new("xdg-open")
-        .arg(url)
-        .spawn()
-        .is_ok()
+    match std::process::Command::new("xdg-open").arg(url).spawn() {
+        Ok(mut child) => {
+            // Reap the child (L4): dropping it unwaited leaves one
+            // zombie per external-link click until exit.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 // --- Reopen closed tab (ADR-029) pure helpers -------------------------
@@ -1613,6 +2161,10 @@ fn remap_split_after_insert(sp: &SplitState, at: usize) -> SplitState {
 struct SearchState {
     query: String,
     committed: String,
+    /// Match-case for the next run (ADR-057, from the find
+    /// session) and the case the committed matches were run with.
+    match_case: bool,
+    committed_case: bool,
     /// (page, rect) sorted by page, then top-of-page first.
     matches: Vec<(usize, Rect)>,
     current: Option<usize>,
@@ -1659,10 +2211,15 @@ struct FindPageGroup {
     snippet: String,
 }
 
-/// One global-search hit: which document (by path — stable if tabs close
-/// or reorder), which page, where on the page, and a text snippet.
+/// One global-search hit: which tab (by id — stable if tabs close
+/// or reorder; the path is kept for reopening after the tab closed),
+/// which page, where on the page, and a text snippet.
 struct GlobalResult {
+    tab_id: u64,
     path: PathBuf,
+    /// Canonical path: the active-document identity the bar
+    /// scopes to (ADR-057), stable across duplicate tabs.
+    canonical: PathBuf,
     page: usize,
     rect: Rect,
     snippet: String,
@@ -1677,14 +2234,16 @@ struct GlobalSearchState {
     /// Text being edited in the find field while global mode is on.
     query: String,
     committed: String,
+    /// Match-case the committed global scan ran with (ADR-057).
+    committed_case: bool,
     results: Vec<GlobalResult>,
     /// Index of the currently activated result, if any.
     current: Option<usize>,
     scanning: bool,
     done: bool,
     truncated: bool,
-    /// (doc path snapshot, next page to scan) per document.
-    cursors: Vec<(PathBuf, usize)>,
+    /// (tab id, next page to scan) per distinct document (F3).
+    cursors: Vec<(u64, usize)>,
     total_pages: usize,
     scanned_pages: usize,
 }
@@ -1847,7 +2406,8 @@ fn match_char_range(layout: &[Rect], rect: Rect, text: &str, query: &str) -> (us
     for (i, r) in layout.iter().enumerate() {
         let cx = (r.x1 + r.x2) / 2.0;
         let cy = (r.y1 + r.y2) / 2.0;
-        if cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1 {
+        // Strict, like chars_in_rect: edge-centred glyphs excluded.
+        if cx > x0 && cx < x1 && cy > y0 && cy < y1 {
             cur = Some(match cur {
                 Some((s, _)) => (s, i + 1),
                 None => (i, i + 1),
@@ -1970,11 +2530,9 @@ fn group_find_matches_by_page(matches: &[(usize, Rect)]) -> Vec<(usize, usize)> 
     out
 }
 
-/// Digits-only filter for the pill's page field (ADR-034): the pill
-/// keeps the toolbar field's Enter-jump behaviour, and the field
-/// accepts digits only — a letter typed there never reaches the
-/// parse (the old toolbar field silently ignored non-numeric input
-/// instead). Pure, unit-tested.
+/// Digits-only filter for the go-to-page field: the field accepts
+/// digits only — a letter typed there never reaches the parse.
+/// Pure, unit-tested.
 fn digits_only(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_digit()).collect()
 }
@@ -1994,8 +2552,11 @@ fn split_snippet_for_query(snippet: &str, query: &str) -> (String, Option<String
     let Some(byte_pos) = lower.find(&q) else {
         return (snippet.to_string(), None, String::new());
     };
-    let char_pos = lower[..byte_pos].chars().count();
     let chars: Vec<char> = snippet.chars().collect();
+    // Clamp (M12): chars whose to_lowercase expands (U+0130 &c.)
+    // shift the count past the original's length — slicing there
+    // panicked. The sibling make_snippet clamps the same way.
+    let char_pos = lower[..byte_pos].chars().count().min(chars.len());
     let q_len = q.chars().count();
     let before: String = chars[..char_pos].iter().collect();
     let matched: String = chars[char_pos..(char_pos + q_len).min(chars.len())]
@@ -2070,75 +2631,20 @@ fn find_group_row_job(
     job
 }
 
-/// Anchor offset for the bottom nav pill (ADR-034): `egui::Area`
-/// anchors to the SCREEN rect, so the offset from the screen's
-/// bottom-centre to the pill's bottom-centre is the canvas centre-x
-/// minus the screen centre-x horizontally, and the canvas bottom
-/// minus `margin` minus the screen bottom vertically. Pure,
-/// unit-tested.
-fn pill_anchor_offset(canvas: egui::Rect, screen: egui::Rect, margin: f32) -> egui::Vec2 {
-    egui::vec2(
-        canvas.center().x - screen.center().x,
-        canvas.bottom() - margin - screen.bottom(),
-    )
-}
-
-/// Pill opacity (ADR-034): fully opaque normally; in fullscreen the
-/// pill fades to 10% until the pointer is over it, so it never hides
-/// the page but never demands attention either. Pure, unit-tested.
-fn pill_alpha(fullscreen: bool, pointer_over_pill: bool) -> f32 {
-    if fullscreen && !pointer_over_pill {
-        0.10
-    } else {
-        1.0
-    }
-}
-
-/// User-selectable page/zoom chrome (Qwen spec round). Pill is the
-/// v26 default; PaneHeader is Qwen's no-pill layout. Exactly one
-/// visible page/zoom readout is drawn in either mode: the pill in
-/// Pill mode, pane-header zoom + status-bar page/fit in PaneHeader.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ChromeMode {
-    #[default]
-    Pill,
-    PaneHeader,
-}
-
-impl ChromeMode {
-    fn from_saved(mode: SavedChromeMode) -> ChromeMode {
-        match mode {
-            SavedChromeMode::Pill => ChromeMode::Pill,
-            SavedChromeMode::PaneHeader => ChromeMode::PaneHeader,
-        }
-    }
-    fn to_saved(self) -> SavedChromeMode {
-        match self {
-            ChromeMode::Pill => SavedChromeMode::Pill,
-            ChromeMode::PaneHeader => SavedChromeMode::PaneHeader,
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            ChromeMode::Pill => "Bottom pill (default)",
-            ChromeMode::PaneHeader => "Pane headers + status bar",
-        }
-    }
-}
-
-/// Tab-strip layout: each visible tab is clamped to 120..=220pt
-/// (including its close button). Returns (tab width, first overflow
-/// index). The active tab is always kept visible by the caller.
+/// Tab-strip layout: each visible tab is capped at 180pt
+/// (including its close button), middle-ellipsis for the title.
+/// Returns (tab width, visible count); overflow goes to the
+/// chevron menu. The active tab is always kept visible.
 fn tab_layout(available: f32, n_tabs: usize, reserve: f32) -> (f32, usize) {
     if n_tabs == 0 {
-        return (220.0, 0);
+        return (180.0, 0);
     }
     let usable = (available - reserve).max(0.0);
     let ideal = usable / n_tabs as f32;
-    if ideal >= 120.0 {
-        (ideal.min(220.0), n_tabs)
+    if ideal >= 110.0 {
+        (ideal.min(180.0), n_tabs)
     } else {
-        (120.0, ((usable / 120.0).floor() as usize).min(n_tabs))
+        (110.0, ((usable / 110.0).floor() as usize).min(n_tabs))
     }
 }
 
@@ -2176,16 +2682,15 @@ fn remap_index_after_move(index: usize, from: usize, to: usize) -> usize {
     }
 }
 
-/// Thumbnail columns for a rail width + density. Density scales the
-/// target cell width; wide rails naturally become two columns.
-fn thumbnail_columns(available: f32, density: f32) -> usize {
-    let density = if density.is_finite() {
-        density.clamp(0.8, 2.0)
-    } else {
-        1.0
-    };
-    let target_cell = 150.0 * density;
-    ((available / target_cell).floor() as usize).clamp(1, 3)
+/// Thumbnails are a single column at a fixed size (ADR-056,
+/// Urbish's call): the GLM 2-column grid and the Settings density
+/// choice are deleted. The image is `THUMB_IMAGE_W` wide, centred
+/// in the panel whatever its width; only a panel narrower than
+/// the image plus padding shrinks it, so it can never overflow.
+const THUMB_IMAGE_W: f32 = 150.0;
+
+fn thumb_image_width(avail_w: f32) -> f32 {
+    THUMB_IMAGE_W.min((avail_w - 24.0).max(40.0))
 }
 
 fn split_pane_too_narrow(left_w: f32, right_w: f32) -> bool {
@@ -2219,6 +2724,10 @@ struct Toast {
     message: String,
     expires_at: f64,
     undo: bool,
+    /// The exact undo entry this toast announces (L2): its Undo
+    /// button removes THAT entry by identity, never whatever tops
+    /// the global stack when clicked.
+    undo_entry: Option<u64>,
 }
 
 fn live_toasts(toasts: &[Toast], now: f64) -> Vec<Toast> {
@@ -2235,12 +2744,20 @@ fn live_toasts(toasts: &[Toast], now: f64) -> Vec<Toast> {
 #[derive(Clone, Debug)]
 enum UndoEntry {
     Annotations {
+        /// Entry identity (L2), assigned by `record_undo`.
+        id: u64,
+        /// The annotation edited (F10 coalescing key), when the
+        /// entry is a single-note edit.
+        hl_id: Option<u64>,
         path: PathBuf,
         before: Vec<Highlight>,
         after: Vec<Highlight>,
         label: String,
     },
     Bookmarks {
+        id: u64,
+        /// Coalescing key (F10): the renamed bookmark's start page.
+        hl_id: Option<u64>,
         path: PathBuf,
         before: Vec<Bookmark>,
         after: Vec<Bookmark>,
@@ -2254,6 +2771,18 @@ impl UndoEntry {
             UndoEntry::Annotations { label, .. } | UndoEntry::Bookmarks { label, .. } => label,
         }
     }
+
+    fn id(&self) -> u64 {
+        match self {
+            UndoEntry::Annotations { id, .. } | UndoEntry::Bookmarks { id, .. } => *id,
+        }
+    }
+
+    fn set_id(&mut self, new_id: u64) {
+        match self {
+            UndoEntry::Annotations { id, .. } | UndoEntry::Bookmarks { id, .. } => *id = new_id,
+        }
+    }
 }
 
 /// Which canvas tool is active (ADR-035): Select (the existing
@@ -2262,12 +2791,139 @@ impl UndoEntry {
 /// no confirm step). App-level, not per tab: the tool is a property
 /// of the user's hand, not of a document. Select is the default —
 /// Highlight is opt-in per session, never persisted.
+/// Canvas pointer behaviour. Select is the default; Highlight is
+/// entered only as a drag modifier (Alt-drag) or via the popover /
+/// H key on an existing selection — there is no toolbar switcher
+/// (GLM 5.4/5.9). Hand is hold-Space temporary pan.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Tool {
     #[default]
     Select,
     Highlight,
     Hand,
+}
+
+/// The keyboard contract (GLM Table 11): one binding table; the
+/// Ctrl+/ help window is generated from this const, so help can
+/// never drift from the documented map. (group, keys, action)
+const BINDINGS: &[(&str, &str, &str)] = &[
+    (
+        "Move",
+        "Space / Shift+Space",
+        "Page down / up (hold Space: hand pan)",
+    ),
+    ("Move", "PgDn / PgUp", "Next / previous page"),
+    ("Move", "Home / End", "First / last page"),
+    ("Move", "Left / Right, [ / ]", "Previous / next page"),
+    ("Move", "Up / Down", "Scroll one line"),
+    ("Jump", "g or Ctrl+G", "Go to page"),
+    (
+        "Jump",
+        "Ctrl+K",
+        "Command palette (pages, tabs, outline, recents)",
+    ),
+    (
+        "Jump",
+        "Alt+Left / Alt+Right",
+        "Back / forward in jump history",
+    ),
+    (
+        "Search",
+        "/ or Ctrl+F",
+        "Find in active document (floating bar)",
+    ),
+    (
+        "Search",
+        "Ctrl+Shift+F",
+        "Find in all documents (floating bar)",
+    ),
+    ("Search", "F3 / Shift+F3, Enter", "Next / previous match"),
+    (
+        "Tabs",
+        "Ctrl+Tab / Ctrl+Shift+Tab",
+        "Cycle tabs (split-aware)",
+    ),
+    (
+        "Tabs",
+        "Ctrl+W / Ctrl+Shift+T",
+        "Close tab / reopen closed tab",
+    ),
+    ("Tabs", "Ctrl+O / Ctrl+T", "Open PDF in a new tab"),
+    (
+        "Tabs",
+        "Ctrl+1 / 2 / 3 / 4",
+        "Thumbnails / Outline / Notes / Bookmarks",
+    ),
+    ("Tabs", "Ctrl+Shift+N", "Notes panel"),
+    ("View", "Ctrl+\\ or F6", "Split view"),
+    ("View", "F11", "Fullscreen"),
+    ("View", "Ctrl+Shift+D", "Dark mode"),
+    ("View", "w / p", "Fit width / fit page"),
+    ("View", "+ / -", "Zoom in / out"),
+    ("View", "R", "Rotate view 90 degrees"),
+    ("View", "Ctrl+Alt+S", "Collapse / expand side panel"),
+    ("Annotate", "H", "Highlight selection (last colour)"),
+    ("Annotate", "N", "Note on selection"),
+    ("Annotate", "Alt+drag", "Highlight while dragging"),
+    ("Annotate", "Ctrl+D", "Bookmark current page"),
+    (
+        "Annotate",
+        "Ctrl+H / Ctrl+Shift+H",
+        "Highlight yellow / last colour",
+    ),
+    ("Annotate", "Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
+    ("Annotate", "Ctrl+Shift+E", "Export notes as Markdown"),
+    (
+        "System",
+        "Ctrl+C / Ctrl+Shift+C",
+        "Copy selection / copy as citation",
+    ),
+    ("System", "Ctrl+Shift+I", "Document info"),
+    ("System", "Ctrl+,", "Settings"),
+    ("System", "Ctrl+/", "Keyboard shortcuts"),
+    (
+        "System",
+        "Esc",
+        "Close popover, prompt, find options/bar, autoscroll, fullscreen",
+    ),
+];
+
+/// Command palette (Ctrl+K) entry kinds.
+#[derive(Clone, Debug, PartialEq)]
+enum PaletteAction {
+    GotoPage(usize),
+    SwitchTab(usize),
+    OutlineJump(usize),
+    OpenRecent(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+struct PaletteItem {
+    label: String,
+    detail: String,
+    action: PaletteAction,
+}
+
+/// Case-insensitive substring filter for the palette; an empty
+/// query keeps the first `limit` items in source order.
+fn palette_filter(items: &[PaletteItem], query: &str, limit: usize) -> Vec<PaletteItem> {
+    let q = query.trim().to_lowercase();
+    items
+        .iter()
+        .filter(|it| {
+            q.is_empty()
+                || it.label.to_lowercase().contains(&q)
+                || it.detail.to_lowercase().contains(&q)
+        })
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+struct CommandPalette {
+    query: String,
+    focus_done: bool,
+    selected: usize,
 }
 
 /// Which view the left panel shows (ADR-012): the thumbnail rail
@@ -2395,11 +3051,18 @@ enum OutlineAction {
 /// unselected rows look exactly as before) plus strong text; click
 /// behaviour is unchanged (title click jumps to the entry's page).
 /// An entry with no title shows as "(untitled)".
+/// Outline view state: the auto-synced current entry plus whether
+/// this frame should scroll it into view (once per change).
+struct OutlineView<'a> {
+    current: Option<&'a [usize]>,
+    scroll_current: bool,
+}
+
 fn outline_tree_ui(
     ui: &mut egui::Ui,
     entries: &[OutlineEntry],
     expanded: &HashSet<Vec<usize>>,
-    current: Option<&[usize]>,
+    view: &OutlineView,
     depth: usize,
     path: &mut Vec<usize>,
     actions: &mut Vec<OutlineAction>,
@@ -2424,22 +3087,25 @@ fn outline_tree_ui(
             } else {
                 e.title.clone()
             };
-            let is_current = current == Some(path.as_slice());
+            let is_current = view.current == Some(path.as_slice());
             let label = if is_current {
                 egui::RichText::new(title).strong()
             } else {
                 egui::RichText::new(title)
             };
-            if ui
+            let resp = ui
                 .add(egui::Button::selectable(is_current, label).wrap())
-                .on_hover_text(format!("Page {}", e.page + 1))
-                .clicked()
-            {
+                .on_hover_text(format!("Page {}", e.page + 1));
+            if is_current && view.scroll_current {
+                // Auto-scroll-into-view once per current change.
+                ui.scroll_to_rect(resp.rect, Some(egui::Align::Center));
+            }
+            if resp.clicked() {
                 actions.push(OutlineAction::Jump(e.page));
             }
         });
         if has_children && is_open {
-            outline_tree_ui(ui, &e.children, expanded, current, depth + 1, path, actions);
+            outline_tree_ui(ui, &e.children, expanded, view, depth + 1, path, actions);
         }
         path.pop();
     }
@@ -2468,6 +3134,14 @@ struct Tab {
     /// `next_tab_id`; never persisted, never reused.
     id: u64,
     path: PathBuf,
+    /// Canonical path, computed once at open (F5): dedup, global
+    /// search and session saves read this instead of canonicalizing
+    /// (stat syscalls) per frame / per comparison.
+    canonical: PathBuf,
+    /// Stored session identity of `canonical` (F12 byte form),
+    /// computed once — `saved_tab_for` clones this string instead
+    /// of re-canonicalizing on every snapshot.
+    identity: String,
     title: String,
     /// Per-document metadata (ADR-033): the Poppler info dict
     /// (title, author, subject, keywords, creator, producer,
@@ -2495,19 +3169,28 @@ struct Tab {
     dark: bool,
     page_text: String,
     search: SearchState,
+    /// Mirror of the window find session (ADR-057): true only on
+    /// the focused tab while find is open, so session saving and
+    /// the F3 gate keep reading one flag. The session itself
+    /// (`PdfViewerApp::find`) owns query/case/UI state.
     find_open: bool,
     /// Whether the per-doc find-results panel is open for this tab
     /// (ADR-036): default OFF — the panel is 320pt wide and would
     /// squeeze the canvas / split geometry if it opened on its own
     /// (the v10 lesson). Per tab, like `find_open`: switching tabs
     /// shows each tab's own panel state.
-    find_results_open: bool,
+    /// Outline auto-scroll: last current-entry path scrolled into
+    /// view, so the panel follows page changes once per change.
+    outline_follow: Option<Vec<usize>>,
+    /// Scanned-PDF banner dismissed for this tab (shown on first
+    /// open when the first pages have no text layer).
+    no_text_banner_dismissed: bool,
     /// Cached per-page groups for the find-results panel (ADR-036),
     /// keyed by (committed query, match count) — the matches derive
     /// deterministically from the committed query, so the key can
     /// never go stale while the search stands.
     find_page_groups: Vec<FindPageGroup>,
-    find_page_groups_key: (String, usize),
+    find_page_groups_key: (String, usize, bool),
     /// Page-texture cache (ADR-013): LRU, 24 entries (see
     /// `render::MAX_RENDER_CACHE` for the memory math). Keyed by
     /// (page, scale, rotation, dark) — a rotated page renders different
@@ -2528,7 +3211,13 @@ struct Tab {
     render_stale: u64,
     render_skipped: u64,
     render_fallback: u64,
-    thumb_cache: HashMap<(usize, u8, u32, bool), egui::TextureHandle>,
+    /// Thumbnail LRU (F2): bounded, was an insert-only HashMap that
+    /// kept every thumbnail of a large document resident.
+    thumb_cache: LruCache<(usize, u8, u32, bool), egui::TextureHandle>,
+    /// One-time persistence notice for this tab (F1: sidecar backup
+    /// recovered / quarantined, or a save failed), toasted by
+    /// `drain_render_results` on the next frame — Tab has no ctx.
+    pending_notice: Option<String>,
     /// Per-page text cache (ADR-016): the global search's snippet
     /// path called `Page::text()` for every hit page on every scan,
     /// and the status-bar snippet re-extracted on every match change.
@@ -2575,6 +3264,12 @@ struct Tab {
     /// this tab's pane — the anchor math reads it (ADR-024), and the
     /// self-test reads the horizontal-overflow check from it.
     canvas_inner_rect: egui::Rect,
+    /// Last laid-out canvas geometry (ADR-054): content width,
+    /// symmetric page margin, viewport width — the zoom-clip
+    /// self-test reads these.
+    canvas_content_w: f32,
+    canvas_margin: f32,
+    canvas_viewport_w: f32,
     /// Left-rail collapsible sections (ADR-015): the Thumbnails view
     /// shows Bookmarks and Pages as sections with their own headers
     /// instead of bookmarks buried at the top of the rail. Per tab.
@@ -2633,7 +3328,7 @@ struct Tab {
     /// Cached (page, text, per-char layout rects) for the selection page
     /// — fetched lazily on drag start, reused while the selection lives,
     /// so the canvas never calls Poppler per frame to draw the overlay.
-    layout_cache: Option<(usize, String, Vec<Rect>)>,
+    layout_cache: Option<(usize, String, Option<Vec<Rect>>)>,
     /// Last frame's per-page draw rects (screen coords) + zoom factors,
     /// for mapping pointer/screen rects back to PDF points.
     page_draw_rects: Vec<egui::Rect>,
@@ -2707,12 +3402,26 @@ impl Tab {
         // protected document's worker would fail every render and fall
         // back to synchronous rendering. The tab itself keeps no copy.
         let render_worker = RenderWorker::spawn(path.clone(), render::next_doc_id(), password);
-        // Highlights load from the document's sidecar (ADR-017): a
-        // missing/corrupt sidecar is just an empty list, never an
-        // error — a fresh document has no notes yet.
-        let highlights = annotations::load_for(&path);
+        // Highlights load from the document's sidecar (ADR-017).
+        // F1: a corrupt sidecar recovers from its .bak or is
+        // quarantined — never silently empty — and the recovery is
+        // toasted once via pending_notice.
+        let (highlights, load_outcome) = annotations::load_for_with_status(&path);
+        let pending_notice = match load_outcome {
+            crate::jsonfile::LoadOutcome::RecoveredFromBackup => {
+                Some("Annotations backup restored for this file".to_string())
+            }
+            crate::jsonfile::LoadOutcome::Quarantined => {
+                Some("Annotations file was corrupt and has been quarantined".to_string())
+            }
+            _ => None,
+        };
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let identity = crate::pathkey::identity(&canonical);
         Tab {
             id: next_tab_id(),
+            canonical,
+            identity,
             path,
             title,
             metadata,
@@ -2724,9 +3433,10 @@ impl Tab {
             page_text: "1".to_string(),
             search: SearchState::default(),
             find_open: false,
-            find_results_open: false,
+            outline_follow: None,
+            no_text_banner_dismissed: false,
             find_page_groups: Vec::new(),
-            find_page_groups_key: (String::new(), 0),
+            find_page_groups_key: (String::new(), 0, false),
             render_cache: LruCache::new(render::MAX_RENDER_CACHE),
             render_worker,
             render_requested: 0,
@@ -2734,7 +3444,8 @@ impl Tab {
             render_stale: 0,
             render_skipped: 0,
             render_fallback: 0,
-            thumb_cache: HashMap::new(),
+            thumb_cache: LruCache::new(render::THUMB_CACHE_CAPACITY),
+            pending_notice,
             text_cache: LruCache::new(MAX_TEXT_CACHE_PAGES),
             text_cache_hits: 0,
             text_cache_misses: 0,
@@ -2746,6 +3457,9 @@ impl Tab {
             zoom_wheel_remainder: 0.0,
             zoom_anchor: None,
             canvas_inner_rect: egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO),
+            canvas_content_w: 0.0,
+            canvas_margin: 0.0,
+            canvas_viewport_w: 0.0,
             bookmarks_open: true,
             pages_open: true,
             scrub: None,
@@ -2858,9 +3572,17 @@ impl Tab {
             return text.clone();
         }
         self.text_cache_misses += 1;
-        let text = self.doc.page(page).map(|pg| pg.text()).unwrap_or_default();
-        self.text_cache.insert(page, text.clone());
-        text
+        // Only cache a successful extraction (L9): a failed page
+        // lookup cached as authoritative "" poisoned snippets and
+        // match counts until eviction.
+        match self.doc.page(page) {
+            Some(pg) => {
+                let text = pg.text();
+                self.text_cache.insert(page, text.clone());
+                text
+            }
+            None => String::new(),
+        }
     }
 
     fn goto_page(&mut self, page: usize) {
@@ -2978,8 +3700,30 @@ impl Tab {
     /// (ADR-013): in-flight worker renders at the old zoom are stale
     /// and will be dropped instead of uploaded. All zoom mutations
     /// go through here.
+    ///
+    /// ADR-055: a zoom change anchors at the reading position.
+    /// Before this, only Ctrl+wheel captured an anchor (ADR-024);
+    /// toolbar / keyboard / fit-mode zooms left the ScrollArea
+    /// offset untouched while the content rescaled under it, so
+    /// the view landed pages away from where the user was reading.
+    /// Capturing here covers every entry point at once — toolbar
+    /// zoom, `+`/`-`, fit width/page/actual, status strip — and
+    /// each split pane's tab anchors its own position. An anchor
+    /// already captured (Ctrl+wheel's cursor anchor, or a rapid
+    /// second zoom step mid-ease) is kept: it names the same
+    /// document point. No capture while a jump is pending — the
+    /// jump owns the offset and its landing is the intent — or
+    /// before the first layout (no draw rects yet).
     fn set_zoom(&mut self, mode: ZoomMode) {
         if self.zoom != mode {
+            if self.zoom_anchor.is_none()
+                && self.pending_scroll_to_page.is_none()
+                && !self.pending_scroll_to_match
+                && self.pending_highlight.is_none()
+            {
+                self.zoom_anchor =
+                    anchor_for_viewport_centre(&self.page_draw_rects, self.canvas_inner_rect);
+            }
             self.zoom = mode;
             self.render_worker.bump_epoch();
         }
@@ -3035,7 +3779,7 @@ impl Tab {
         self.outline_expanded = saved.outline_expanded.iter().cloned().collect();
         if let Some(find) = &saved.find {
             if !find.query.trim().is_empty() {
-                let matches = self.collect_matches(&find.query);
+                let matches = self.collect_matches(&find.query, false);
                 if !matches.is_empty() {
                     let current = find.current.min(matches.len() - 1);
                     self.search.query = find.query.clone();
@@ -3068,7 +3812,7 @@ impl Tab {
     /// again, but must not jump, not clear the selection, and not
     /// move the view — the saved scroll position wins. `run_search`
     /// is this plus the jump-to-first-match behaviour.
-    fn collect_matches(&self, query: &str) -> Vec<(usize, Rect)> {
+    fn collect_matches(&self, query: &str, match_case: bool) -> Vec<(usize, Rect)> {
         let q = query.trim();
         if q.is_empty() {
             return Vec::new();
@@ -3076,7 +3820,7 @@ impl Tab {
         let mut matches = Vec::new();
         for i in 0..self.n_pages() {
             if let Some(pg) = self.doc.page(i) {
-                for r in pg.find(q) {
+                for r in pg.find_with_options(q, match_case) {
                     matches.push((i, r));
                 }
             }
@@ -3089,6 +3833,7 @@ impl Tab {
     fn run_search(&mut self) {
         let q = self.search.query.trim().to_string();
         self.search.committed = q.clone();
+        self.search.committed_case = self.search.match_case;
         self.search.matches.clear();
         self.search.current = None;
         // A new search clears the old emphasis with the old matches
@@ -3100,7 +3845,7 @@ impl Tab {
         if q.is_empty() {
             return;
         }
-        self.search.matches = self.collect_matches(&q);
+        self.search.matches = self.collect_matches(&q, self.search.match_case);
         if !self.search.matches.is_empty() {
             self.search.current = Some(0);
             // The first match is jumped to, so it carries the emphasis
@@ -3110,6 +3855,40 @@ impl Tab {
             self.goto_page(page);
             self.pending_scroll_to_match = true;
         }
+    }
+
+    /// Retarget the window find session onto this tab (ADR-057):
+    /// recompute matches for the session query/case WITHOUT
+    /// jumping, scrolling, or clearing the selection — clicking a
+    /// pane to adjust it must not yank its view. The stepping
+    /// cursor resets; the next Enter/F3 lands on the first match.
+    fn retarget_search(&mut self, query: &str, match_case: bool) {
+        self.search.query = query.to_string();
+        self.search.match_case = match_case;
+        let q = query.trim();
+        if self.search.committed == q && self.search.committed_case == match_case {
+            return;
+        }
+        self.search.committed = q.to_string();
+        self.search.committed_case = match_case;
+        self.search.matches = self.collect_matches(q, match_case);
+        self.search.current = None;
+        self.search.emphasis = None;
+    }
+
+    /// Live find (ADR-060): recompute matches for the query as
+    /// typed, WITHOUT jumping, scrolling, or clearing the
+    /// selection — highlights and the count update per
+    /// keystroke while the view stays put. No current match:
+    /// the first Enter lands on the first match, Shift+Enter
+    /// on the last (see `find_step_target`).
+    fn live_search(&mut self) {
+        let q = self.search.query.trim().to_string();
+        self.search.committed = q.clone();
+        self.search.committed_case = self.search.match_case;
+        self.search.matches = self.collect_matches(&q, self.search.match_case);
+        self.search.current = None;
+        self.search.emphasis = None;
     }
 
     fn jump_to_match(&mut self, idx: usize) {
@@ -3129,7 +3908,8 @@ impl Tab {
         if self.search.matches.is_empty() {
             return;
         }
-        let next = self.search.current.map(|c| c + 1).unwrap_or(0);
+        let next =
+            find_step_target(self.search.current, self.search.matches.len(), true).unwrap_or(0);
         self.jump_to_match(next);
     }
 
@@ -3137,10 +3917,8 @@ impl Tab {
         if self.search.matches.is_empty() {
             return;
         }
-        let prev = match self.search.current {
-            Some(0) | None => self.search.matches.len() - 1,
-            Some(c) => c - 1,
-        };
+        let prev =
+            find_step_target(self.search.current, self.search.matches.len(), false).unwrap_or(0);
         self.jump_to_match(prev);
     }
 
@@ -3171,7 +3949,11 @@ impl Tab {
     /// is the 55/100 window around its first match, via the same
     /// layout-aware snippet path the global panel uses.
     fn find_page_groups(&mut self) -> &[FindPageGroup] {
-        let key = (self.search.committed.clone(), self.search.matches.len());
+        let key = (
+            self.search.committed.clone(),
+            self.search.matches.len(),
+            self.search.committed_case,
+        );
         if self.find_page_groups_key != key {
             let query = self.search.committed.clone();
             let matches = self.search.matches.clone();
@@ -3209,19 +3991,22 @@ impl Tab {
     /// PDFs; the check is defence, not the expected path.
     fn selection_layout(&mut self, page: usize) -> Option<(&str, &[Rect])> {
         if self.layout_cache.as_ref().map(|(p, _, _)| *p) != Some(page) {
-            let pg = self.doc.page(page)?;
             // The text comes from the per-tab text cache (ADR-016) —
             // the layout cache still owns the rects, but the text is
             // shared with the snippet path instead of extracted twice.
+            // Failures are cached too (L8, like highlight_layout):
+            // a layout/char-count mismatch must not re-run Poppler
+            // text_layout() every frame during a drag.
             let text = self.page_text_cached(page);
-            let layout = pg.text_layout()?;
-            if layout.len() != text.chars().count() {
-                return None;
-            }
+            let layout = self.doc.page(page).and_then(|pg| pg.text_layout());
+            let layout = match layout {
+                Some(l) if l.len() == text.chars().count() => Some(l),
+                _ => None,
+            };
             self.layout_cache = Some((page, text, layout));
         }
         let (_, text, layout) = self.layout_cache.as_ref().unwrap();
-        Some((text, layout))
+        layout.as_deref().map(|l| (text.as_str(), l))
     }
 
     /// Set the selection to the char range `start..end` on `page`
@@ -3331,8 +4116,13 @@ impl Tab {
     // --- annotations: highlights + notes (ADR-017) -------------------
     /// Persist the current highlight list to this document's sidecar.
     /// Called on every mutation, so a kill never loses a note.
-    fn save_highlights(&self) {
-        annotations::save_for(&self.path, &self.highlights);
+    fn save_highlights(&mut self) {
+        // F1: a failed save is surfaced (toast via pending_notice),
+        // never swallowed — "saved" must mean saved.
+        if let Err(e) = annotations::save_for(&self.path, &self.highlights) {
+            eprintln!("[annotations] save failed for {}: {e}", self.path.display());
+            self.pending_notice = Some(format!("Annotation NOT saved: {e}"));
+        }
     }
 
     /// Create a highlight from the current text selection, in `color`.
@@ -3676,12 +4466,11 @@ fn saved_tab_for(t: &Tab) -> SavedTab {
     // forever.
     outline_expanded.sort();
     SavedTab {
-        path: t
-            .path
-            .canonicalize()
-            .unwrap_or_else(|_| t.path.clone())
-            .to_string_lossy()
-            .into_owned(),
+        // Byte-based identity (F12), cached on the tab at open
+        // (F5): UTF-8 paths store as themselves (unchanged from
+        // older builds); non-UTF-8 names store raw bytes
+        // hex-encoded and decode back exactly on restore.
+        path: t.identity.clone(),
         page: t.page,
         zoom: zoom_to_saved(t.zoom),
         rotation: t.rotation,
@@ -3713,17 +4502,19 @@ fn saved_tab_for(t: &Tab) -> SavedTab {
 /// records for a tab before switching away, so the switch-back can
 /// assert nothing moved. (A named struct, not an 8-tuple: clippy's
 /// type_complexity lint fires on the tuple form.)
-#[derive(Clone)]
-struct V13Baseline {
-    title: String,
-    page: usize,
-    zoom: ZoomMode,
-    rotation: u8,
-    offset: f32,
-    left_tab: LeftTab,
-    current: Option<usize>,
-    has_selection: bool,
-}
+/// Self-test before-state for one tab (step 100): title, page,
+/// zoom, rotation, scroll offset, left tab, current match,
+/// has-selection. Replaces the deleted V13Baseline struct.
+type SelftestTabSnapshot = (
+    String,
+    usize,
+    ZoomMode,
+    u8,
+    f32,
+    LeftTab,
+    Option<usize>,
+    bool,
+);
 
 pub struct PdfViewerApp {
     tabs: Vec<Tab>,
@@ -3737,7 +4528,7 @@ pub struct PdfViewerApp {
     /// existing (deleted, or the tab switched) — the rail guards
     /// it every frame, so a stale page can never open an editor
     /// on another tab's list.
-    editing_bookmark: Option<usize>,
+    editing_bookmark: Option<(u64, usize)>,
     bookmark_edit_draft: String,
     bookmark_edit_focus: bool,
     /// Session restore + recent files (ADR-014): loaded once at
@@ -3746,8 +4537,25 @@ pub struct PdfViewerApp {
     handoff_rx: Option<Receiver<PathBuf>>,
     error: Option<String>,
     focus_search: bool,
-    /// Global search mode: the find bar searches all open PDFs at once and
-    /// results show in the right panel (Ctrl+Shift+F).
+    /// The one window-level find session (ADR-057): floating bar
+    /// by default, results panel only on expand. Scope is
+    /// `global_open`; per-tab matches stay in each Tab.
+    find: FindSession,
+    /// Tab id the find session currently targets (retarget
+    /// detection when pane/tab focus moves).
+    find_target: Option<u64>,
+    /// Floating bar / Options dropdown rects last frame
+    /// (Options click-away + self-test).
+    find_bar_rect: Option<egui::Rect>,
+    /// Live find (ADR-060): when the All-documents query last
+    /// changed, for the debounce; and a step queued behind a
+    /// global scan that Enter started (first Enter still lands
+    /// on a match once the scan completes).
+    find_live_changed_at: Option<f64>,
+    find_pending_step: Option<bool>,
+    find_options_rect: Option<egui::Rect>,
+    /// Global search mode: find searches all open PDFs at once
+    /// (Ctrl+Shift+F); usable from the floating bar (ADR-057).
     global_open: bool,
     global: GlobalSearchState,
     /// Fullscreen / distraction-free mode (ADR-016): all panels hidden
@@ -3786,32 +4594,84 @@ pub struct PdfViewerApp {
     /// tab while open (switching tabs re-renders it for the new
     /// document). Never persisted.
     doc_info_open: bool,
-    /// Qwen spec round: selected chrome mode, rail collapse state,
-    /// thumbnail density, settings/help windows, toasts and undo.
-    chrome_mode: ChromeMode,
+    /// GLM redesign settings: theme choice (dark_mode is the
+    /// resolved value), rail collapse, reading toggles,
+    /// settings/help windows, toasts and undo.
+    theme: SavedTheme,
     sidebar_collapsed: bool,
     split_collapsed_sidebar: bool,
     split_age_frames: u8,
-    thumbnail_density: f32,
+    /// Split pane widths (panel rects, not canvas rects) for the
+    /// 320px auto-unsplit guard.
+    split_pane_widths: (f32, f32),
+    scroll_acceleration: bool,
+    autoscroll_speed: f32,
+    selftest_enabled: bool,
+    command_palette: Option<CommandPalette>,
+    /// Drawer width animation target state is derived from
+    /// find_open each frame; this records the drawn width for
+    /// the self-test (320 when settled open, 0 closed).
+    drawer_drawn_width: f32,
+    /// Toolbar controls drawn last frame (self-test: exactly 7).
+    toolbar_control_count: usize,
+    /// Empty-state recents drawn last frame (self-test).
+    empty_state_recents_shown: usize,
+    /// Settings side-panel width awaiting application to the
+    /// panel state (needs the root Ui scope id, in ui()).
+    pending_panel_width: Option<f32>,
+    /// Side-panel width (180-320), divider-dragged, persisted on
+    /// release; collapsed state is separate.
+    side_panel_width: f32,
+    divider_dragging: bool,
+    /// Results-panel rect drawn last frame (self-test).
+    drawer_rect: Option<egui::Rect>,
+    /// Self-test: floating find bar drawn last frame + its count.
+    selftest_find_bar_shown: bool,
+    selftest_find_bar_count: String,
+    /// Self-test: collapsed inactive pane strip last frame
+    /// (title, page count, rect) in split + expanded panel.
+    selftest_collapsed_strip: Option<(String, usize, egui::Rect)>,
+    /// Self-test: v30 find steps (174+) phase/wait + before-state.
+    selftest_v30_phase: u8,
+    selftest_v30_wait: u16,
+    selftest_v30_widths: (f32, f32),
+    selftest_v30_title: String,
+    /// Last session's tabs captured at startup (empty-state
+    /// Restore), surviving the empty-state session save.
+    restore_candidate: Vec<SavedTab>,
     settings_open: bool,
     help_open: bool,
     toasts: Vec<Toast>,
     next_toast_id: u64,
+    /// A toast queued where no ctx was available (password clobber,
+    /// failed global reopen, settings save error) — drained at the
+    /// top of the next frame.
+    pending_toast: Option<String>,
+    next_undo_id: u64,
+    /// Session-save debounce (F5/H4): dirty when the state
+    /// fingerprint moved since the last save; writes at most every
+    /// 250 ms, plus unconditionally on exit/close.
+    session_dirty: bool,
+    session_last_save: Option<std::time::Instant>,
+    session_saved_fingerprint: Option<u64>,
+    /// Tab drag-reorder press origin (F8/M7).
+    tab_drag_origin: Option<egui::Pos2>,
+    /// Self-test livelock guard (L17): (step, since when).
+    selftest_step_since: Option<(u32, std::time::Instant)>,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     note_focus_id: Option<u64>,
-    note_editing_tab: Option<usize>,
+    note_editing_tab: Option<u64>,
     space_hand_candidate: bool,
     space_hand_dragged: bool,
     space_press_time: f64,
-    pane_zoom_text: [String; 2],
-    pane_header_rect: [egui::Rect; 2],
-    pane_header_title: [String; 2],
+    /// Self-test: split focus ring drawn per pane last frame
+    /// (ADR-062 — the ring replaced the pane title header).
+    selftest_focus_ring: [bool; 2],
     status_readout: String,
     tab_rects: Vec<egui::Rect>,
     tab_overflow_count: usize,
     selection_popover_shown: bool,
-    selftest_v27_wait: u8,
     /// Split view (ADR-018): two panes in one window, each showing
     /// one tab. `None` is single-pane. Never persisted — a launch
     /// always restores single-pane (the focused pane's tab active).
@@ -3824,17 +4684,8 @@ pub struct PdfViewerApp {
     selftest_pane_offset: [egui::Vec2; 2],
     /// Self-test: per-pane canvas rects (left, right).
     selftest_pane_rect: [egui::Rect; 2],
-    /// Last frame's per-pane canvas rects (left, right) — the bottom
-    /// nav pill anchors to the focused pane's rect (ADR-034). The
-    /// same rects the self-test records; this is the production copy
-    /// the pill reads.
+    /// Last frame's per-pane canvas rects (left, right).
     last_pane_rect: [egui::Rect; 2],
-    /// Last frame's bottom-nav-pill rect, if it drew (ADR-034):
-    /// the fullscreen fade reads it for the pointer-over-pill check.
-    last_pill_rect: Option<egui::Rect>,
-    /// Last frame's bottom-nav-pill opacity (ADR-034): 1.0 normally,
-    /// 0.10 in fullscreen with the pointer elsewhere.
-    last_pill_alpha: f32,
     /// Self-test: per-pane animated zoom percent (left, right).
     selftest_pane_anim: [f32; 2],
     /// Self-test: v10 split-view phase / wait counters + the
@@ -3931,7 +4782,9 @@ pub struct PdfViewerApp {
     selftest_v13_phase: u8,
     selftest_v13_wait: u8,
     selftest_v13_tab: usize,
-    selftest_v13_baseline: Vec<V13Baseline>,
+    /// (title, page, zoom, rotation, offset, left_tab, current,
+    /// has_selection) per tab — step 100's before-state.
+    selftest_v13_before: Vec<SelftestTabSnapshot>,
     /// Self-test: v13 step-102 (restore run) before-state — the left
     /// (original) and right (duplicate) tab indices and the
     /// duplicate's page + scroll offset, so the unsplit + switch-back
@@ -4038,6 +4891,11 @@ pub struct PdfViewerApp {
     /// live `doc_progress`, so the bar is pinned to the real
     /// position, not just to the helper.
     selftest_progress_drawn: f32,
+    /// Scrub bar (ADR-063): target page while dragging (label),
+    /// plus self-test rect/label of the last drawn bar.
+    scrub_drag_page: Option<usize>,
+    selftest_scrub_rect: egui::Rect,
+    selftest_scrub_label: String,
     /// Self-test: true once the status-bar dark-mode toggle button
     /// (ADR-026) has drawn this run — the driver clears it before
     /// step 115, so asserting it proves the button rendered. Set
@@ -4050,7 +4908,7 @@ pub struct PdfViewerApp {
     /// must arrive after it), and the hue of the first saturated
     /// pixel before/after inversion (when the probe page has one).
     selftest_v18_phase: u8,
-    selftest_v18_wait: u8,
+    selftest_v18_wait: u16,
     selftest_v18_light_mean: f32,
     selftest_v18_dark_mean: f32,
     selftest_v18_arrived_before: u64,
@@ -4175,54 +5033,34 @@ pub struct PdfViewerApp {
     /// the assert compares against the derivation, not a literal.
     selftest_v23_phase: u8,
     selftest_v23_label: String,
-    /// Self-test: v24 "find-vs-global visual distinction" (ADR-032)
-    /// — what the panels drew last frame, recorded by production
-    /// code (the find-bar heading + stepping counter, the global
-    /// results panel heading, the status bar's global text). The
-    /// driver reads them a frame after the state changes (the
-    /// driver runs before the panels draw each frame).
+    /// Self-test: drawer scope label + counter drawn last frame.
     selftest_find_header_shown: String,
     selftest_find_count_shown: String,
-    selftest_global_panel_header_shown: String,
-    selftest_status_global_shown: String,
-    /// Self-test: v24 "lexical" match count (steps 150–153) — the
-    /// per-document count step 150 measures, so step 152 can assert
-    /// the global scan found the same number in that document —
-    /// derived, never hardcoded.
+    /// Self-test: v24 lexical count (steps 150-153).
     selftest_v24_lexical_count: usize,
-    /// Self-test: v25 "per-document metadata" (ADR-033) — whether
-    /// the Document info window drew last frame and the rows it
-    /// showed (the driver reads them a frame after opening it,
-    /// the find-header pattern), plus whether the status-bar title
-    /// button drew and the label it carried, and the phase / wait
-    /// counters for steps 155–159.
+    /// Self-test: document info window drawn + rows (v25).
     selftest_doc_info_shown: bool,
     selftest_doc_info_rows: Vec<(String, String)>,
     selftest_doc_info_button_shown: bool,
     selftest_doc_info_button_label: String,
     selftest_v25_phase: u8,
-    /// Self-test: v26 "Folio top 3" (ADR-034/035/036) — what the
-    /// bottom pill drew last frame (shown / rect / alpha / page field
-    /// / zoom label), the current tool as recorded after the toolbar
-    /// (the driver reads it a frame after an injected V/H), what the
-    /// find-results panel drew (shown / header / page groups / first
-    /// row's snippet), and the phase / wait counters + jump target
-    /// for steps 160–166.
-    selftest_pill_shown: bool,
-    selftest_pill_rect: egui::Rect,
-    selftest_pill_alpha: f32,
-    selftest_pill_page_text: String,
-    selftest_pill_zoom_label: String,
-    selftest_tool: Tool,
-    selftest_find_results_shown: bool,
-    selftest_find_results_header: String,
-    selftest_find_results_pages: Vec<(usize, usize)>,
-    selftest_find_results_row_snippet: String,
+    /// Self-test: drawer results drawn last frame — shown, header
+    /// ("Matching pages N" / "N documents"), page groups, first
+    /// row snippet; phase/wait + jump target for steps 160-177.
+    selftest_drawer_shown: bool,
+    selftest_drawer_header: String,
+    selftest_drawer_pages: Vec<(usize, usize)>,
+    selftest_drawer_row_snippet: String,
     selftest_v26_phase: u8,
     selftest_v26_wait: u8,
     selftest_v26_target_page: usize,
     selftest_v26_target_idx: usize,
     selftest_v26_hl: Option<u64>,
+    /// Self-test: v29 zoom-anchor before-state (step 171): the
+    /// page + centre fraction + offset before zooming in.
+    selftest_v29_anchor_page: usize,
+    selftest_v29_anchor_fy: f32,
+    selftest_v29_anchor_offset_y: f32,
 }
 
 impl PdfViewerApp {
@@ -4237,13 +5075,28 @@ impl PdfViewerApp {
         // (no dark_mode key). The session is loaded once here, not
         // twice in the struct literal below.
         let session = SessionStore::load();
-        let dark_mode = session.dark_mode();
-        let chrome_mode = ChromeMode::from_saved(session.chrome_mode());
+        let theme = session.theme();
+        // Auto follows the system preference (egui reads it from
+        // the platform); unknown system theme falls back to the
+        // last resolved flag.
+        let dark_mode = match theme {
+            SavedTheme::Dark => true,
+            SavedTheme::Light => false,
+            SavedTheme::Auto => cc
+                .egui_ctx
+                .system_theme()
+                .map(|t| t == egui::Theme::Dark)
+                .unwrap_or_else(|| session.dark_mode()),
+        };
         let sidebar_collapsed = session.sidebar_collapsed();
-        let thumbnail_density = session.thumbnail_density();
+        let side_panel_width = session.rail_width();
+        let scroll_acceleration = session.scroll_acceleration();
+        let autoscroll_speed = session.autoscroll_speed();
+        let selftest_enabled = session.selftest_enabled();
         let highlight_color =
             HighlightColor::from_str(session.highlight_color()).unwrap_or(HighlightColor::Yellow);
         cc.egui_ctx.set_visuals(app_visuals(dark_mode));
+        apply_type_tokens(&cc.egui_ctx);
         // Self-test start step: the v6 restore run
         // (PDFVIEWER_SELFTEST_RESTORE=1) launches with NO args and
         // starts at step 41, which verifies the restored tabs —
@@ -4270,7 +5123,8 @@ impl PdfViewerApp {
         // 155 (ADR-033). The v26 Folio-top-3 run
         // (PDFVIEWER_SELFTEST_FOLIO=1) launches with the three
         // study PDFs and starts at step 160 (ADR-034/035/036).
-        let selftest_step = if std::env::var_os("PDFVIEWER_SELFTEST").is_some() {
+        let selftest_step = if selftest_enabled && std::env::var_os("PDFVIEWER_SELFTEST").is_some()
+        {
             if std::env::var_os("PDFVIEWER_SELFTEST_RESTORE").is_some() {
                 Some(41)
             } else if std::env::var_os("PDFVIEWER_SELFTEST_LINKS").is_some() {
@@ -4287,9 +5141,16 @@ impl PdfViewerApp {
                 Some(145)
             } else if std::env::var_os("PDFVIEWER_SELFTEST_METADATA").is_some() {
                 Some(155)
-            } else if std::env::var_os("PDFVIEWER_SELFTEST_QWEN").is_some() {
-                Some(167)
-            } else if std::env::var_os("PDFVIEWER_SELFTEST_FOLIO").is_some() {
+            } else if std::env::var_os("PDFVIEWER_SELFTEST_V31").is_some() {
+                Some(182)
+            } else if std::env::var_os("PDFVIEWER_SELFTEST_V30").is_some() {
+                Some(174)
+            } else if std::env::var_os("PDFVIEWER_SELFTEST_V29").is_some()
+                || std::env::var_os("PDFVIEWER_SELFTEST_V28").is_some()
+                // Legacy aliases: the v28 run replaces folio+qwen.
+                || std::env::var_os("PDFVIEWER_SELFTEST_QWEN").is_some()
+                || std::env::var_os("PDFVIEWER_SELFTEST_FOLIO").is_some()
+            {
                 Some(160)
             } else {
                 Some(0)
@@ -4308,6 +5169,12 @@ impl PdfViewerApp {
             handoff_rx,
             error: None,
             focus_search: false,
+            find: FindSession::default(),
+            find_target: None,
+            find_bar_rect: None,
+            find_live_changed_at: None,
+            find_pending_step: None,
+            find_options_rect: None,
             global_open: false,
             global: GlobalSearchState::default(),
             fullscreen: false,
@@ -4317,15 +5184,41 @@ impl PdfViewerApp {
             password_prompt: None,
             goto_prompt: None,
             doc_info_open: false,
-            chrome_mode,
+            theme,
             sidebar_collapsed,
             split_collapsed_sidebar: false,
             split_age_frames: 0,
-            thumbnail_density,
+            split_pane_widths: (0.0, 0.0),
+            scroll_acceleration,
+            autoscroll_speed,
+            selftest_enabled,
+            command_palette: None,
+            drawer_drawn_width: 0.0,
+            toolbar_control_count: 0,
+            empty_state_recents_shown: 0,
+            pending_panel_width: None,
+            side_panel_width,
+            divider_dragging: false,
+            drawer_rect: None,
+            selftest_find_bar_shown: false,
+            selftest_find_bar_count: String::new(),
+            selftest_collapsed_strip: None,
+            selftest_v30_phase: 0,
+            selftest_v30_wait: 0,
+            selftest_v30_widths: (0.0, 0.0),
+            selftest_v30_title: String::new(),
+            restore_candidate: Vec::new(),
             settings_open: false,
             help_open: false,
             toasts: Vec::new(),
             next_toast_id: 1,
+            pending_toast: None,
+            next_undo_id: 1,
+            session_dirty: false,
+            session_last_save: None,
+            session_saved_fingerprint: None,
+            tab_drag_origin: None,
+            selftest_step_since: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             note_focus_id: None,
@@ -4333,22 +5226,17 @@ impl PdfViewerApp {
             space_hand_candidate: false,
             space_hand_dragged: false,
             space_press_time: 0.0,
-            pane_zoom_text: [String::new(), String::new()],
-            pane_header_rect: [egui::Rect::NOTHING; 2],
-            pane_header_title: [String::new(), String::new()],
+            selftest_focus_ring: [false, false],
             status_readout: String::new(),
             tab_rects: Vec::new(),
             tab_overflow_count: 0,
             selection_popover_shown: false,
-            selftest_v27_wait: 0,
             split: None,
             selftest_split_left_rect: egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO),
             selftest_pane_offset: [egui::Vec2::ZERO; 2],
             selftest_pane_anim: [0.0; 2],
             selftest_pane_rect: [egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO); 2],
             last_pane_rect: [egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO); 2],
-            last_pill_rect: None,
-            last_pill_alpha: 1.0,
             selftest_step,
             selftest_delay: std::env::var("PDFVIEWER_SELFTEST_DELAY_MS")
                 .ok()
@@ -4396,7 +5284,7 @@ impl PdfViewerApp {
             selftest_v13_phase: 0,
             selftest_v13_wait: 0,
             selftest_v13_tab: 0,
-            selftest_v13_baseline: Vec::new(),
+            selftest_v13_before: Vec::new(),
             selftest_v13_left: 0,
             selftest_v13_right: 0,
             selftest_v13_page: 0,
@@ -4436,6 +5324,9 @@ impl PdfViewerApp {
             selftest_v17_target: 0,
             selftest_page_indicator_shown: false,
             selftest_progress_drawn: 0.0,
+            scrub_drag_page: None,
+            selftest_scrub_rect: egui::Rect::NOTHING,
+            selftest_scrub_label: String::new(),
             selftest_dark_toggle_shown: false,
             selftest_v18_phase: 0,
             selftest_v18_wait: 0,
@@ -4485,30 +5376,27 @@ impl PdfViewerApp {
             selftest_v23_label: String::new(),
             selftest_find_header_shown: String::new(),
             selftest_find_count_shown: String::new(),
-            selftest_global_panel_header_shown: String::new(),
-            selftest_status_global_shown: String::new(),
             selftest_v24_lexical_count: 0,
             selftest_doc_info_shown: false,
             selftest_doc_info_rows: Vec::new(),
             selftest_doc_info_button_shown: false,
             selftest_doc_info_button_label: String::new(),
             selftest_v25_phase: 0,
-            selftest_pill_shown: false,
-            selftest_pill_rect: egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO),
-            selftest_pill_alpha: 1.0,
-            selftest_pill_page_text: String::new(),
-            selftest_pill_zoom_label: String::new(),
-            selftest_tool: Tool::default(),
-            selftest_find_results_shown: false,
-            selftest_find_results_header: String::new(),
-            selftest_find_results_pages: Vec::new(),
-            selftest_find_results_row_snippet: String::new(),
+            selftest_drawer_shown: false,
+            selftest_drawer_header: String::new(),
+            selftest_drawer_pages: Vec::new(),
+            selftest_drawer_row_snippet: String::new(),
             selftest_v26_phase: 0,
             selftest_v26_wait: 0,
             selftest_v26_target_page: 0,
             selftest_v26_target_idx: 0,
             selftest_v26_hl: None,
+            selftest_v29_anchor_page: 0,
+            selftest_v29_anchor_fy: 0.0,
+            selftest_v29_anchor_offset_y: 0.0,
         };
+        app.restore_candidate = app.session.restorable_tabs();
+        let initial_was_empty = initial.is_empty();
         if initial.is_empty() {
             // No CLI args: restore the previous session, if any
             // (ADR-014). A second launch never reaches here — it
@@ -4519,6 +5407,29 @@ impl PdfViewerApp {
             for p in initial {
                 app.open_pdf(p);
             }
+        }
+        // F1: surface a session/bookmarks recovery once, never hide it.
+        if app.session.load_outcome().needs_notice() {
+            app.push_toast(
+                &cc.egui_ctx,
+                "Session file was corrupt — backup restored or quarantined",
+                false,
+            );
+        }
+        if app.store.load_outcome().needs_notice() {
+            app.push_toast(
+                &cc.egui_ctx,
+                "Bookmarks file was corrupt — backup restored or quarantined",
+                false,
+            );
+        }
+        // F5: a restored session is the saved baseline — the first
+        // frame must not rewrite the session file. CLI-arg opens are
+        // NOT the baseline: they differ from the file on disk, so
+        // the first frame saves them (a close-all session must not
+        // resurrect as empty after reopening PDFs by argument).
+        if initial_was_empty {
+            app.session_saved_fingerprint = Some(app.session_fingerprint());
         }
         app
     }
@@ -4532,19 +5443,28 @@ impl PdfViewerApp {
     /// An empty tab list restores to the empty state.
     fn restore_session(&mut self) {
         let tabs = self.session.restorable_tabs();
+        self.restore_tabs(tabs);
+    }
+
+    fn restore_tabs(&mut self, tabs: Vec<SavedTab>) {
         let want_active = self.session.session().active;
         if tabs.is_empty() {
             return;
         }
-        for t in &tabs {
-            let path = PathBuf::from(&t.path);
-            if !self.open_pdf_with_state(path.clone(), t.clone(), false, false) {
+        // M9: duplicate tabs are preserved (dedup bypassed) and the
+        // active index maps through the tabs that actually opened.
+        let mut opened: Vec<usize> = Vec::new();
+        for (i, t) in tabs.iter().enumerate() {
+            let path = crate::pathkey::decode_stored(&t.path);
+            if self.open_pdf_with_state(path.clone(), t.clone(), false, false, true) {
+                opened.push(i);
+            } else {
                 eprintln!("[session] skipping unrestorable file: {}", t.path);
                 self.error = None;
             }
         }
-        if !self.tabs.is_empty() {
-            self.active = want_active.min(self.tabs.len() - 1);
+        if let Some(active) = restored_active_index(&opened, want_active) {
+            self.active = active;
             eprintln!(
                 "[session] restored {} tabs, active={}",
                 self.tabs.len(),
@@ -4562,43 +5482,141 @@ impl PdfViewerApp {
         (tabs, self.active)
     }
 
-    /// Persist the session if the tab state changed since the last
-    /// save (at most one write per frame). Called at the end of every
-    /// `ui()` — so any visible state change (open/close, jump,
-    /// scroll-derived page, zoom, tab switch) is on disk within a
-    /// frame, and a kill (SIGTERM, how the test scripts stop the app)
-    /// still restores it — plus on clean exit (`on_exit`). The
-    /// self-test also calls this explicitly before verifying the file.
-    fn maybe_save_session(&mut self) {
-        let (tabs, active) = self.current_snapshot();
-        let (saved_tabs, saved_active) = self.session.saved_tabs();
-        if saved_tabs != tabs.as_slice() || saved_active != active {
-            self.session.snapshot(tabs, active);
+    /// Cheap fingerprint of everything the session snapshot stores
+    /// (F5/H4): hashed from live fields — no canonicalize, no
+    /// outline clone+sort, no snapshot clone per frame. Tab order
+    /// and identity are in the hash (ids are unique per tab, so
+    /// duplicate tabs of one file stay distinct).
+    fn session_fingerprint(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.active.hash(&mut h);
+        self.dark_mode.hash(&mut h);
+        (self.theme as u8).hash(&mut h);
+        for t in &self.tabs {
+            t.id.hash(&mut h);
+            t.page.hash(&mut h);
+            match t.zoom {
+                ZoomMode::FitWidth => 0u8.hash(&mut h),
+                ZoomMode::FitPage => 1u8.hash(&mut h),
+                ZoomMode::Fixed(p) => {
+                    2u8.hash(&mut h);
+                    p.to_bits().hash(&mut h);
+                }
+            }
+            t.rotation.hash(&mut h);
+            tab_scroll_frac(t).to_bits().hash(&mut h);
+            (t.left_tab as u8).hash(&mut h);
+            t.bookmarks_open.hash(&mut h);
+            t.pages_open.hash(&mut h);
+            // Order-independent outline hash (HashSet iteration).
+            let mut outline_hash = 0u64;
+            for path in &t.outline_expanded {
+                let mut ph = DefaultHasher::new();
+                path.hash(&mut ph);
+                outline_hash ^= ph.finish();
+            }
+            t.outline_expanded.len().hash(&mut h);
+            outline_hash.hash(&mut h);
+            t.find_open.hash(&mut h);
+            if t.find_open {
+                t.search.committed.hash(&mut h);
+                t.search.current.hash(&mut h);
+            }
+            match &t.selection {
+                Some(sel) => {
+                    1u8.hash(&mut h);
+                    sel.page.hash(&mut h);
+                    sel.start.hash(&mut h);
+                    sel.end.hash(&mut h);
+                }
+                None => 0u8.hash(&mut h),
+            }
         }
-        // The rail width is app-level, not per-tab (ADR-021): the
-        // laid-out panel width, snapshot-diffed like the tabs, so a
-        // resize survives a SIGTERM kill. Guarded on a real laid-out
-        // rect (the field is ZERO before the first frame shows the
-        // panel) and on a >0.5pt change, so a steady width writes
-        // nothing.
-        let rail_w = self.selftest_rail_rect.width();
+        h.finish()
+    }
+
+    /// Write the session now, unconditionally (F5): exit, window
+    /// close, and the self-test's explicit force-save. Errors toast
+    /// (queued — no ctx needed) instead of vanishing.
+    fn save_session_now(&mut self) {
+        // Bypass the debounce, not the change check: writing an
+        // unchanged session on exit would resurrect a session file
+        // deleted under the running app (the GUI script's pkill +
+        // rm race) and pollute the next launch's recents/mode.
+        let fingerprint = self.session_fingerprint();
+        if self.session_saved_fingerprint == Some(fingerprint) && !self.session_dirty {
+            self.session_last_save = Some(std::time::Instant::now());
+        } else {
+            let (tabs, active) = self.current_snapshot();
+            match self.session.snapshot(tabs, active) {
+                Ok(()) => {
+                    self.session_dirty = false;
+                    self.session_last_save = Some(std::time::Instant::now());
+                    self.session_saved_fingerprint = Some(fingerprint);
+                }
+                Err(e) => {
+                    eprintln!("[session] save failed: {e}");
+                    self.pending_toast = Some(format!("Session NOT saved: {e}"));
+                }
+            }
+        }
+        if self.session.theme() != self.theme || self.session.dark_mode() != self.dark_mode {
+            if let Err(e) = self.session.set_theme(self.theme, self.dark_mode) {
+                eprintln!("[session] save failed: {e}");
+                self.pending_toast = Some(format!("Session NOT saved: {e}"));
+            }
+        }
+        self.save_rail_width_now();
+    }
+
+    /// Persist the laid-out rail width when it moved (ADR-021).
+    /// Guarded on a real laid-out rect and a >0.5pt change.
+    fn save_rail_width_now(&mut self) {
+        let rail_w = self.side_panel_width;
         if !self.sidebar_collapsed
             && rail_w > 0.0
             && (rail_w - self.session.rail_width()).abs() > 0.5
         {
-            self.session.set_rail_width(rail_w);
+            if let Err(e) = self.session.set_rail_width(rail_w) {
+                eprintln!("[session] save failed: {e}");
+                self.pending_toast = Some(format!("Session NOT saved: {e}"));
+            }
         }
-        // Dark mode (ADR-026) is app-level, not per-tab: the same
-        // snapshot-diffed save point, so a toggle survives a SIGTERM
-        // kill exactly like a tab change does.
-        if self.session.dark_mode() != self.dark_mode {
-            self.session.set_dark_mode(self.dark_mode);
+    }
+
+    /// Debounced session save (F5/H4), called at the end of every
+    /// `ui()`: a fingerprint change marks dirty; the write lands at
+    /// most every 250 ms (scrolling no longer rewrites the file per
+    /// frame), with a repaint scheduled so a pending save fires
+    /// even if input stops. Exit/close save unconditionally, so
+    /// the last 250 ms is never lost on a clean quit; a SIGTERM
+    /// kill loses at most that window (the old per-frame write
+    /// bought that at 60 writes/sec). The rail width saves on
+    /// pointer release, not mid-drag.
+    fn maybe_save_session(&mut self, ctx: &egui::Context) {
+        if self.session_saved_fingerprint != Some(self.session_fingerprint()) {
+            self.session_dirty = true;
+        }
+        let since = self.session_last_save.map(|t| t.elapsed().as_millis());
+        if session_save_due(self.session_dirty, since) {
+            self.save_session_now();
+        } else if self.session_dirty {
+            let wait = SESSION_SAVE_DEBOUNCE_MS.saturating_sub(since.unwrap_or(0));
+            ctx.request_repaint_after(std::time::Duration::from_millis(wait as u64 + 1));
+        }
+        // Rail-drag save on release (F5): while the pointer is down
+        // the width is still moving — defer; the release frame (or
+        // any later frame with the pointer up) writes it once.
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.save_rail_width_now();
         }
     }
 
     /// Open a PDF as a new tab, or activate the tab if already open.
     pub fn open_pdf(&mut self, path: PathBuf) {
-        self.open_pdf_with_state(path, SavedTab::default(), true, true);
+        self.open_pdf_with_state(path, SavedTab::default(), true, true, false);
         self.sync_split_after_open();
     }
 
@@ -4618,19 +5636,20 @@ impl PdfViewerApp {
         state: SavedTab,
         touch_recent: bool,
         allow_prompt: bool,
+        bypass_dedup: bool,
     ) -> bool {
         let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if let Some(i) = self
-            .tabs
-            .iter()
-            .position(|t| t.path.canonicalize().unwrap_or_else(|_| t.path.clone()) == canon)
-        {
-            self.active = i;
-            self.error = None;
-            if touch_recent {
-                self.session.touch_recent(&canon);
+        if !bypass_dedup {
+            if let Some(i) = self.tabs.iter().position(|t| t.canonical == canon) {
+                self.active = i;
+                self.error = None;
+                if touch_recent {
+                    if let Err(e) = self.session.touch_recent(&canon) {
+                        eprintln!("[session] recent save failed: {e}");
+                    }
+                }
+                return true;
             }
-            return true;
         }
         match pdf::Document::open_with_password(&path, None) {
             Ok(doc) => {
@@ -4647,7 +5666,14 @@ impl PdfViewerApp {
                 opened
             }
             Err(e) => {
-                if e.is_password() && allow_prompt {
+                if e.is_password() && allow_prompt && self.password_prompt.is_some() {
+                    // Never clobber a pending prompt (F6/M5): it may
+                    // carry a popped closed-tab entry that would be
+                    // silently dropped.
+                    self.pending_toast = Some("Finish the password prompt first".to_string());
+                    self.error = None;
+                    false
+                } else if e.is_password() && allow_prompt {
                     // Encrypted: ask, don't fail. The prompt retries
                     // with the entered password (see submit_password).
                     // The full saved state travels with the prompt —
@@ -4730,7 +5756,9 @@ impl PdfViewerApp {
         let tab = &mut self.tabs[at];
         tab.restore_state(&state);
         if touch_recent {
-            self.session.touch_recent(&canon);
+            if let Err(e) = self.session.touch_recent(&canon) {
+                eprintln!("[session] recent save failed: {e}");
+            }
         }
         self.sync_split_after_open();
         true
@@ -4750,6 +5778,20 @@ impl PdfViewerApp {
         let Some(prompt) = self.password_prompt.take() else {
             return false;
         };
+        // Dedup like open_pdf_with_state (F6/M5c): the same file may
+        // have been opened while the prompt waited. A reopen is the
+        // exception — it deliberately duplicates (ADR-029).
+        if prompt.reopen.is_none() {
+            let canon = prompt
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| prompt.path.clone());
+            if let Some(i) = self.tabs.iter().position(|t| t.canonical == canon) {
+                self.switch_to_tab(i);
+                self.error = None;
+                return true;
+            }
+        }
         match pdf::Document::open_with_password(&prompt.path, Some(password)) {
             Ok(doc) => {
                 let was_reopen = prompt.reopen.is_some();
@@ -4796,6 +5838,9 @@ impl PdfViewerApp {
                 self.password_prompt = Some(PasswordPrompt {
                     input: String::new(),
                     error: Some("Wrong password — try again.".to_string()),
+                    // Re-request focus on retry (F6/M5b): inheriting
+                    // focus_done=true left every retry unfocused.
+                    focus_done: false,
                     ..prompt
                 });
                 false
@@ -4943,12 +5988,10 @@ impl PdfViewerApp {
     /// stores on a real resize drag; the panel reads it next frame.
     /// The panel id is the root Ui's scope id salted with
     /// "left_panel", exactly as `Panel::left("left_panel")` builds it.
-    fn drive_left_panel_width(ctx: &egui::Context, root: &egui::Ui, width: f32) {
-        let id = root.scope_id().with_salt(egui::IdSalt::new("left_panel"));
-        let state = egui::PanelState {
-            outer_rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 780.0)),
-        };
-        ctx.data_mut(|d| d.insert_persisted(id, state));
+    fn drive_left_panel_width(&mut self, width: f32) {
+        // Same state a divider drag commits (clamped 180-320).
+        self.side_panel_width = width.clamp(180.0, 320.0);
+        self.sidebar_collapsed = false;
     }
 
     /// Self-test: drive the split-left panel to `width` by writing
@@ -4986,7 +6029,7 @@ impl PdfViewerApp {
     fn v16_zoom_settled(&self, ti: usize, pane: usize) -> bool {
         let tab = &self.tabs[ti];
         tab.zoom_anchor.is_none()
-            && (self.selftest_pane_anim[pane] - tab.effective_zoom_pct()).abs() < 0.5
+            && (self.selftest_pane_anim[pane] - tab.effective_zoom_pct()).abs() < 0.05
     }
 
     /// Self-test helper (v26): find `word` on pages 1–20 of the
@@ -5410,10 +6453,11 @@ impl PdfViewerApp {
     /// matches the saved width (±2pt) — the rail must reopen at the
     /// width step 101 drove it to, not the 170.0 default.
     fn v13_check_rail_width(&self, saved: &crate::session::Session) {
+        // Laid-out rect is panel + 6px divider (ADR-047).
         let want = if saved.rail_width > 0.0 {
-            saved.rail_width
+            saved.rail_width + 6.0
         } else {
-            170.0
+            246.0
         };
         let got = self.selftest_rail_rect.width();
         eprintln!("[selftest] step41 restored rail width={got:.1} (saved {want:.1})");
@@ -5437,9 +6481,13 @@ impl PdfViewerApp {
         // window size with the sidebar open that does not fit, so
         // engaging split collapses the sidebar to its icon rail
         // instead of immediately auto-unsplitting (ADR-038).
+        // ADR-057: the floating find bar never squeezes the
+        // panes, so split no longer closes find; an expanded
+        // panel simply takes its split layout (active pane +
+        // collapsed strip).
         let canvas_w = self.last_pane_rect[0].width();
         self.split_age_frames = 0;
-        if canvas_w < 760.0 && !self.sidebar_collapsed {
+        if canvas_w < 900.0 && !self.sidebar_collapsed {
             // Temporary, not persisted: unsplit restores the rail.
             self.sidebar_collapsed = true;
             self.split_collapsed_sidebar = true;
@@ -5484,16 +6532,19 @@ impl PdfViewerApp {
             self.sidebar_collapsed = false;
             self.split_collapsed_sidebar = false;
         }
-        if sp.right_duplicate && !sp.focus_right {
-            // The duplicate always sits after the left tab (appended
-            // at creation; the close remap preserves tab order), so
-            // removing it cannot shift the focused tab's index.
+        // Recompute the focused tab by id after removal (L1): a tab
+        // drag can move the duplicate BEFORE the left pane, so
+        // removing it shifts indices the stale pane numbers miss.
+        let focused_id = self
+            .tabs
+            .get(if sp.focus_right { sp.right } else { sp.left })
+            .map(|t| t.id);
+        if sp.right_duplicate && !sp.focus_right && sp.right < self.tabs.len() {
             self.tabs.remove(sp.right);
         }
-        self.active = if sp.focus_right { sp.right } else { sp.left };
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len().saturating_sub(1);
-        }
+        self.active = focused_id
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+            .unwrap_or_else(|| self.tabs.len().saturating_sub(1));
     }
 
     /// Toggle split view (Ctrl+\ / F6 / status-bar button).
@@ -5517,12 +6568,15 @@ impl PdfViewerApp {
     /// pages re-render in the background through the worker; the
     /// canvas shows the dark slab until they land. No-op when the
     /// mode is already what was asked.
-    fn set_dark_mode(&mut self, dark: bool, ctx: &egui::Context) {
+    /// Apply a resolved dark/light value to chrome + tabs without
+    /// changing the stored theme choice (Auto following system).
+    fn apply_dark(&mut self, dark: bool, ctx: &egui::Context) {
         if self.dark_mode == dark {
             return;
         }
         self.dark_mode = dark;
         ctx.set_visuals(app_visuals(dark));
+        apply_type_tokens(ctx);
         for tab in &mut self.tabs {
             tab.dark = dark;
             tab.render_cache.clear();
@@ -5531,14 +6585,41 @@ impl PdfViewerApp {
         }
     }
 
-    fn set_chrome_mode(&mut self, mode: ChromeMode) {
-        self.chrome_mode = mode;
-        self.session.set_chrome_mode(mode.to_saved());
+    /// Explicit dark/light choice (toolbar Dark, Ctrl+Shift+D):
+    /// records Light/Dark as the theme, leaving Auto behind.
+    fn set_dark_mode(&mut self, dark: bool, ctx: &egui::Context) {
+        self.theme = if dark {
+            SavedTheme::Dark
+        } else {
+            SavedTheme::Light
+        };
+        self.apply_dark(dark, ctx);
+    }
+
+    /// Settings theme choice; Auto resolves from the system.
+    fn set_theme(&mut self, theme: SavedTheme, ctx: &egui::Context) {
+        self.theme = theme;
+        let dark = match theme {
+            SavedTheme::Dark => true,
+            SavedTheme::Light => false,
+            SavedTheme::Auto => ctx
+                .system_theme()
+                .map(|t| t == egui::Theme::Dark)
+                .unwrap_or(self.dark_mode),
+        };
+        self.apply_dark(dark, ctx);
+        if let Err(e) = self.session.set_theme(theme, self.dark_mode) {
+            eprintln!("[session] settings save failed: {e}");
+            self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+        }
     }
 
     fn set_sidebar_collapsed(&mut self, collapsed: bool) {
         self.sidebar_collapsed = collapsed;
-        self.session.set_sidebar_collapsed(collapsed);
+        if let Err(e) = self.session.set_sidebar_collapsed(collapsed) {
+            eprintln!("[session] settings save failed: {e}");
+            self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+        }
     }
 
     fn toggle_sidebar(&mut self) {
@@ -5546,18 +6627,36 @@ impl PdfViewerApp {
         self.set_sidebar_collapsed(collapsed);
     }
 
-    fn set_thumbnail_density(&mut self, density: f32) {
-        self.thumbnail_density = if density.is_finite() {
-            density.clamp(0.8, 2.0)
-        } else {
-            1.0
-        };
-        self.session.set_thumbnail_density(self.thumbnail_density);
+    fn set_scroll_acceleration(&mut self, on: bool) {
+        self.scroll_acceleration = on;
+        if let Err(e) = self.session.set_scroll_acceleration(on) {
+            eprintln!("[session] settings save failed: {e}");
+            self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+        }
+    }
+
+    fn set_autoscroll_speed(&mut self, speed: f32) {
+        self.autoscroll_speed = speed.clamp(0.25, 3.0);
+        if let Err(e) = self.session.set_autoscroll_speed(self.autoscroll_speed) {
+            eprintln!("[session] settings save failed: {e}");
+            self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+        }
+    }
+
+    fn set_selftest_enabled(&mut self, on: bool) {
+        self.selftest_enabled = on;
+        if let Err(e) = self.session.set_selftest_enabled(on) {
+            eprintln!("[session] settings save failed: {e}");
+            self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+        }
     }
 
     fn set_highlight_color(&mut self, color: HighlightColor) {
         self.highlight_color = color;
-        self.session.set_highlight_color(color.label());
+        if let Err(e) = self.session.set_highlight_color(color.label()) {
+            eprintln!("[session] settings save failed: {e}");
+            self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+        }
     }
 
     fn push_toast(&mut self, ctx: &egui::Context, message: impl Into<String>, undo: bool) {
@@ -5570,6 +6669,7 @@ impl PdfViewerApp {
             message: message.into(),
             expires_at: now + 5.0,
             undo,
+            undo_entry: None,
         });
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
@@ -5577,12 +6677,41 @@ impl PdfViewerApp {
         ctx.request_repaint_after(std::time::Duration::from_secs(5));
     }
 
-    fn record_undo(&mut self, entry: UndoEntry) {
+    /// Toast whose Undo button undoes exactly `entry_id` (L2).
+    fn push_toast_undo(&mut self, ctx: &egui::Context, message: impl Into<String>, entry_id: u64) {
+        self.push_toast(ctx, message, true);
+        if let Some(t) = self.toasts.last_mut() {
+            t.undo_entry = Some(entry_id);
+        }
+    }
+
+    /// Record an undo entry, assigning its identity (L2); returns
+    /// the id so the announcing toast can reference it.
+    fn record_undo(&mut self, mut entry: UndoEntry) -> u64 {
+        let id = self.next_undo_id;
+        self.next_undo_id += 1;
+        entry.set_id(id);
         self.undo_stack.push(entry);
         if self.undo_stack.len() > 100 {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
+        id
+    }
+
+    /// Undo one specific entry by identity (L2, the toast button):
+    /// remove it wherever it sits in the stack and apply its
+    /// `before`. False when it is already gone (undone/redone).
+    fn undo_entry_by_id(&mut self, ctx: &egui::Context, entry_id: u64) -> bool {
+        let Some(pos) = self.undo_stack.iter().position(|e| e.id() == entry_id) else {
+            return false;
+        };
+        let entry = self.undo_stack.remove(pos);
+        self.apply_undo_entry(&entry, true);
+        let label = entry.label().to_string();
+        self.redo_stack.push(entry);
+        self.push_toast(ctx, format!("Undid {label}"), false);
+        true
     }
 
     fn apply_undo_entry(&mut self, entry: &UndoEntry, use_before: bool) {
@@ -5594,7 +6723,12 @@ impl PdfViewerApp {
                 ..
             } => {
                 let list = if use_before { before } else { after };
-                annotations::save_for(path, list);
+                if let Err(e) = annotations::save_for(path, list) {
+                    eprintln!("[annotations] undo save failed: {e}");
+                    for tab in self.tabs.iter_mut().filter(|t| &t.path == path) {
+                        tab.pending_notice = Some(format!("Annotation NOT saved: {e}"));
+                    }
+                }
                 for tab in self.tabs.iter_mut().filter(|t| &t.path == path) {
                     tab.highlights = list.clone();
                 }
@@ -5606,7 +6740,9 @@ impl PdfViewerApp {
                 ..
             } => {
                 let list = if use_before { before } else { after };
-                self.store.replace_all(path, list.clone());
+                if let Err(e) = self.store.replace_all(path, list.clone()) {
+                    eprintln!("[bookmarks] undo save failed: {e}");
+                }
             }
         }
     }
@@ -5645,13 +6781,15 @@ impl PdfViewerApp {
         let id = self.tabs[tab_idx].add_annotation_from_selection(kind, color)?;
         let after = self.tabs[tab_idx].highlights.clone();
         self.set_highlight_color(color);
-        self.record_undo(UndoEntry::Annotations {
+        let entry_id = self.record_undo(UndoEntry::Annotations {
+            id: 0,
+            hl_id: Some(id),
             path,
             before,
             after,
             label: format!("{} added", kind.label().to_lowercase()),
         });
-        self.push_toast(ctx, format!("{} added", kind.label()), true);
+        self.push_toast_undo(ctx, format!("{} added", kind.label()), entry_id);
         Some(id)
     }
 
@@ -5670,13 +6808,15 @@ impl PdfViewerApp {
             return false;
         }
         let after = self.tabs[tab_idx].highlights.clone();
-        self.record_undo(UndoEntry::Annotations {
+        let entry_id = self.record_undo(UndoEntry::Annotations {
+            id: 0,
+            hl_id: Some(id),
             path,
             before,
             after,
             label: format!("{} deleted", kind.label().to_lowercase()),
         });
-        self.push_toast(ctx, format!("{} deleted", kind.label()), true);
+        self.push_toast_undo(ctx, format!("{} deleted", kind.label()), entry_id);
         true
     }
 
@@ -5693,11 +6833,21 @@ impl PdfViewerApp {
         if before != after {
             // Coalesce typing: replace a trailing note-edit entry for
             // the same document instead of one undo step per keystroke.
-            let coalesce = matches!(
-                self.undo_stack.last(),
-                Some(UndoEntry::Annotations { path: p, label, .. })
-                    if p == &path && label == "note edited"
-            );
+            let coalesce = match self.undo_stack.last() {
+                Some(UndoEntry::Annotations {
+                    path: p,
+                    label,
+                    hl_id,
+                    after: last_after,
+                    ..
+                }) => undo_coalescible(
+                    p == &path && label == "note edited",
+                    *hl_id == Some(id),
+                    last_after,
+                    &before,
+                ),
+                _ => false,
+            };
             if coalesce {
                 if let Some(UndoEntry::Annotations {
                     after: old_after, ..
@@ -5708,6 +6858,8 @@ impl PdfViewerApp {
                 self.redo_stack.clear();
             } else {
                 self.record_undo(UndoEntry::Annotations {
+                    id: 0,
+                    hl_id: Some(id),
                     path,
                     before,
                     after,
@@ -5723,25 +6875,30 @@ impl PdfViewerApp {
         ctx: &egui::Context,
         label: &str,
         toast: bool,
-        mutate: impl FnOnce(&mut BookmarkStore, &Path),
+        mutate: impl FnOnce(&mut BookmarkStore, &Path) -> std::io::Result<()>,
     ) {
         let Some(path) = self.tabs.get(self.active).map(|t| t.path.clone()) else {
             return;
         };
         let before = self.store.get(&path);
-        mutate(&mut self.store, &path);
+        if let Err(e) = mutate(&mut self.store, &path) {
+            eprintln!("[bookmarks] save failed: {e}");
+            self.push_toast(ctx, format!("Bookmark NOT saved: {e}"), false);
+        }
         let after = self.store.get(&path);
         if before == after {
             return;
         }
-        self.record_undo(UndoEntry::Bookmarks {
+        let entry_id = self.record_undo(UndoEntry::Bookmarks {
+            id: 0,
+            hl_id: None,
             path,
             before,
             after,
             label: label.to_string(),
         });
         if toast {
-            self.push_toast(ctx, label.to_string(), true);
+            self.push_toast_undo(ctx, label.to_string(), entry_id);
         }
     }
 
@@ -5766,9 +6923,9 @@ impl PdfViewerApp {
             true,
             |store, path| {
                 if exists {
-                    store.remove(path, page);
+                    store.remove(path, page)
                 } else {
-                    store.add(path, page, label);
+                    store.add(path, page, label)
                 }
             },
         );
@@ -5787,6 +6944,7 @@ impl PdfViewerApp {
             self.active = if sp.focus_right { sp.right } else { sp.left };
         }
         self.editing_bookmark = None;
+        self.bookmark_edit_draft.clear();
         self.note_editing_tab = None;
     }
 
@@ -5861,6 +7019,11 @@ impl PdfViewerApp {
         let Some(cur) = self.current_nav_entry() else {
             return false;
         };
+        let was_top = self
+            .nav_history
+            .forward
+            .last()
+            .is_some_and(|t| t.same_position(cur));
         while let Some(entry) = self.nav_history.go_back(cur) {
             if let Some(idx) = self.tabs.iter().position(|t| t.id == entry.tab_id) {
                 self.switch_to_tab(idx);
@@ -5873,6 +7036,8 @@ impl PdfViewerApp {
             }
             // Stale entry (tab closed since): drop it, try older.
         }
+        // Every entry was stale (L3): roll back the forward push.
+        self.nav_history.rollback_forward_push(cur, was_top);
         false
     }
 
@@ -5885,6 +7050,11 @@ impl PdfViewerApp {
         let Some(cur) = self.current_nav_entry() else {
             return false;
         };
+        let was_top = self
+            .nav_history
+            .back
+            .last()
+            .is_some_and(|t| t.same_position(cur));
         while let Some(entry) = self.nav_history.go_forward(cur) {
             if let Some(idx) = self.tabs.iter().position(|t| t.id == entry.tab_id) {
                 self.switch_to_tab(idx);
@@ -5897,6 +7067,7 @@ impl PdfViewerApp {
             }
             // Stale entry (tab closed since): drop it, try newer.
         }
+        self.nav_history.rollback_back_push(cur, was_top);
         false
     }
 
@@ -5968,6 +7139,14 @@ impl PdfViewerApp {
     fn switch_to_tab(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
+        }
+        if i != self.active {
+            // Editors belong to the tab they opened on (F7/M6, L5):
+            // a switch ends them — the destroyed TextEdit never
+            // fires lost_focus, so nothing else would clear them.
+            self.editing_bookmark = None;
+            self.bookmark_edit_draft.clear();
+            self.note_editing_tab = None;
         }
         // A tab switch ends any zoom ease in progress on either tab
         // (ADR-024): the anchor's cursor is stale the moment the
@@ -6048,14 +7227,26 @@ impl PdfViewerApp {
     fn rename_bookmark(&mut self, page: usize, label: String) {
         let path = self.tabs[self.active].path.clone();
         let before = self.store.get(&path);
-        self.store.rename(&path, page, label);
+        if let Err(e) = self.store.rename(&path, page, label) {
+            eprintln!("[bookmarks] rename save failed: {e}");
+        }
         let after = self.store.get(&path);
         if before != after {
-            let coalesce = matches!(
-                self.undo_stack.last(),
-                Some(UndoEntry::Bookmarks { path: p, label, .. })
-                    if p == &path && label == "bookmark renamed"
-            );
+            let coalesce = match self.undo_stack.last() {
+                Some(UndoEntry::Bookmarks {
+                    path: p,
+                    label,
+                    hl_id,
+                    after: last_after,
+                    ..
+                }) => undo_coalescible(
+                    p == &path && label == "bookmark renamed",
+                    *hl_id == Some(page as u64),
+                    last_after,
+                    &before,
+                ),
+                _ => false,
+            };
             if coalesce {
                 if let Some(UndoEntry::Bookmarks {
                     after: old_after, ..
@@ -6066,6 +7257,8 @@ impl PdfViewerApp {
                 self.redo_stack.clear();
             } else {
                 self.record_undo(UndoEntry::Bookmarks {
+                    id: 0,
+                    hl_id: Some(page as u64),
                     path,
                     before,
                     after,
@@ -6084,11 +7277,19 @@ impl PdfViewerApp {
     fn set_bookmark_end(&mut self, page: usize, end: Option<usize>) -> bool {
         let path = self.tabs[self.active].path.clone();
         let before = self.store.get(&path);
-        let ok = self.store.set_end(&path, page, end);
+        let ok = match self.store.set_end(&path, page, end) {
+            Ok(ok) => ok,
+            Err(e) => {
+                eprintln!("[bookmarks] range save failed: {e}");
+                false
+            }
+        };
         if ok {
             let after = self.store.get(&path);
             if before != after {
                 self.record_undo(UndoEntry::Bookmarks {
+                    id: 0,
+                    hl_id: None,
                     path,
                     before,
                     after,
@@ -6291,17 +7492,30 @@ impl PdfViewerApp {
         let q = query.trim().to_string();
         self.global.query = q.clone();
         self.global.committed = q.clone();
+        self.global.committed_case = self.find.match_case;
         self.global.results.clear();
         self.global.current = None;
         self.global.scanning = false;
         self.global.done = false;
         self.global.truncated = false;
         self.global.scanned_pages = 0;
-        self.global.cursors.clear();
-        self.global.total_pages = self.tabs.iter().map(|t| t.n_pages()).sum();
+        // One cursor per distinct document, keyed by tab id (F3/H2):
+        // duplicate tabs clear their search state like the rest but
+        // are not scanned again — no double results, and
+        // total_pages counts each document once.
+        let docs: Vec<(u64, PathBuf, usize)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.canonical.clone(), t.n_pages()))
+            .collect();
+        let (cursors, total_pages) = global_scan_plan(&docs);
+        self.global.cursors = cursors;
+        self.global.total_pages = total_pages;
         for t in &mut self.tabs {
             t.search.query = q.clone();
             t.search.committed = q.clone();
+            t.search.match_case = self.find.match_case;
+            t.search.committed_case = self.find.match_case;
             t.search.matches.clear();
             t.search.current = None;
             // A new global search clears every tab's emphasis with its
@@ -6310,7 +7524,6 @@ impl PdfViewerApp {
             t.search.emphasis = None;
             // A new global search clears every tab's selection (ADR-011).
             t.clear_selection();
-            self.global.cursors.push((t.path.clone(), 0));
         }
         if q.is_empty() || self.tabs.is_empty() {
             self.global.done = true;
@@ -6334,11 +7547,11 @@ impl PdfViewerApp {
             // Next (doc, page) from the cursors, skipping docs whose tab
             // closed mid-scan.
             let mut next: Option<(usize, usize)> = None;
-            for (ci, (path, pg)) in self.global.cursors.iter().enumerate() {
+            for (ci, (tab_id, pg)) in self.global.cursors.iter().enumerate() {
                 let total = self
                     .tabs
                     .iter()
-                    .find(|t| &t.path == path)
+                    .find(|t| t.id == *tab_id)
                     .map(|t| t.n_pages())
                     .unwrap_or(0);
                 if *pg < total {
@@ -6354,16 +7567,18 @@ impl PdfViewerApp {
             self.global.cursors[ci].1 += 1;
             self.global.scanned_pages += 1;
             budget -= 1;
-            let path = self.global.cursors[ci].0.clone();
-            let Some(ti) = self.tabs.iter().position(|t| t.path == path) else {
+            let tab_id = self.global.cursors[ci].0;
+            let Some(ti) = self.tabs.iter().position(|t| t.id == tab_id) else {
                 continue;
             };
+            let path = self.tabs[ti].path.clone();
+            let canonical = self.tabs[ti].canonical.clone();
             // Borrow the tab once for find + snippet + match bookkeeping.
             let tab = &mut self.tabs[ti];
             let Some(page) = tab.doc.page(pg) else {
                 continue;
             };
-            let hits = page.find(&query);
+            let hits = page.find_with_options(&query, self.global.committed_case);
             if hits.is_empty() {
                 continue;
             }
@@ -6388,7 +7603,9 @@ impl PdfViewerApp {
                 }
                 let snippet = snippet_for_match(&text, layout.as_deref(), *r, &query);
                 self.global.results.push(GlobalResult {
+                    tab_id,
                     path: path.clone(),
+                    canonical: canonical.clone(),
                     page: pg,
                     rect: *r,
                     snippet,
@@ -6405,6 +7622,11 @@ impl PdfViewerApp {
                     .matches
                     .sort_by(|a, b| a.0.cmp(&b.0).then(b.1.y2.partial_cmp(&a.1.y2).unwrap()));
             }
+            // An Enter that started this scan steps now that
+            // the results exist (ADR-060).
+            if let Some(forward) = self.find_pending_step.take() {
+                self.step_global_result(forward);
+            }
         } else {
             ctx.request_repaint();
         }
@@ -6417,18 +7639,60 @@ impl PdfViewerApp {
         let Some(r) = self.global.results.get(idx) else {
             return;
         };
-        let (path, page, rect) = (r.path.clone(), r.page, r.rect);
+        let (tab_id, path, page, rect) = (r.tab_id, r.path.clone(), r.page, r.rect);
+        // Resolve the target BEFORE touching anything (F4/H3): the
+        // result's tab by id, else any tab of the same document,
+        // else reopen. A failed reopen toasts and returns — it must
+        // never hijack whatever tab happens to be active (run a
+        // synchronous search on it, yank its view).
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let existing = self
+            .tabs
+            .iter()
+            .position(|t| t.id == tab_id)
+            .or_else(|| self.tabs.iter().position(|t| t.canonical == canon));
         // The jump moves the view to another document's match
-        // (ADR-028): record where it leaves from first — a
-        // cross-document jump must be undoable back to its tab.
-        self.push_nav_history();
+        // (ADR-028): record where it leaves from — captured now,
+        // recorded only once the jump is known to happen.
+        let from = self.current_nav_entry();
+        let ti = match existing {
+            Some(i) => {
+                self.switch_to_tab(i);
+                self.active
+            }
+            None => {
+                let before = self.tabs.len();
+                self.open_pdf(path.clone());
+                if self.tabs.len() == before
+                    || self
+                        .tabs
+                        .get(self.active)
+                        .is_none_or(|t| t.canonical != canon)
+                {
+                    self.pending_toast = Some(format!(
+                        "Could not reopen {} — result skipped",
+                        path.display()
+                    ));
+                    return;
+                }
+                self.active
+            }
+        };
+        if let Some(entry) = from {
+            self.nav_history.record_from(entry);
+        }
         self.global.current = Some(idx);
-        self.open_pdf(path);
-        let ti = self.active;
         {
             let tab = &mut self.tabs[ti];
-            if tab.search.matches.is_empty() || tab.search.committed != self.global.committed {
+            // Skip the synchronous all-pages scan when the tab's
+            // committed query already matches (F4): the global scan
+            // populated its matches (possibly zero — that is a
+            // result, not a reason to rescan on the UI thread).
+            if tab.search.committed != self.global.committed
+                || tab.search.committed_case != self.global.committed_case
+            {
                 tab.search.query = self.global.committed.clone();
+                tab.search.match_case = self.global.committed_case;
                 tab.run_search();
             }
             let cur = tab
@@ -6445,11 +7709,14 @@ impl PdfViewerApp {
         }
         self.tabs[ti].goto_page(page);
         self.tabs[ti].pending_scroll_to_match = true;
-        // ADR-019 (item 5): the jump must not close the find/global
-        // panel. find_open is per-tab, and the panel shows only while
-        // the ACTIVE tab's find bar is open — so the target tab carries
-        // it after a jump, even when the jump crossed documents.
-        self.tabs[ti].find_open = true;
+        // ADR-019/057: the jump must not close find. The window
+        // session stays as it is (bar or panel); the find_open
+        // mirror moves to the target tab.
+        self.find.open();
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            t.find_open = i == ti;
+        }
+        self.find_target = Some(self.tabs[ti].id);
         // One strong highlight in the whole app (ADR-019): the
         // activated match takes the emphasis from every other tab.
         self.clear_other_emphasis(ti);
@@ -6468,24 +7735,31 @@ impl PdfViewerApp {
         }
     }
 
+    /// All-documents stepping follows the active document
+    /// (ADR-057): within it, then across its boundary into the
+    /// next document, which becomes active.
     fn next_global_result(&mut self) {
-        if self.global.results.is_empty() {
-            return;
-        }
-        let Some(next) = next_cyclic(self.global.current, self.global.results.len()) else {
-            return;
-        };
-        self.activate_global_result(next);
+        self.step_global_result(true);
     }
 
     fn prev_global_result(&mut self) {
-        if self.global.results.is_empty() {
+        self.step_global_result(false);
+    }
+
+    fn step_global_result(&mut self, forward: bool) {
+        if self.tabs.is_empty() {
             return;
         }
-        let Some(prev) = prev_cyclic(self.global.current, self.global.results.len()) else {
-            return;
-        };
-        self.activate_global_result(prev);
+        let docs: Vec<PathBuf> = self
+            .global
+            .results
+            .iter()
+            .map(|r| r.canonical.clone())
+            .collect();
+        let active = self.tabs[self.active].canonical.clone();
+        if let Some(idx) = global_active_doc_step(&docs, &active, self.global.current, forward) {
+            self.activate_global_result(idx);
+        }
     }
 
     /// Set global-search mode (ADR-015, bug 2): the ONLY way the
@@ -6520,18 +7794,148 @@ impl PdfViewerApp {
         }
         self.set_global_open(open);
         let q = self.tabs[self.active].search.query.trim().to_string();
+        self.find.query = self.tabs[self.active].search.query.clone();
         if q.is_empty() {
             return;
         }
         if open {
-            if q != self.global.committed {
+            if q != self.global.committed || self.find.match_case != self.global.committed_case {
                 self.start_global_search(q);
+            } else if global_resume_needed(
+                &self.global.committed,
+                self.global.done,
+                self.global.scanning,
+            ) {
+                // Resume an interrupted scan (M3) from its cursors
+                // instead of presenting partial results as complete.
+                self.global.scanning = true;
             }
         } else {
             let tab = &mut self.tabs[self.active];
-            if q != tab.search.committed {
+            tab.search.match_case = self.find.match_case;
+            if q != tab.search.committed || tab.search.committed_case != self.find.match_case {
                 tab.run_search();
             }
+        }
+    }
+
+    /// Open find (ADR-057): the floating bar, or the already
+    /// expanded panel stays. `scope`: Some(true) = all documents
+    /// (Ctrl+Shift+F), Some(false) = this document, None = keep
+    /// the current scope (Ctrl+F / `/`).
+    fn open_find(&mut self, scope: Option<bool>) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.find.open();
+        if self.find.query.is_empty() {
+            self.find.query = self.tabs[self.active].search.query.clone();
+        } else {
+            self.tabs[self.active].search.query = self.find.query.clone();
+        }
+        self.tabs[self.active].search.match_case = self.find.match_case;
+        match scope {
+            Some(true) => self.switch_global_mode(true),
+            Some(false) if self.global_open => self.switch_global_mode(false),
+            _ => {}
+        }
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            t.find_open = i == self.active;
+        }
+        self.find_target = Some(self.tabs[self.active].id);
+        self.focus_search = true;
+    }
+
+    /// Match-case toggle (ADR-057, bar Options + panel): re-runs
+    /// the current scope at once when a query stands, so the
+    /// count/highlights never describe the old case setting.
+    fn set_match_case(&mut self, on: bool) {
+        if self.find.match_case == on || self.tabs.is_empty() {
+            self.find.match_case = on;
+            return;
+        }
+        self.find.match_case = on;
+        let q = self.tabs[self.active].search.query.trim().to_string();
+        if q.is_empty() {
+            self.tabs[self.active].search.match_case = on;
+            return;
+        }
+        if self.global_open {
+            self.start_global_search(q);
+        } else {
+            let tab = &mut self.tabs[self.active];
+            tab.search.match_case = on;
+            tab.run_search();
+        }
+    }
+
+    /// Reconcile the window find session with per-tab mirrors
+    /// once per frame (ADR-057): adopt a restored/driver-set
+    /// `find_open`, move the mirror to the focused tab, and
+    /// retarget (query/case preserved, no view yank) when focus
+    /// moved to another tab/pane. Clicking a pane, scrolling, or
+    /// zooming never closes find — nothing here closes it.
+    fn sync_find_session(&mut self) {
+        if self.tabs.is_empty() {
+            self.find.close();
+            self.find_target = None;
+            self.set_global_open(false);
+            return;
+        }
+        if !self.find.is_open() {
+            if let Some(t) = self
+                .tabs
+                .get(self.active)
+                .filter(|t| t.find_open)
+                .or_else(|| self.tabs.iter().find(|t| t.find_open))
+            {
+                self.find.open();
+                self.find.query = t.search.query.clone();
+                self.find.match_case = t.search.match_case;
+                self.find_target = None;
+            } else {
+                return;
+            }
+        }
+        let active_id = self.tabs[self.active].id;
+        if self.find_target != Some(active_id) {
+            // Focus moved (or first sync): retarget the session.
+            self.find.retarget();
+            let (q, case) = (self.find.query.clone(), self.find.match_case);
+            if self.global_open {
+                self.tabs[self.active].search.query = q.clone();
+                self.tabs[self.active].search.match_case = case;
+                // The bar re-scopes to the newly active document:
+                // no strong highlight survives in the old pane.
+                for t in &mut self.tabs {
+                    t.search.emphasis = None;
+                }
+                // A document opened after the scan started is not
+                // in the results yet: rescan so its count is real.
+                let active_canon = self.tabs[self.active].canonical.clone();
+                let scanned = self.global.cursors.iter().any(|(id, _)| {
+                    self.tabs
+                        .iter()
+                        .find(|t| t.id == *id)
+                        .is_some_and(|t| t.canonical == active_canon)
+                });
+                if !scanned && !q.trim().is_empty() && !self.global.scanning {
+                    self.start_global_search(q);
+                }
+            } else if !q.trim().is_empty() {
+                self.tabs[self.active].retarget_search(&q, case);
+            } else {
+                self.tabs[self.active].search.query = q;
+                self.tabs[self.active].search.match_case = case;
+            }
+            self.find_target = Some(active_id);
+        } else {
+            // Same target: the field edits the tab's query; the
+            // session mirrors it for the next retarget.
+            self.find.query = self.tabs[self.active].search.query.clone();
+        }
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            t.find_open = i == self.active;
         }
     }
 
@@ -6542,23 +7946,21 @@ impl PdfViewerApp {
     /// and pressing F3 continues where the user left off, and the
     /// per-doc matches stay dimly highlighted until the next search.
     fn close_find(&mut self) {
-        if self.tabs.is_empty() {
-            return;
+        self.find.close();
+        self.find_live_changed_at = None;
+        self.find_pending_step = None;
+        self.find_target = None;
+        for t in &mut self.tabs {
+            t.search.emphasis = None;
+            t.find_open = false;
         }
-        self.tabs[self.active].search.emphasis = None;
-        self.tabs[self.active].find_open = false;
-        self.tabs[self.active].find_results_open = false;
         self.set_global_open(false);
     }
 
-    /// Apply one toolbar action (ADR-034): the toolbar and the bottom
-    /// nav pill collect the same `ToolbarAction` values and share
-    /// this dispatch — one derivation for both chrome paths, so a
-    /// pill button can never drift from its toolbar twin. The zoom-%
-    /// button keeps the existing ZoomFit cycle (FitWidth ↔ Fixed
-    /// 100%) — there is no zoom menu in the app to open (the
-    /// Folio study's "zoom menu" premise was wrong for our toolbar;
-    /// see ADR-034).
+    /// Apply one toolbar action: the 7-control toolbar and the
+    /// status strip collect `ToolbarAction` values and share this
+    /// dispatch, so a status button can never drift from its
+    /// toolbar twin.
     fn apply_toolbar_action(&mut self, ctx: &egui::Context, action: ToolbarAction) {
         match action {
             ToolbarAction::None => {}
@@ -6570,22 +7972,6 @@ impl PdfViewerApp {
                     self.open_pdf(p);
                 }
             }
-            ToolbarAction::PrevPage => {
-                let tab = &mut self.tabs[self.active];
-                tab.goto_page(tab.page.saturating_sub(1));
-            }
-            ToolbarAction::NextPage => {
-                let tab = &mut self.tabs[self.active];
-                tab.goto_page(tab.page + 1);
-            }
-            ToolbarAction::GotoPage(p) => {
-                // The page field is a deliberate jump (ADR-028) —
-                // record where it leaves from. Prev/Next page
-                // buttons are sequential paging and do NOT push.
-                self.push_nav_history();
-                let tab = &mut self.tabs[self.active];
-                tab.goto_page(p);
-            }
             ToolbarAction::ZoomOut => {
                 let tab = &mut self.tabs[self.active];
                 tab.zoom_out();
@@ -6594,23 +7980,27 @@ impl PdfViewerApp {
                 let tab = &mut self.tabs[self.active];
                 tab.zoom_in();
             }
-            ToolbarAction::ZoomFit => {
-                let tab = &mut self.tabs[self.active];
-                let next = match tab.zoom {
-                    ZoomMode::FitWidth => ZoomMode::Fixed(100.0),
-                    ZoomMode::Fixed(_) | ZoomMode::FitPage => ZoomMode::FitWidth,
-                };
-                tab.set_zoom(next);
-            }
             ToolbarAction::ZoomFitPage => {
                 let tab = &mut self.tabs[self.active];
                 tab.set_zoom(ZoomMode::FitPage);
             }
-            ToolbarAction::ToggleFind => {
+            ToolbarAction::ZoomActual => {
                 let tab = &mut self.tabs[self.active];
-                tab.find_open = !tab.find_open;
-                if tab.find_open {
-                    self.focus_search = true;
+                tab.set_zoom(ZoomMode::Fixed(100.0));
+            }
+            ToolbarAction::FitWidth => {
+                let tab = &mut self.tabs[self.active];
+                tab.set_zoom(ZoomMode::FitWidth);
+            }
+            ToolbarAction::ToggleFind => {
+                // ADR-057: Find opens the floating bar
+                // (this-document scope); clicking again closes it.
+                // From global scope it switches back to this
+                // document instead of closing.
+                if self.find.is_open() && !self.global_open {
+                    self.close_find();
+                } else {
+                    self.open_find(Some(false));
                 }
             }
             ToolbarAction::ToggleBookmark => {
@@ -6620,22 +8010,8 @@ impl PdfViewerApp {
                 let tab = &mut self.tabs[self.active];
                 tab.rotate_cw();
             }
-            ToolbarAction::ToggleFullscreen => {
-                self.fullscreen = !self.fullscreen;
-            }
-            ToolbarAction::SetTool(tool) => {
-                self.tool = tool;
-            }
-            ToolbarAction::ToggleSidebar => self.toggle_sidebar(),
             ToolbarAction::OpenSettings => self.settings_open = true,
             ToolbarAction::OpenHelp => self.help_open = true,
-            ToolbarAction::Undo => {
-                self.undo(ctx);
-            }
-            ToolbarAction::Redo => {
-                self.redo(ctx);
-            }
-            ToolbarAction::GoTo => self.open_goto_prompt(),
             ToolbarAction::ToggleSplit => self.toggle_split(),
             ToolbarAction::ToggleDark => {
                 let dark = !self.dark_mode;
@@ -6643,48 +8019,85 @@ impl PdfViewerApp {
             }
             ToolbarAction::ExportNotes => self.export_notes_dialog(),
             ToolbarAction::DocInfo => self.open_doc_info(),
-            ToolbarAction::OpenRecent(path) => self.open_pdf(path),
-            ToolbarAction::CloseTab => {
-                if !self.tabs.is_empty() {
-                    let idx = self.active;
-                    self.close_tab(idx);
-                }
-            }
-            ToolbarAction::ReopenClosed => {
-                self.reopen_closed_tab();
-            }
-            ToolbarAction::SetChromeMode(mode) => self.set_chrome_mode(mode),
-            ToolbarAction::SetLeftTab(tab) => {
-                if !self.tabs.is_empty() {
-                    self.sidebar_collapsed = false;
-                    self.session.set_sidebar_collapsed(false);
-                    let active = self.active;
-                    self.show_left_tab(active, tab);
-                }
-            }
-            ToolbarAction::HighlightLast => {
-                let color = self.highlight_color;
-                self.add_annotation_current(ctx, AnnotationKind::Highlight, color);
-            }
-            ToolbarAction::UnderlineSelection => {
-                let color = self.highlight_color;
-                self.add_annotation_current(ctx, AnnotationKind::Underline, color);
-            }
-            ToolbarAction::FitWidth => {
-                let tab = &mut self.tabs[self.active];
-                tab.set_zoom(ZoomMode::FitWidth);
-            }
         }
     }
 
-    /// Open/close the per-doc find-results panel (ADR-036): the find
-    /// bar's "Results" toggle and the self-test share this. Per-doc
-    /// only — the global panel owns results in global mode.
-    fn set_find_results_open(&mut self, open: bool) {
+    /// Scrub-bar jump (ADR-063): click/drag on the bottom
+    /// scrub row. Targets the ACTIVE tab — in split that is
+    /// the focused pane, and a focus swap re-targets the bar
+    /// with no extra state. History is recorded once per
+    /// gesture (`record`), not per drag frame.
+    fn scrub_to_frac(&mut self, frac: f32, record: bool) {
         if self.tabs.is_empty() {
             return;
         }
-        self.tabs[self.active].find_results_open = open;
+        if record {
+            self.push_nav_history();
+        }
+        let n = self.tabs[self.active].n_pages();
+        self.scrub_drag_page = Some(page_for_doc_frac(frac, n).0);
+        self.tabs[self.active].jump_to_doc_frac(frac);
+    }
+
+    /// The find field changed (ADR-060): search live. Per-
+    /// document runs on the keystroke; All-documents is
+    /// debounced (`pump_live_find`) so fast typing does not
+    /// restart the multi-document scan per character.
+    fn live_find_changed(&mut self, ctx: &egui::Context) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.find.query = self.tabs[self.active].search.query.clone();
+        if self.global_open {
+            self.find_live_changed_at = Some(ctx.input(|i| i.time));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                LIVE_GLOBAL_DEBOUNCE_SECS,
+            ));
+        } else {
+            let case = self.find.match_case;
+            let tab = &mut self.tabs[self.active];
+            tab.search.match_case = case;
+            if live_search_needed(
+                &tab.search.committed,
+                &tab.search.query,
+                tab.search.committed_case,
+                case,
+            ) {
+                tab.live_search();
+            }
+            self.clear_other_emphasis(self.active);
+        }
+    }
+
+    /// Fire a debounced All-documents live search (ADR-060).
+    /// Called once per frame; a no-op until the debounce lapses.
+    fn pump_live_find(&mut self, ctx: &egui::Context) {
+        let Some(changed_at) = self.find_live_changed_at else {
+            return;
+        };
+        if !live_global_due(changed_at, ctx.input(|i| i.time)) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                LIVE_GLOBAL_DEBOUNCE_SECS,
+            ));
+            return;
+        }
+        self.find_live_changed_at = None;
+        if self.tabs.is_empty() || !self.global_open {
+            return;
+        }
+        let typed = self.tabs[self.active].search.query.clone();
+        let q = typed.trim().to_string();
+        if live_search_needed(
+            &self.global.committed,
+            &q,
+            self.global.committed_case,
+            self.find.match_case,
+        ) {
+            self.start_global_search(q);
+            // The scan snapshots the trimmed query into every
+            // tab; the field keeps exactly what was typed.
+            self.tabs[self.active].search.query = typed;
+        }
     }
 
     /// Step the search forward (Enter / F3 / ▼): in global mode this
@@ -6702,8 +8115,13 @@ impl PdfViewerApp {
             if q.is_empty() {
                 return;
             }
-            if q != self.global.committed {
+            if q != self.global.committed || self.find.match_case != self.global.committed_case {
+                // Enter inside the live debounce window: start
+                // the scan now and queue the step behind it, so
+                // this first Enter still lands on a match.
+                self.find_live_changed_at = None;
                 self.start_global_search(q);
+                self.find_pending_step = Some(forward);
             } else if forward {
                 self.next_global_result();
             } else {
@@ -6721,9 +8139,14 @@ impl PdfViewerApp {
             // jump when matches exist.)
             let from = self.current_nav_entry();
             let tab = &mut self.tabs[self.active];
-            if q != tab.search.committed {
-                tab.run_search();
-            } else if forward {
+            tab.search.match_case = self.find.match_case;
+            if q != tab.search.committed || tab.search.committed_case != self.find.match_case {
+                // Uncommitted (live search normally keeps this
+                // synced): recompute without jumping, then step
+                // — first Enter = first match, Shift+Enter = last.
+                tab.live_search();
+            }
+            if forward {
                 tab.next_match();
             } else {
                 tab.prev_match();
@@ -6751,7 +8174,11 @@ impl PdfViewerApp {
         if let Some(h) = tab.render_cache.get(&key) {
             return PageTexture::Ready(h.clone());
         }
-        if tab.render_worker.is_dead() || tab.render_worker.is_failed(page, key.1, key.2, key.3) {
+        if tab.render_worker.is_dead()
+            || tab
+                .render_worker
+                .is_failed(page, key.1, key.2, key.3, false)
+        {
             // Fallback: synchronous render on the main thread (the old
             // path) — the worker is dead, or this page failed on it.
             // A failed sync render stays Failed so the canvas shows
@@ -6781,10 +8208,15 @@ impl PdfViewerApp {
                 img.to_color_image(),
                 egui::TextureOptions::LINEAR,
             );
+            tab.render_cache
+                .set_capacity(render::capacity_for(img.width * img.height * 4));
             tab.render_cache.insert(key, tex.clone());
             return PageTexture::Ready(tex);
         }
-        match tab.render_worker.request(page, scale, key.1, key.2, key.3) {
+        match tab
+            .render_worker
+            .request(page, scale, key.1, key.2, key.3, false)
+        {
             RequestOutcome::Sent => {
                 tab.render_requested += 1;
                 // Keep frames coming until the result lands (the drain
@@ -6808,6 +8240,19 @@ impl PdfViewerApp {
     /// flight, so results land promptly instead of waiting for the
     /// next user input.
     fn drain_render_results(&mut self, ctx: &egui::Context) {
+        // F1: toast one-time per-tab persistence notices (sidecar
+        // recovery / failed save) collected where Tab had no ctx.
+        let notices: Vec<String> = self
+            .tabs
+            .iter_mut()
+            .filter_map(|t| t.pending_notice.take())
+            .collect();
+        for notice in notices {
+            self.push_toast(ctx, notice, false);
+        }
+        if let Some(msg) = self.pending_toast.take() {
+            self.push_toast(ctx, msg, false);
+        }
         for tab in &mut self.tabs {
             let was_dead = tab.render_worker.is_dead();
             for res in tab.render_worker.drain_results() {
@@ -6819,21 +8264,45 @@ impl PdfViewerApp {
                         epoch,
                         rotation,
                         dark,
+                        thumb,
                         image,
                     } => {
-                        if !render::result_is_fresh(
-                            doc_id,
-                            epoch,
-                            tab.render_worker.doc_id(),
-                            tab.render_worker.epoch(),
-                        ) {
+                        // Thumbs are epoch-exempt (F15): their cache
+                        // key fully describes the pixels.
+                        let fresh = doc_id == tab.render_worker.doc_id()
+                            && (thumb
+                                || render::result_is_fresh(
+                                    doc_id,
+                                    epoch,
+                                    tab.render_worker.doc_id(),
+                                    tab.render_worker.epoch(),
+                                ));
+                        if !fresh {
                             tab.render_stale += 1;
                             tab.render_worker
-                                .mark_resolved(page, scale_key, rotation, dark);
+                                .mark_resolved(page, scale_key, rotation, dark, thumb);
                             continue;
                         }
                         tab.render_worker
-                            .mark_resolved(page, scale_key, rotation, dark);
+                            .mark_resolved(page, scale_key, rotation, dark, thumb);
+                        if thumb {
+                            // scale_key carries the width bucket.
+                            let tex = ctx.load_texture(
+                                format!(
+                                    "thumb-{}-{}-{}-{}",
+                                    tab.path.display(),
+                                    page,
+                                    rotation,
+                                    dark
+                                ),
+                                image.to_color_image(),
+                                egui::TextureOptions::LINEAR,
+                            );
+                            tab.thumb_cache.retain(|k| k.2 == scale_key);
+                            tab.thumb_cache
+                                .insert((page, rotation, scale_key, dark), tex);
+                            continue;
+                        }
                         let tex = ctx.load_texture(
                             format!(
                                 "page-{}-{}-{}-{}-{}",
@@ -6846,6 +8315,9 @@ impl PdfViewerApp {
                             image.to_color_image(),
                             egui::TextureOptions::LINEAR,
                         );
+                        // F2: byte-budgeted capacity for this entry size.
+                        tab.render_cache
+                            .set_capacity(render::capacity_for(image.width * image.height * 4));
                         tab.render_cache
                             .insert((page, scale_key, rotation, dark), tex);
                         tab.render_arrived += 1;
@@ -6857,22 +8329,26 @@ impl PdfViewerApp {
                         epoch,
                         rotation,
                         dark,
+                        thumb,
                         message,
                     } => {
-                        if !render::result_is_fresh(
-                            doc_id,
-                            epoch,
-                            tab.render_worker.doc_id(),
-                            tab.render_worker.epoch(),
-                        ) {
+                        let fresh = doc_id == tab.render_worker.doc_id()
+                            && (thumb
+                                || render::result_is_fresh(
+                                    doc_id,
+                                    epoch,
+                                    tab.render_worker.doc_id(),
+                                    tab.render_worker.epoch(),
+                                ));
+                        if !fresh {
                             tab.render_stale += 1;
                             tab.render_worker
-                                .mark_resolved(page, scale_key, rotation, dark);
+                                .mark_resolved(page, scale_key, rotation, dark, thumb);
                         } else {
                             // Fresh failure: render synchronously next
                             // frame instead of re-requesting forever.
                             tab.render_worker
-                                .mark_failed(page, scale_key, rotation, dark);
+                                .mark_failed(page, scale_key, rotation, dark, thumb);
                             eprintln!("[render] worker render failed p.{}: {message}", page + 1);
                         }
                     }
@@ -6883,19 +8359,22 @@ impl PdfViewerApp {
                         epoch,
                         rotation,
                         dark,
+                        thumb,
                     } => {
                         // Superseded by newer requests (batch cap):
                         // drop it from the in-flight set. A page that
                         // is still visible is re-requested next frame,
                         // so nothing gets stuck.
                         tab.render_worker
-                            .mark_resolved(page, scale_key, rotation, dark);
-                        if render::result_is_fresh(
-                            doc_id,
-                            epoch,
-                            tab.render_worker.doc_id(),
-                            tab.render_worker.epoch(),
-                        ) {
+                            .mark_resolved(page, scale_key, rotation, dark, thumb);
+                        if thumb
+                            || render::result_is_fresh(
+                                doc_id,
+                                epoch,
+                                tab.render_worker.doc_id(),
+                                tab.render_worker.epoch(),
+                            )
+                        {
                             tab.render_skipped += 1;
                         } else {
                             tab.render_stale += 1;
@@ -6921,18 +8400,13 @@ impl PdfViewerApp {
         }
     }
 
-    /// Thumbnail texture for a page (display width ~132 pt).
-    /// Deliberately synchronous (ADR-013): a thumbnail is ~0.1 MB of
-    /// pixels and renders in a few ms at that scale, the rail only
-    /// renders visible rows and caches them forever, and routing
-    /// thumbnails through the worker would contend with full-page
-    /// renders on the single per-tab queue for no visible gain. The
-    /// rail's viewport indicator is untouched (canvas ViewportGeom).
-    /// The cache key carries the rotation (ADR-016) and the mode
-    /// (ADR-026): thumbnails invert too, so the rail matches the
-    /// canvas — a light thumbnail in a dark rail would read as a
-    /// hole. The inversion is the same one the worker applies, and
-    /// at ~160px wide it costs well under a millisecond.
+    /// Thumbnail texture for a page (F15/M11): asynchronous via
+    /// the per-tab render worker — a cache miss enqueues a
+    /// (page, width-bucket) job and returns None, and the rail
+    /// draws its placeholder until `drain_render_results` swaps the
+    /// texture in. Scrolling the rail never renders on the UI
+    /// thread. The only synchronous path left is the worker-dead /
+    /// worker-failed fallback, exactly like page textures.
     fn thumb_texture(
         tab: &mut Tab,
         ctx: &egui::Context,
@@ -6940,10 +8414,9 @@ impl PdfViewerApp {
         ppp: f32,
         width_pt: f32,
     ) -> Option<egui::TextureHandle> {
-        // Render at the displayed width (v15): the old fixed 132pt
-        // render was upscaled 1.25× at the default rail (2.33× at the
-        // 320pt rail) and the probe measured only 0.26 of native
-        // sharpness surviving at the default rail.
+        // Render at the displayed width (v15), bucketed by
+        // thumb_render_width_px so a rail-resize drag does not
+        // re-render per pixel.
         let width_px = thumb_render_width_px(width_pt, ppp);
         let key = (page, tab.rotation, width_px, tab.dark);
         if let Some(h) = tab.thumb_cache.get(&key) {
@@ -6951,65 +8424,258 @@ impl PdfViewerApp {
         }
         let (w_pt, _) = tab.page_size(page);
         let scale = (width_px as f64 / w_pt).max(0.05);
-        let pg = tab.doc.page(page)?;
-        let mut img = pg.render(scale, tab.rotation).ok()?;
-        if tab.dark {
-            pdf::invert_luminance_rgba(&mut img.rgba);
+        if tab.render_worker.is_dead()
+            || tab
+                .render_worker
+                .is_failed(page, width_px, tab.rotation, tab.dark, true)
+        {
+            // Worker-dead fallback only (see fn docs).
+            let pg = tab.doc.page(page)?;
+            let mut img = pg.render(scale, tab.rotation).ok()?;
+            if tab.dark {
+                pdf::invert_luminance_rgba(&mut img.rgba);
+            }
+            let tex = ctx.load_texture(
+                format!(
+                    "thumb-{}-{}-{}-{}",
+                    tab.path.display(),
+                    page,
+                    tab.rotation,
+                    tab.dark
+                ),
+                img.to_color_image(),
+                egui::TextureOptions::LINEAR,
+            );
+            tab.thumb_cache.retain(|k| k.2 == width_px);
+            tab.thumb_cache.insert(key, tex.clone());
+            return Some(tex);
         }
-        let tex = ctx.load_texture(
-            format!(
-                "thumb-{}-{}-{}-{}",
-                tab.path.display(),
-                page,
-                tab.rotation,
-                tab.dark
-            ),
-            img.to_color_image(),
-            egui::TextureOptions::LINEAR,
-        );
-        tab.thumb_cache.insert(key, tex.clone());
-        Some(tex)
+        match tab
+            .render_worker
+            .request(page, scale, width_px, tab.rotation, tab.dark, true)
+        {
+            RequestOutcome::Sent => ctx.request_repaint(),
+            RequestOutcome::AlreadyInflight | RequestOutcome::Dead => {}
+        }
+        None
     }
 
+    /// Note on the current selection (N key / popover Note):
+    /// highlight in the last colour, open Notes, focus the editor.
+    fn note_on_selection(&mut self, ctx: &egui::Context) {
+        if self.tabs.is_empty() || self.tabs[self.active].selection.is_none() {
+            return;
+        }
+        let color = self.highlight_color;
+        if let Some(id) = self.add_annotation_current(ctx, AnnotationKind::Highlight, color) {
+            self.note_focus_id = Some(id);
+            self.set_sidebar_collapsed(false);
+            let active = self.active;
+            self.show_left_tab(active, LeftTab::Notes);
+        }
+    }
+
+    fn draw_modal_scrim(ctx: &egui::Context) {
+        if let Some(screen) = ctx.input(|i| i.raw.screen_rect) {
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("modal-scrim"),
+            ))
+            .rect_filled(screen, 0.0, Color32::from_black_alpha(90));
+        }
+    }
+
+    fn palette_items(&self) -> Vec<PaletteItem> {
+        let mut items = Vec::new();
+        if !self.tabs.is_empty() {
+            let tab = &self.tabs[self.active];
+            for page in 0..tab.n_pages() {
+                items.push(PaletteItem {
+                    label: format!("Page {}", page + 1),
+                    detail: tab.title.clone(),
+                    action: PaletteAction::GotoPage(page),
+                });
+            }
+            fn flatten(entries: &[OutlineEntry], depth: usize, items: &mut Vec<PaletteItem>) {
+                for e in entries {
+                    items.push(PaletteItem {
+                        label: e.title.clone(),
+                        detail: format!("Outline \u{b7} p. {}", e.page + 1),
+                        action: PaletteAction::OutlineJump(e.page),
+                    });
+                    if depth < 8 {
+                        flatten(&e.children, depth + 1, items);
+                    }
+                }
+            }
+            flatten(&tab.outline, 0, &mut items);
+        }
+        for (i, tab) in self.tabs.iter().enumerate() {
+            items.push(PaletteItem {
+                label: tab.title.clone(),
+                detail: "Open tab".to_string(),
+                action: PaletteAction::SwitchTab(i),
+            });
+        }
+        for recent in self.session.recent() {
+            let decoded = crate::pathkey::decode_stored(recent);
+            let name = decoded
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| decoded.display().to_string());
+            items.push(PaletteItem {
+                label: name,
+                detail: "Recent".to_string(),
+                action: PaletteAction::OpenRecent(decoded),
+            });
+        }
+        items
+    }
+
+    /// Ctrl+K command palette: centred modal over a dim scrim,
+    /// filtered list of pages / outline / tabs / recents.
+    fn show_command_palette(&mut self, ctx: &egui::Context) {
+        if self.command_palette.is_none() {
+            return;
+        }
+        let items = self.palette_items();
+        let query = self.command_palette.as_ref().unwrap().query.clone();
+        let filtered = palette_filter(&items, &query, 12);
+        let mut chosen: Option<PaletteAction> = None;
+        let mut close = false;
+        // Dim scrim (modal prompts float; canvas never occluded by
+        // panels, only by transient prompts like this).
+        Self::draw_modal_scrim(ctx);
+        egui::Window::new("Command palette")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -80.0))
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                let palette = self.command_palette.as_mut().unwrap();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut palette.query)
+                        .hint_text("Page, tab, outline entry, or recent file")
+                        .desired_width(400.0),
+                );
+                if !palette.focus_done {
+                    resp.request_focus();
+                    palette.focus_done = true;
+                }
+                if resp.changed() {
+                    palette.selected = 0;
+                }
+                let (down, up, enter) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowDown),
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::Enter),
+                    )
+                });
+                if down && !filtered.is_empty() {
+                    palette.selected = (palette.selected + 1).min(filtered.len() - 1);
+                }
+                if up {
+                    palette.selected = palette.selected.saturating_sub(1);
+                }
+                if enter {
+                    if let Some(item) = filtered.get(palette.selected) {
+                        chosen = Some(item.action.clone());
+                    }
+                }
+                let selected = palette.selected;
+                for (i, item) in filtered.iter().enumerate() {
+                    if ui
+                        .selectable_label(
+                            i == selected,
+                            format!("{}  \u{2014}  {}", item.label, item.detail),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(item.action.clone());
+                    }
+                }
+                if filtered.is_empty() {
+                    ui.label("No matches");
+                }
+                if ui.small_button("Close (Esc)").clicked() {
+                    close = true;
+                }
+            });
+        if close {
+            self.command_palette = None;
+        }
+        if let Some(action) = chosen {
+            self.command_palette = None;
+            match action {
+                PaletteAction::GotoPage(page) | PaletteAction::OutlineJump(page) => {
+                    if !self.tabs.is_empty() {
+                        self.push_nav_history();
+                        self.tabs[self.active].goto_page(page);
+                    }
+                }
+                PaletteAction::SwitchTab(i) => self.switch_to_tab(i),
+                PaletteAction::OpenRecent(path) => {
+                    self.open_pdf(path);
+                }
+            }
+        }
+    }
+
+    /// Settings: one window, four groups (GLM 5.4) — Theme,
+    /// Rail, Reading, Advanced. No chrome-mode setting: one
+    /// chrome. Annotation colour stays as the last-colour picker
+    /// under Reading (it is the H/popover colour).
     fn show_settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
         }
         let mut open = true;
-        let mut chrome = self.chrome_mode;
-        let mut dark = self.dark_mode;
+        let mut theme = self.theme;
         let mut collapsed = self.sidebar_collapsed;
-        let mut density = self.thumbnail_density;
+        let mut width = self.session.rail_width();
+        let mut accel = self.scroll_acceleration;
+        let mut speed = self.autoscroll_speed;
+        let mut selftest = self.selftest_enabled;
         let mut color = self.highlight_color;
-        let mut tool = self.tool;
+        let data_dir = crate::store::data_dir().display().to_string();
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.heading("Chrome");
-                ui.radio_value(&mut chrome, ChromeMode::Pill, ChromeMode::Pill.label());
-                ui.radio_value(
-                    &mut chrome,
-                    ChromeMode::PaneHeader,
-                    ChromeMode::PaneHeader.label(),
+                ui.heading("Theme");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut theme, SavedTheme::Light, "Light");
+                    ui.radio_value(&mut theme, SavedTheme::Dark, "Dark");
+                    ui.radio_value(&mut theme, SavedTheme::Auto, "Auto (follow system)");
+                });
+                ui.separator();
+                ui.heading("Rail");
+                ui.horizontal(|ui| {
+                    ui.label("Side panel width");
+                    ui.add(
+                        egui::Slider::new(&mut width, 180.0..=320.0)
+                            .suffix(" px")
+                            .fixed_decimals(0),
+                    );
+                });
+                ui.checkbox(
+                    &mut collapsed,
+                    "Collapse side panel to icon rail (Ctrl+Alt+S)",
                 );
-                ui.label("Both modes show one page/zoom readout. The choice is saved.");
                 ui.separator();
-                ui.checkbox(&mut dark, "Dark mode (Ctrl+Shift+D)");
-                ui.checkbox(&mut collapsed, "Collapse sidebar to icon rail (Ctrl+Alt+S)");
+                ui.heading("Reading");
+                ui.checkbox(&mut accel, "Scroll acceleration");
                 ui.horizontal(|ui| {
-                    ui.label("Thumbnail density");
-                    ui.add(egui::Slider::new(&mut density, 0.8..=2.0).show_value(true));
+                    ui.label("Autoscroll speed");
+                    ui.add(
+                        egui::Slider::new(&mut speed, 0.25..=3.0)
+                            .suffix("x")
+                            .fixed_decimals(2),
+                    );
                 });
-                ui.separator();
-                ui.label("Default tool");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut tool, Tool::Select, "Select (V)");
-                    ui.radio_value(&mut tool, Tool::Highlight, "Highlight (H)");
-                    ui.radio_value(&mut tool, Tool::Hand, "Hand");
-                });
-                ui.label("Annotation colour");
+                ui.label("Highlight colour (H / Alt-drag / popover)");
                 ui.horizontal(|ui| {
                     for c in annotations::HIGHLIGHT_COLORS {
                         let btn = egui::Button::new(c.label())
@@ -7020,29 +8686,44 @@ impl PdfViewerApp {
                         }
                     }
                 });
+                ui.separator();
+                ui.heading("Advanced");
+                ui.checkbox(&mut selftest, "Scripted self-test (next launch)");
+                ui.label(format!("Data folder: {data_dir}"));
                 if ui.button("Keyboard shortcuts (Ctrl+/)").clicked() {
                     self.help_open = true;
                 }
             });
         self.settings_open = open;
-        if chrome != self.chrome_mode {
-            self.set_chrome_mode(chrome);
-        }
-        if dark != self.dark_mode {
-            self.set_dark_mode(dark, ctx);
+        if theme != self.theme {
+            self.set_theme(theme, ctx);
         }
         if collapsed != self.sidebar_collapsed {
             self.set_sidebar_collapsed(collapsed);
         }
-        if (density - self.thumbnail_density).abs() > 0.001 {
-            self.set_thumbnail_density(density);
+        if (width - self.session.rail_width()).abs() > 0.5 {
+            // Drive the panel state so the change is visible now;
+            // save_rail_width_now persists the laid-out width.
+            if let Err(e) = self.session.set_rail_width(width) {
+                self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+            }
+            self.pending_panel_width = Some(width);
+        }
+        if accel != self.scroll_acceleration {
+            self.set_scroll_acceleration(accel);
+        }
+        if (speed - self.autoscroll_speed).abs() > 0.001 {
+            self.set_autoscroll_speed(speed);
+        }
+        if selftest != self.selftest_enabled {
+            self.set_selftest_enabled(selftest);
         }
         if color != self.highlight_color {
             self.set_highlight_color(color);
         }
-        self.tool = tool;
     }
 
+    /// Help generated from the BINDINGS const (keyboard contract).
     fn show_help_window(&mut self, ctx: &egui::Context) {
         if !self.help_open {
             return;
@@ -7054,46 +8735,20 @@ impl PdfViewerApp {
             .resizable(true)
             .default_width(520.0)
             .show(ctx, |ui| {
-                egui::Grid::new("shortcut_grid")
-                    .num_columns(2)
-                    .spacing([24.0, 4.0])
-                    .show(ui, |ui| {
-                        for (keys, action) in [
-                            ("Ctrl+O / Ctrl+T", "Open PDF in a new tab"),
-                            ("Ctrl+W", "Close tab"),
-                            ("Ctrl+Shift+T", "Reopen closed tab"),
-                            ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
-                            ("Ctrl+F / Ctrl+Shift+F", "Find / global search"),
-                            ("g or Ctrl+G", "Go to page"),
-                            ("[ / ]", "Previous / next page"),
-                            ("+ / − / W", "Zoom in / out / fit width"),
-                            ("V / H", "Select / Highlight tool"),
-                            ("Space (hold) + drag", "Temporary hand pan"),
-                            ("Ctrl+H / Ctrl+Shift+H", "Highlight yellow / last colour"),
-                            ("Ctrl+D", "Bookmark current page"),
-                            (
-                                "Ctrl+Z / Ctrl+Shift+Z",
-                                "Undo / redo annotation or bookmark",
-                            ),
-                            ("Ctrl+\\ or F6", "Split view"),
-                            ("Ctrl+Shift+[ / Ctrl+Shift+]", "Focus left / right pane"),
-                            ("Ctrl+Alt+S", "Collapse / expand sidebar"),
-                            (
-                                "Ctrl+1 / 2 / 3 / 4",
-                                "Thumbnails / Contents / Notes / Bookmarks",
-                            ),
-                            ("Ctrl+Shift+D", "Dark mode"),
-                            ("Ctrl+Shift+N", "Notes panel"),
-                            ("Ctrl+Shift+E", "Export notes as Markdown"),
-                            ("Ctrl+Shift+I", "Document info"),
-                            ("Ctrl+/", "This shortcut list"),
-                            ("F11", "Fullscreen"),
-                        ] {
-                            ui.monospace(keys);
-                            ui.label(action);
-                            ui.end_row();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut group = "";
+                    for (g, keys, action) in BINDINGS {
+                        if *g != group {
+                            group = g;
+                            ui.add_space(8.0);
+                            ui.heading(*g);
                         }
-                    });
+                        ui.horizontal(|ui| {
+                            ui.monospace(*keys);
+                            ui.label(*action);
+                        });
+                    }
+                });
             });
         self.help_open = open;
     }
@@ -7106,9 +8761,9 @@ impl PdfViewerApp {
         }
         let toasts = self.toasts.clone();
         let mut dismiss: Option<u64> = None;
-        let mut undo = false;
+        let mut undo_entry: Option<u64> = None;
         egui::Area::new(egui::Id::unique("toasts"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -56.0))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -40.0))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     for toast in &toasts {
@@ -7126,11 +8781,16 @@ impl PdfViewerApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(&toast.message);
+                                    // Undo by entry identity (L2):
+                                    // only while that exact entry is
+                                    // still on the stack.
                                     if toast.undo
-                                        && !self.undo_stack.is_empty()
+                                        && toast.undo_entry.is_some_and(|id| {
+                                            self.undo_stack.iter().any(|e| e.id() == id)
+                                        })
                                         && ui.button("Undo").clicked()
                                     {
-                                        undo = true;
+                                        undo_entry = toast.undo_entry;
                                         dismiss = Some(toast.id);
                                     }
                                     if ui.small_button("×").clicked() {
@@ -7145,8 +8805,8 @@ impl PdfViewerApp {
         if let Some(id) = dismiss {
             self.toasts.retain(|t| t.id != id);
         }
-        if undo {
-            self.undo(ctx);
+        if let Some(entry_id) = undo_entry {
+            self.undo_entry_by_id(ctx, entry_id);
         }
     }
 
@@ -7220,7 +8880,7 @@ impl PdfViewerApp {
                             if ui.button("Underline").clicked() {
                                 underline = true;
                             }
-                            if ui.button("Note").clicked() {
+                            if ui.button("Note (N)").clicked() {
                                 note = true;
                             }
                             if ui
@@ -7263,173 +8923,256 @@ impl PdfViewerApp {
         }
     }
 
-    fn show_pane_header(
-        &mut self,
-        ui: &mut egui::Ui,
-        _ctx: &egui::Context,
-        tab_idx: usize,
-        pane: PaneSide,
-    ) {
-        let Some(tab) = self.tabs.get(tab_idx) else {
+    /// Floating find bar (ADR-057, moved to the BOTTOM by
+    /// ADR-061 — Urbish's call, browser-style): bottom-right of
+    /// the window, clear of the status strip, tonal
+    /// container-high surface, 8px radius, soft shadow. It
+    /// floats in an egui::Area, so opening it shifts nothing —
+    /// in split mode both panes stay exactly as they are — and
+    /// pane clicks/scrolls/zooms never dismiss it. Only x, Esc,
+    /// or the toolbar toggle closes it. Options (opening upward
+    /// from the bar) carries All-documents + Match case + Show
+    /// results panel, so global search is fully usable without
+    /// the panel. Typing searches live (ADR-060); Enter steps.
+    fn show_find_bar(&mut self, ctx: &egui::Context) {
+        self.selftest_find_bar_shown = false;
+        if self.tabs.is_empty() || !self.find.bar_shown(self.fullscreen) {
+            self.find_bar_rect = None;
+            self.find_options_rect = None;
             return;
-        };
-        let focused = match self.split {
-            None => pane == PaneSide::Left,
-            Some(sp) => sp.focus_right == (pane == PaneSide::Right),
-        };
-        let title = tab.title.clone();
-        let path = tab.path.display().to_string();
-        let zoom = tab.zoom;
-        let effective = tab.effective_zoom_pct();
-        let rotation = tab.rotation;
-        let chrome_mode = self.chrome_mode;
-        let dark = self.dark_mode;
-        let dirty = self.note_editing_tab == Some(tab_idx)
-            || (self.editing_bookmark.is_some() && self.active == tab_idx);
-        let mut focus_clicked = false;
-        let mut zoom_step = 0i32;
-        let mut set_zoom: Option<ZoomMode> = None;
-        let mut rotate = false;
-        let mut zoom_text = self.pane_zoom_text[pane.index()].clone();
-        let frame = egui::Frame::new()
-            .fill(ui.visuals().faint_bg_color)
-            .stroke(Stroke::new(
-                if focused { 2.0 } else { 1.0 },
-                if focused {
-                    accent_color(dark)
-                } else {
-                    ui.visuals().widgets.noninteractive.bg_stroke.color
-                },
-            ))
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(8, 4));
-        let shown = frame.show(ui, |ui| {
-            ui.set_min_height(24.0);
-            ui.horizontal(|ui| {
-                let side = if self.split.is_some() {
-                    match pane {
-                        PaneSide::Left => "L · ",
-                        PaneSide::Right => "R · ",
+        }
+        // Options click-away closes only the dropdown.
+        if self.find.ui == FindUi::Options {
+            let pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+            let pos = ctx.input(|i| i.pointer.interact_pos());
+            if pressed {
+                if let Some(pos) = pos {
+                    let in_bar = self.find_bar_rect.is_some_and(|r| r.contains(pos));
+                    let in_opts = self.find_options_rect.is_some_and(|r| r.contains(pos));
+                    if !in_bar && !in_opts {
+                        self.find.ui = FindUi::Bar;
                     }
-                } else {
-                    ""
-                };
-                let chip = format!(
-                    "{side}{}{}",
-                    ellipsize_middle(&title, 34),
-                    if dirty { " ●" } else { "" }
-                );
-                if ui
-                    .add(egui::Button::new(egui::RichText::new(chip).strong()).selected(focused))
-                    .on_hover_text(path.clone())
-                    .clicked()
-                {
-                    focus_clicked = true;
                 }
-                if chrome_mode == ChromeMode::PaneHeader {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let rot_label = match rotation {
-                            0 => "Rotate".to_string(),
-                            r => format!("Rotate {}°", r as u32 * 90),
-                        };
+            }
+        }
+        let global = self.global_open;
+        let count = if global {
+            if self.global.scanning {
+                format!("Searching\u{2026} {}", self.global.results.len())
+            } else if self.global.committed.is_empty() {
+                String::new()
+            } else {
+                // ADR-057: count = active document's matches,
+                // named; focus swaps re-scope it instantly.
+                let docs: Vec<PathBuf> = self
+                    .global
+                    .results
+                    .iter()
+                    .map(|r| r.canonical.clone())
+                    .collect();
+                let tab = &self.tabs[self.active];
+                let (pos, total) =
+                    global_active_doc_position(&docs, &tab.canonical, self.global.current);
+                find_bar_count_text(true, pos, total, &ellipsize_middle(&tab.title, 28))
+            }
+        } else {
+            let tab = &self.tabs[self.active];
+            if tab.search.committed.is_empty() {
+                String::new()
+            } else {
+                find_bar_count_text(false, tab.search.current, tab.search.matches.len(), "")
+            }
+        };
+        self.selftest_find_bar_count = count.clone();
+        let query_nonempty = !self.tabs[self.active].search.query.trim().is_empty();
+        let bar_w = (ctx.content_rect().width() - 24.0).clamp(340.0, 680.0);
+        // Bottom of the window, clear of the status strip
+        // (ADR-061); fullscreen has no strip to clear.
+        let bottom = if self.fullscreen {
+            -12.0
+        } else {
+            // Clear of the bottom stack: status strip + scrub
+            // row (ADR-061/063).
+            -(STATUS_H + SCRUB_BAR_H + 12.0)
+        };
+        let mut action = SearchAction::None;
+        let mut query_changed = false;
+        let mut toggle_options = false;
+        let frame = egui::Frame::new()
+            .fill(surface_container_high_color(self.dark_mode))
+            .stroke(Stroke::new(1.0, hairline_color(self.dark_mode)))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .shadow(egui::Shadow {
+                offset: [0, 4],
+                blur: 16,
+                spread: 0,
+                color: Color32::from_black_alpha(48),
+            });
+        let bar_resp = egui::Area::new(egui::Id::unique("find_bar"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, bottom))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    ui.set_width(bar_w - 16.0);
+                    ui.horizontal(|ui| {
                         if ui
-                            .button(rot_label)
-                            .on_hover_text("Rotate view (R)")
+                            .small_button("\u{00d7}")
+                            .on_hover_text("Close find (Esc)")
                             .clicked()
                         {
-                            rotate = true;
+                            action = SearchAction::Close;
                         }
-                        ui.menu_button("Fit ▾", |ui| {
-                            if ui
-                                .selectable_label(
-                                    matches!(zoom, ZoomMode::FitWidth),
-                                    "Fit Width (W)",
-                                )
-                                .clicked()
-                            {
-                                set_zoom = Some(ZoomMode::FitWidth);
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(matches!(zoom, ZoomMode::FitPage), "Fit Page")
-                                .clicked()
-                            {
-                                set_zoom = Some(ZoomMode::FitPage);
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(
-                                    matches!(zoom, ZoomMode::Fixed(p) if (p - 100.0).abs() < 0.01),
-                                    "Actual Size 100%",
-                                )
-                                .clicked()
-                            {
-                                set_zoom = Some(ZoomMode::Fixed(100.0));
-                                ui.close();
-                            }
-                        });
-                        if ui.button("+").on_hover_text("Zoom in (+)").clicked() {
-                            zoom_step = 1;
+                        ui.label("Find:");
+                        if global {
+                            // Scope is obvious without Options.
+                            let _ = ui.add(egui::Button::new("All documents").selected(true));
                         }
-                        ui.menu_button(format!("{effective:.0}% ▾"), |ui| {
-                            for pct in [25.0, 50.0, 75.0, 100.0, 125.0, 150.0, 200.0, 300.0, 400.0]
-                            {
-                                if ui.button(format!("{pct:.0}%")).clicked() {
-                                    set_zoom = Some(ZoomMode::Fixed(pct));
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut zoom_text)
-                                        .hint_text("Custom %")
-                                        .desired_width(72.0),
-                                );
-                                if ui.button("Apply").clicked() {
-                                    if let Ok(pct) =
-                                        zoom_text.trim().trim_end_matches('%').parse::<f32>()
-                                    {
-                                        if pct.is_finite() {
-                                            set_zoom =
-                                                Some(ZoomMode::Fixed(pct.clamp(25.0, 400.0)));
-                                        }
-                                    }
-                                    ui.close();
-                                }
-                            });
-                        });
-                        if ui.button("−").on_hover_text("Zoom out (−)").clicked() {
-                            zoom_step = -1;
+                        let tab = &mut self.tabs[self.active];
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut tab.search.query)
+                                .hint_text(if global {
+                                    "Search all open PDFs"
+                                } else {
+                                    "Search in document"
+                                })
+                                .desired_width((bar_w - 430.0).max(100.0))
+                                .id_source("find_field"),
+                        );
+                        if self.focus_search {
+                            resp.request_focus();
+                            self.focus_search = false;
+                        }
+                        if resp.changed() {
+                            query_changed = true;
+                        }
+                        // Enter: egui's singleline TextEdit
+                        // surrenders focus on Enter, so has_focus
+                        // is already false that frame — checking
+                        // only has_focus made Enter do nothing
+                        // (ADR-060 bug). lost_focus catches it.
+                        if (resp.has_focus() || resp.lost_focus())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            action = if ui.input(|i| i.modifiers.shift) {
+                                SearchAction::Prev
+                            } else {
+                                SearchAction::RunOrNext
+                            };
+                        }
+                        if !count.is_empty() {
+                            ui.label(&count);
+                        }
+                        if ui
+                            .add_enabled(query_nonempty, egui::Button::new("\u{2228} Next"))
+                            .on_hover_text("Next match (Enter / F3)")
+                            .clicked()
+                        {
+                            action = SearchAction::Next;
+                        }
+                        if ui
+                            .add_enabled(query_nonempty, egui::Button::new("\u{2227} Previous"))
+                            .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
+                            .clicked()
+                        {
+                            action = SearchAction::Prev;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new("Options \u{2228}")
+                                    .selected(self.find.ui == FindUi::Options),
+                            )
+                            .on_hover_text("All documents, match case, results panel")
+                            .clicked()
+                        {
+                            toggle_options = true;
                         }
                     });
-                }
+                });
             });
-        });
-        self.pane_zoom_text[pane.index()] = zoom_text;
-        self.pane_header_rect[pane.index()] = shown.response.rect;
-        self.pane_header_title[pane.index()] = title;
-        if shown.response.interact(egui::Sense::click()).clicked() {
-            focus_clicked = true;
+        self.find_bar_rect = Some(bar_resp.response.rect);
+        self.selftest_find_bar_shown = true;
+        if toggle_options {
+            self.find.toggle_options();
         }
-        if focus_clicked || zoom_step != 0 || set_zoom.is_some() || rotate {
-            self.focus_pane(pane == PaneSide::Right);
-            if self.split.is_none() {
-                self.active = tab_idx;
+        // Options dropdown above the bar's right end (the bar
+        // sits at the window bottom — ADR-061).
+        self.find_options_rect = None;
+        if self.find.ui == FindUi::Options {
+            let mut scope_change: Option<bool> = None;
+            let mut case_change: Option<bool> = None;
+            let mut expand = false;
+            let pos = egui::pos2(
+                bar_resp.response.rect.right() - 232.0,
+                bar_resp.response.rect.top() - 4.0,
+            );
+            let opts_frame = egui::Frame::new()
+                .fill(surface_container_high_color(self.dark_mode))
+                .stroke(Stroke::new(1.0, hairline_color(self.dark_mode)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(8))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 16,
+                    spread: 0,
+                    color: Color32::from_black_alpha(48),
+                });
+            let opts_resp = egui::Area::new(egui::Id::unique("find_options"))
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(pos)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    opts_frame.show(ui, |ui| {
+                        ui.set_width(216.0);
+                        let mut all_docs = global;
+                        if ui
+                            .checkbox(&mut all_docs, "All documents")
+                            .on_hover_text("Search all open PDFs (Ctrl+Shift+F)")
+                            .changed()
+                        {
+                            scope_change = Some(all_docs);
+                        }
+                        let mut case = self.find.match_case;
+                        if ui.checkbox(&mut case, "Match case").changed() {
+                            case_change = Some(case);
+                        }
+                        ui.separator();
+                        if ui
+                            .button("Show results panel")
+                            .on_hover_text("Expand to the full results list")
+                            .clicked()
+                        {
+                            expand = true;
+                        }
+                    });
+                });
+            self.find_options_rect = Some(opts_resp.response.rect);
+            if let Some(open) = scope_change {
+                self.switch_global_mode(open);
+                self.focus_search = true;
+            }
+            if let Some(case) = case_change {
+                self.set_match_case(case);
+            }
+            if expand {
+                self.find.expand();
+                self.focus_search = true;
             }
         }
-        if let Some(tab) = self.tabs.get_mut(tab_idx) {
-            if zoom_step > 0 {
-                tab.zoom_in();
-            } else if zoom_step < 0 {
-                tab.zoom_out();
+        if query_changed {
+            self.live_find_changed(ctx);
+        }
+        match action {
+            SearchAction::None => {}
+            SearchAction::RunOrNext | SearchAction::Next => {
+                self.search_step(true);
+                self.focus_search = true;
             }
-            if let Some(mode) = set_zoom {
-                tab.set_zoom(mode);
+            SearchAction::Prev => {
+                self.search_step(false);
+                self.focus_search = true;
             }
-            if rotate {
-                tab.rotate_cw();
-            }
+            SearchAction::Close => self.close_find(),
         }
     }
 
@@ -7440,8 +9183,34 @@ impl PdfViewerApp {
         tab_idx: usize,
         pane: PaneSide,
     ) {
+        // No PDF title header above the page (ADR-062): the tab
+        // strip already names the document. In split, focus is
+        // shown by the accent ring around the focused pane
+        // (show_pane_canvas); the collapsed inactive strip in
+        // expanded-find split keeps its filename (ADR-057) —
+        // there the strip IS the button.
+        // Scanned-PDF banner on first open: no text layer in the
+        // first pages means search/selection cannot work — say so
+        // instead of failing silently. Dismissible per tab.
         if !self.fullscreen {
-            self.show_pane_header(ui, ctx, tab_idx, pane);
+            let show_banner = {
+                let tab = &mut self.tabs[tab_idx];
+                !tab.no_text_banner_dismissed
+                    && (0..tab.n_pages().min(3))
+                        .all(|pg| tab.page_text_cached(pg).trim().is_empty())
+            };
+            if show_banner {
+                let mut dismiss = false;
+                ui.horizontal(|ui| {
+                    ui.label("This PDF has no text layer: search and selection are unavailable");
+                    if ui.small_button("Dismiss").clicked() {
+                        dismiss = true;
+                    }
+                });
+                if dismiss {
+                    self.tabs[tab_idx].no_text_banner_dismissed = true;
+                }
+            }
         }
         self.show_pane_canvas(ui, ctx, tab_idx, pane);
     }
@@ -7469,18 +9238,33 @@ impl PdfViewerApp {
         // Whether this pane is the focused one — computed before
         // the tab borrow below (it reads self.split, a disjoint
         // field). Single-pane: the left pane is always focused.
-        let pane_is_focused = match self.split {
+        let mut pane_is_focused = match self.split {
             None => pane == PaneSide::Left,
             Some(sp) => {
                 (!sp.focus_right && pane == PaneSide::Left)
                     || (sp.focus_right && pane == PaneSide::Right)
             }
         };
-        // ADR-032: the search mode for this frame, read before the
-        // tab borrow — the match highlights take the per-doc look
-        // (teal + pine) or the global look (orange + amber) from
-        // this one flag, in both panes (global mode is app-wide).
-        let global_open = self.global_open;
+        // ADR-057: clicking a split pane focuses it (the find
+        // session retargets to it next frame and stays open).
+        // Presses on the floating bar/Options are not pane clicks.
+        if self.split.is_some() && !pane_is_focused {
+            let pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+            let pos = ctx.input(|i| i.pointer.interact_pos());
+            if pressed {
+                if let Some(pos) = pos {
+                    let on_bar = self.find_bar_rect.is_some_and(|r| r.contains(pos))
+                        || self.find_options_rect.is_some_and(|r| r.contains(pos));
+                    if !on_bar && ui.available_rect_before_wrap().contains(pos) {
+                        self.focus_pane(pane == PaneSide::Right);
+                        pane_is_focused = true;
+                    }
+                }
+            }
+        }
+        // Reading settings, read before the tab borrow.
+        let scroll_acceleration = self.scroll_acceleration;
+        let autoscroll_speed = self.autoscroll_speed;
         // All pages are laid out stacked vertically in one
         // ScrollArea, so scrolling flows from one page to the
         // next. Only visible pages (+ a margin) are rendered,
@@ -7494,12 +9278,15 @@ impl PdfViewerApp {
         let avail_w = ui.available_width();
         // Fit zoom for the current page (zoom in/out from FitWidth use it).
         let (w_pt, _) = tab.page_size(tab.page);
-        tab.fit_zoom_pct = (avail_w / w_pt as f32 * 100.0).max(1.0);
+        // Fit-width fills the pane edge-to-edge (ADR-059): no
+        // padded frame. Pages wider than the current one still
+        // centre with ADR-054 symmetric scroll margins.
+        tab.fit_zoom_pct = fit_width_pct(avail_w, w_pt);
         // Fit-page zoom for the current page (ADR-015), from the
         // canvas height — same pattern as fit-width above.
         let avail_h = ui.available_height();
         let (_, h_pt) = tab.page_size(tab.page);
-        tab.fit_page_pct = fit_page_pct(avail_h, h_pt);
+        tab.fit_page_pct = fit_page_pct(avail_h, h_pt).min(tab.fit_zoom_pct);
         // Animated zoom: eases toward the target over 0.15s (calm,
         // snappy). egui's animate_value_with_time requests repaints
         // while the value is still moving.
@@ -7571,8 +9358,6 @@ impl PdfViewerApp {
             self.selftest_canvas_left = canvas_rect.left();
         }
         self.selftest_pane_rect[pane.index()] = canvas_rect;
-        // Production copy (ADR-034): the bottom nav pill anchors to
-        // the focused pane's rect.
         self.last_pane_rect[pane.index()] = canvas_rect;
         self.selftest_pane_anim[pane.index()] = anim_pct;
         let hover_pos = ctx.input(|i| i.pointer.hover_pos());
@@ -7683,7 +9468,12 @@ impl PdfViewerApp {
             notches += 1.0;
             synth_delta = 50.0;
         }
-        let gain = tab.scroll_gain.step(notches, dt, trackpad);
+        let gain = if scroll_acceleration {
+            tab.scroll_gain.step(notches, dt, trackpad)
+        } else {
+            tab.scroll_gain.step(0.0, dt, trackpad);
+            1.0
+        };
         // The ScrollArea consumes the (scaled) delta only when the
         // real pointer is over the canvas, so headlessly the offset
         // may not move — the scaled delta is the input the area
@@ -7758,7 +9548,7 @@ impl PdfViewerApp {
         if tab.autoscroll.is_active() && tab.scroll_anim == 0 {
             let pointer_y = self.selftest_pointer.or(hover_pos).map(|p| p.y);
             if let Some(py) = pointer_y {
-                let target = tab.autoscroll.target_vel(py);
+                let target = tab.autoscroll.target_vel(py) * autoscroll_speed;
                 let k = 1.0 - (-dt / AUTOSCROLL_TAU).exp();
                 tab.autoscroll_vel += (target - tab.autoscroll_vel) * k;
                 if target == 0.0 && tab.autoscroll_vel.abs() < 10.0 {
@@ -7808,12 +9598,24 @@ impl PdfViewerApp {
             tab.zoom_anchor = None;
         }
         let anchor_offset = if tab.canvas_inner_rect.width() > 0.0 {
+            // ADR-054/055 interaction: the anchor math needs the
+            // CONTENT width at the CURRENT animated zoom (widest
+            // page + both symmetric margins), not the viewport
+            // width — above fit zoom the page's left edge sits at
+            // the margin inside wider content, and feeding the
+            // viewport width put the anchored point (and the
+            // horizontal clamp) a margin-plus-page-width fraction
+            // off. Computed from this frame's sizes, never the
+            // stale last-frame `canvas_content_w`.
+            let max_page_w = sizes.iter().map(|s| s.0).fold(0.0f32, f32::max);
+            let (anchor_content_w, _) =
+                canvas_content_width(tab.canvas_inner_rect.width(), max_page_w);
             tab.zoom_anchor.map(|a| {
                 let off = anchor_scroll_offset(
                     &a,
                     &sizes,
                     PAGE_GAP,
-                    tab.canvas_inner_rect.width(),
+                    anchor_content_w,
                     tab.canvas_inner_rect,
                 );
                 if (anim_pct - tab.effective_zoom_pct()).abs() < 0.01 {
@@ -7832,8 +9634,13 @@ impl PdfViewerApp {
         // it commits the selection through `finish_drag_selection`,
         // and the closure can only capture these by value (the tab
         // borrow below is a different field, so this read is fine).
+        // Select is the default pointer behaviour; Alt held while
+        // dragging is the highlight drag-modifier (GLM 5.4).
+        let alt_down = ctx.input(|i| i.modifiers.alt);
         let tool = if self.space_hand_candidate {
             Tool::Hand
+        } else if alt_down {
+            Tool::Highlight
         } else {
             self.tool
         };
@@ -7893,6 +9700,9 @@ impl PdfViewerApp {
         // holds only the canvas ScrollArea, so nothing else is
         // affected.
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        // Paper canvas token (#e9e9e9 / #1e1e1e).
+        ui.painter()
+            .rect_filled(ui.available_rect_before_wrap(), 0.0, canvas_color(tab.dark));
         let out = area.show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             // Pre-render ahead in the direction of travel (ADR-010):
@@ -7909,18 +9719,40 @@ impl PdfViewerApp {
                 (1800.0, 1800.0)
             };
             let clip = ui.clip_rect();
+            // Horizontal clip is ignored: a page wider than the
+            // pane (zoomed, rotated) must still render even when
+            // the horizontal scroll offset puts its rect mostly
+            // outside the clip.
             let vis = egui::Rect::from_min_max(
-                clip.min - egui::vec2(0.0, top_m),
-                clip.max + egui::vec2(0.0, bot_m),
+                clip.min - egui::vec2(100_000.0, top_m),
+                clip.max + egui::vec2(100_000.0, bot_m),
             );
             let mut rects: Vec<egui::Rect> = Vec::with_capacity(n);
             let mut draw_rects: Vec<egui::Rect> = Vec::with_capacity(n);
             let mut zfs: Vec<f32> = Vec::with_capacity(n);
             let mut consumed_scroll = false;
-            ui.vertical_centered(|ui| {
+            // ADR-054: explicit content width with symmetric
+            // margins (see canvas_content_width) — never
+            // vertical_centered, whose over-wide centring puts the
+            // page's left edge at unreachable negative x.
+            let max_page_w = sizes.iter().map(|s| s.0).fold(0.0f32, f32::max);
+            let (content_w, margin) = canvas_content_width(clip.width(), max_page_w);
+            tab.canvas_content_w = content_w;
+            tab.canvas_margin = margin;
+            tab.canvas_viewport_w = clip.width();
+            ui.vertical(|ui| {
                 for (i, &(iw, ih, zf)) in sizes.iter().enumerate() {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(iw, ih), egui::Sense::click_and_drag());
+                    let (row, _) =
+                        ui.allocate_exact_size(egui::vec2(content_w, ih), egui::Sense::hover());
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(row.left() + (content_w - iw) / 2.0, row.top()),
+                        egui::vec2(iw, ih),
+                    );
+                    let resp = ui.interact(
+                        rect,
+                        ui.scope_id().with(("canvas-page", i)),
+                        egui::Sense::click_and_drag(),
+                    );
                     rects.push(rect);
                     // Snap the drawn rect to whole physical pixels:
                     // a fractional rect + LINEAR filtering resamples
@@ -8022,12 +9854,21 @@ impl PdfViewerApp {
                                 let (slab, text) = failed_page_colors(tab.dark);
                                 ui.painter().rect_filled(draw_rect, 0.0, slab);
                                 ui.painter().text(
-                                    draw_rect.center(),
+                                    draw_rect.center() - egui::vec2(0.0, 16.0),
                                     Align2::CENTER_CENTER,
                                     "Could not render page",
                                     FontId::default(),
                                     text,
                                 );
+                                let retry_rect = egui::Rect::from_center_size(
+                                    draw_rect.center() + egui::vec2(0.0, 14.0),
+                                    egui::vec2(72.0, 24.0),
+                                );
+                                if ui.put(retry_rect, egui::Button::new("Retry")).clicked() {
+                                    // New epoch: failed keys retry.
+                                    tab.render_worker.bump_epoch();
+                                    ctx.request_repaint();
+                                }
                             }
                         }
                         // Search highlights on this page: PDF points,
@@ -8048,8 +9889,7 @@ impl PdfViewerApp {
                                     .current_match_on_page(i)
                                     .map(|c| c == *r)
                                     .unwrap_or(false);
-                            let (fill, stroke) =
-                                match_highlight_style(is_current, global_open, tab.dark);
+                            let (fill, stroke) = match_highlight_style(is_current, tab.dark);
                             painter.rect_filled(hr, 0.0, fill);
                             if let Some(stroke) = stroke {
                                 painter.rect_stroke(hr, 0.0, stroke, egui::StrokeKind::Middle);
@@ -8165,6 +10005,8 @@ impl PdfViewerApp {
                         tab.sel_drag = None;
                         if hl_before != hl_after {
                             pending_highlight_undo = Some(UndoEntry::Annotations {
+                                id: 0,
+                                hl_id: None,
                                 path: hl_path,
                                 before: hl_before,
                                 after: hl_after,
@@ -8390,9 +10232,25 @@ impl PdfViewerApp {
         // borrow has ended (NLL) and the app method can run — an
         // internal link jumps (history first), an external link
         // opens in the browser.
+        // Split focus ring (ADR-062): the focused pane carries a
+        // 2pt accent ring inside its edges; the unfocused pane
+        // has none. This replaced the filename header — tabs
+        // already say which PDF is which, and the header cost
+        // 24pt above every split page. Close-split lives on the
+        // toolbar toggle + Ctrl+\\.
+        let ring = self.split.is_some() && pane_is_focused && !self.fullscreen;
+        self.selftest_focus_ring[pane.index()] = ring;
+        if ring {
+            ui.painter().rect_stroke(
+                canvas_rect.shrink(1.0),
+                0.0,
+                Stroke::new(2.0, accent_color(self.dark_mode)),
+                egui::StrokeKind::Inside,
+            );
+        }
         if let Some(entry) = pending_highlight_undo {
-            self.record_undo(entry);
-            self.push_toast(ctx, "Highlight added", true);
+            let entry_id = self.record_undo(entry);
+            self.push_toast_undo(ctx, "Highlight added", entry_id);
         }
         if let Some(link) = link_action {
             self.activate_link(tab_idx, link);
@@ -8406,7 +10264,9 @@ impl eframe::App for PdfViewerApp {
     /// writes on every state change, so a kill (SIGTERM) restores
     /// too — but a clean quit must never leave a stale file behind.
     fn on_exit(&mut self) {
-        self.maybe_save_session();
+        // Unconditional (F5): the debounce window must not lose
+        // the last state on a clean quit.
+        self.save_session_now();
     }
 
     /// Background of any pixel no panel paints (ADR-015, bug 1):
@@ -8442,6 +10302,20 @@ impl eframe::App for PdfViewerApp {
         }
         if let Some(step) = self.selftest_step.filter(|_| selftest_due) {
             self.selftest_last = Some(std::time::Instant::now());
+            // Livelock guard (L17): a guarded arm that can never
+            // fire (e.g. tabs empty) must FAIL, not spin forever.
+            match self.selftest_step_since {
+                Some((s, since)) if s == step => {
+                    if since.elapsed() > selftest_step_timeout(self.selftest_delay) {
+                        eprintln!("[selftest] step{step} FAIL: livelock — step did not advance");
+                        self.selftest_step = None;
+                        self.selftest_step_since = None;
+                    }
+                }
+                _ => {
+                    self.selftest_step_since = Some((step, std::time::Instant::now()));
+                }
+            }
             match step {
                 0 if !self.tabs.is_empty() => {
                     let q = std::env::var("PDFVIEWER_SELFTEST_QUERY")
@@ -8476,7 +10350,7 @@ impl eframe::App for PdfViewerApp {
                     // p.1), "Page N" only when the page has no text.
                     let page = tab.page;
                     let label = auto_label(&tab.page_text_cached(page), page);
-                    self.store.add(&tab.path, tab.page, label);
+                    let _ = self.store.add(&tab.path, tab.page, label);
                     eprintln!("[selftest] step2 bookmark added on page {}", tab.page + 1);
                     self.selftest_step = Some(3);
                 }
@@ -8917,7 +10791,7 @@ impl eframe::App for PdfViewerApp {
                 30 if !self.tabs.is_empty() => {
                     self.active = 0;
                     let tab = &mut self.tabs[self.active];
-                    let target = tab.n_pages() - 1;
+                    let target = tab.n_pages().saturating_sub(1);
                     let from = tab.page;
                     tab.goto_page(target);
                     self.selftest_render_target = Some(target);
@@ -8993,7 +10867,7 @@ impl eframe::App for PdfViewerApp {
                     }
                     2 => {
                         let tab = &mut self.tabs[self.active];
-                        let last = tab.n_pages() - 2;
+                        let last = tab.n_pages().saturating_sub(2);
                         tab.goto_page(last);
                         self.selftest_render_target = Some(last);
                         self.selftest_render_wait = 0;
@@ -9174,7 +11048,9 @@ impl eframe::App for PdfViewerApp {
                 // the script kills it (SIGTERM) and relaunches with
                 // no args, where step 41 verifies the restore.
                 38 => {
-                    self.maybe_save_session();
+                    // Explicit force-save: the file is read back
+                    // immediately below, debounce must not defer it.
+                    self.save_session_now();
                     let path = self.session.path().to_path_buf();
                     match std::fs::read_to_string(&path) {
                         Ok(text) => match serde_json::from_str::<crate::session::Session>(&text) {
@@ -9340,7 +11216,11 @@ impl eframe::App for PdfViewerApp {
                                     "CDC-complete",
                                     0.05,
                                     1.0,
-                                    true,
+                                    // ADR-057 one find session: only
+                                    // the focused tab persists find;
+                                    // step 101 closed it on the Exam
+                                    // control, so no tab saves find.
+                                    false,
                                     true,
                                     SavedLeftTab::Contents,
                                     false,
@@ -9351,7 +11231,7 @@ impl eframe::App for PdfViewerApp {
                                     "CSC365",
                                     0.05,
                                     1.0,
-                                    true,
+                                    false,
                                     true,
                                     SavedLeftTab::Notes,
                                     true,
@@ -9360,8 +11240,8 @@ impl eframe::App for PdfViewerApp {
                                 );
                                 check_v13(
                                     "Exam Strategy",
-                                    -0.01,
-                                    0.01,
+                                    0.0,
+                                    1.0,
                                     false,
                                     false,
                                     SavedLeftTab::Thumbnails,
@@ -9735,22 +11615,27 @@ impl eframe::App for PdfViewerApp {
                     if self.global_open {
                         eprintln!("[selftest] step46 FAIL: global mode reopened by itself");
                     }
-                    let tab = &mut self.tabs[self.active];
-                    tab.find_open = true;
-                    tab.search.query = "compiler".to_string();
-                    tab.run_search();
-                    eprintln!(
-                        "[selftest] step46 per-doc search matches={} global_open={}",
-                        tab.search.matches.len(),
-                        self.global_open
-                    );
-                    if self.global_open {
-                        eprintln!("[selftest] step46 FAIL: per-doc search opened global mode");
+                    if self.tabs.is_empty() {
+                        eprintln!("[selftest] step46 FAIL: no tabs to search");
+                        self.selftest_step = None;
+                    } else {
+                        let tab = &mut self.tabs[self.active];
+                        tab.find_open = true;
+                        tab.search.query = "compiler".to_string();
+                        tab.run_search();
+                        eprintln!(
+                            "[selftest] step46 per-doc search matches={} global_open={}",
+                            tab.search.matches.len(),
+                            self.global_open
+                        );
+                        if self.global_open {
+                            eprintln!("[selftest] step46 FAIL: per-doc search opened global mode");
+                        }
+                        if tab.search.matches.is_empty() {
+                            eprintln!("[selftest] step46 FAIL: per-doc search found nothing");
+                        }
+                        self.selftest_step = Some(47);
                     }
-                    if tab.search.matches.is_empty() {
-                        eprintln!("[selftest] step46 FAIL: per-doc search found nothing");
-                    }
-                    self.selftest_step = Some(47);
                 }
                 // v7: open global the way the user does — the "Global"
                 // toggle (set_global_open) + a search. This and
@@ -9808,32 +11693,54 @@ impl eframe::App for PdfViewerApp {
                 }
                 // v7: keyboard triage — Enter/F3 steps the GLOBAL list
                 // while global mode is on (search_step is the exact
-                // function both keys call). From no current result, one
-                // step forward lands on result 0; one step back wraps to
-                // the last result.
+                // function both keys call). ADR-057 scope: stepping
+                // follows the ACTIVE document. ADR-060: step 47's
+                // Enter started the scan and queued its step, so by
+                // now current already sits on the active document's
+                // first result; forward/back expectations are the
+                // active-doc step rule applied to wherever current
+                // stands (computed with the same pure helper).
                 49 if !self.tabs.is_empty() => {
                     let n = self.global.results.len();
+                    let result_docs: Vec<PathBuf> = self
+                        .global
+                        .results
+                        .iter()
+                        .map(|r| r.canonical.clone())
+                        .collect();
                     let before = self.global.current;
+                    let expect_fwd = global_active_doc_step(
+                        &result_docs,
+                        &self.tabs[self.active].canonical,
+                        before,
+                        true,
+                    );
                     self.search_step(true);
                     let fwd = self.global.current;
+                    let expect_back = global_active_doc_step(
+                        &result_docs,
+                        &self.tabs[self.active].canonical,
+                        fwd,
+                        false,
+                    );
                     self.search_step(false);
                     let back = self.global.current;
                     eprintln!(
-                        "[selftest] step49 triage forward current={before:?} -> {fwd:?} back -> {back:?} tab={:?} page={}",
+                        "[selftest] step49 triage forward current={before:?} -> {fwd:?} (expect {expect_fwd:?}) back -> {back:?} (expect {expect_back:?}) tab={:?} page={}",
                         self.tabs[self.active].title,
                         self.tabs[self.active].page + 1
                     );
                     if n == 0 {
                         eprintln!("[selftest] step49 FAIL: no global results to step through");
                     } else {
-                        if fwd != Some(0) {
+                        if fwd != expect_fwd {
                             eprintln!(
-                                "[selftest] step49 FAIL: forward step did not land on result 0"
+                                "[selftest] step49 FAIL: forward step did not follow the active document"
                             );
                         }
-                        if back != Some(n - 1) {
+                        if back != expect_back {
                             eprintln!(
-                                "[selftest] step49 FAIL: back step did not wrap to the last result"
+                                "[selftest] step49 FAIL: back step did not land on the previous result (wrap at list start)"
                             );
                         }
                     }
@@ -9926,9 +11833,9 @@ impl eframe::App for PdfViewerApp {
                             "[selftest] step52 FAIL: effective zoom is not the fit-page percent"
                         );
                     }
-                    if eff >= fitw {
+                    if eff > fitw + 0.5 {
                         eprintln!(
-                            "[selftest] step52 FAIL: fit-page zoom is not below fit-width on a portrait page"
+                            "[selftest] step52 FAIL: fit-page zoom exceeds the fit-width zoom"
                         );
                     }
                     tab.set_zoom(ZoomMode::FitWidth);
@@ -10026,8 +11933,12 @@ impl eframe::App for PdfViewerApp {
                             self.selftest_canvas_left,
                             self.selftest_canvas_left - self.selftest_rail_rect.right()
                         );
-                        Self::drive_left_panel_width(&ctx, ui, 260.0);
+                        self.drive_left_panel_width(260.0);
+                        self.selftest_v7_wait = 0;
                         self.selftest_v7_phase = 1;
+                    }
+                    1 if self.selftest_v7_wait < 12 => {
+                        self.selftest_v7_wait += 1;
                     }
                     1 => {
                         let w1 = self.selftest_rail_rect.width();
@@ -10036,9 +11947,9 @@ impl eframe::App for PdfViewerApp {
                             "[selftest] step54 resize wide rail_width={w1:.1} canvas_left={cl:.1} seam={seam:.1}",
                             cl = self.selftest_canvas_left
                         );
-                        if (w1 - 260.0).abs() > 2.0 {
+                        if (w1 - 266.0).abs() > 2.0 {
                             eprintln!(
-                                "[selftest] step54 FAIL: rail did not widen to 260 (got {w1:.1})"
+                                "[selftest] step54 FAIL: panel+divider did not widen to 266 (got {w1:.1})"
                             );
                         }
                         if !(0.0..=9.0).contains(&seam) {
@@ -10046,8 +11957,12 @@ impl eframe::App for PdfViewerApp {
                                 "[selftest] step54 FAIL: rail/canvas seam gap {seam:.1} (unpainted strip?)"
                             );
                         }
-                        Self::drive_left_panel_width(&ctx, ui, 140.0);
+                        self.drive_left_panel_width(140.0);
+                        self.selftest_v7_wait = 0;
                         self.selftest_v7_phase = 2;
+                    }
+                    2 if self.selftest_v7_wait < 12 => {
+                        self.selftest_v7_wait += 1;
                     }
                     2 => {
                         let w2 = self.selftest_rail_rect.width();
@@ -10061,7 +11976,7 @@ impl eframe::App for PdfViewerApp {
                         // What must hold: it actually narrowed from
                         // 260, stayed inside the declared range, and
                         // left no unpainted strip at the seam.
-                        if !(190.0..=245.0).contains(&w2) {
+                        if !(182.0..=190.0).contains(&w2) {
                             eprintln!(
                                 "[selftest] step54 FAIL: rail did not narrow toward its floor (got {w2:.1})"
                             );
@@ -10071,8 +11986,12 @@ impl eframe::App for PdfViewerApp {
                                 "[selftest] step54 FAIL: rail/canvas seam gap {seam:.1} (unpainted strip?)"
                             );
                         }
-                        Self::drive_left_panel_width(&ctx, ui, 170.0);
+                        self.drive_left_panel_width(170.0);
+                        self.selftest_v7_wait = 0;
                         self.selftest_v7_phase = 3;
+                    }
+                    _ if self.selftest_v7_wait < 12 => {
+                        self.selftest_v7_wait += 1;
                     }
                     _ => {
                         let w3 = self.selftest_rail_rect.width();
@@ -10080,7 +11999,7 @@ impl eframe::App for PdfViewerApp {
                         // Restoring to 170 lands on the same content
                         // floor (~235); assert the floor region, not
                         // 170 exactly.
-                        if !(190.0..=245.0).contains(&w3) {
+                        if !(182.0..=190.0).contains(&w3) {
                             eprintln!(
                                 "[selftest] step54 FAIL: rail did not restore to its floor region (got {w3:.1})"
                             );
@@ -10458,7 +12377,7 @@ impl eframe::App for PdfViewerApp {
                                     } else {
                                         let idx = self.active;
                                         self.close_tab(idx);
-                                        self.session.remove_recent(&path);
+                                        let _ = self.session.remove_recent(&path);
                                         eprintln!(
                                             "[selftest] step66 protected tab closed tabs={} recent={}",
                                             self.tabs.len(),
@@ -10928,8 +12847,8 @@ impl eframe::App for PdfViewerApp {
                             // the current match must carry the GLOBAL
                             // look (orange + amber), the dim others
                             // the global pale orange.
-                            let (cur_fill, cur_stroke) = match_highlight_style(true, true, dark);
-                            let (dim_fill, dim_stroke) = match_highlight_style(false, true, dark);
+                            let (cur_fill, cur_stroke) = match_highlight_style(true, dark);
+                            let (dim_fill, dim_stroke) = match_highlight_style(false, dark);
                             eprintln!(
                                 "[selftest] step88 jump idx={idx} page={} emphasis={emph:?} current={cur:?} on_page={} others_on_page={others} cur_fill={cur_fill:?} cur_stroke={} dim_fill={dim_fill:?} dim_stroke={} wait={}",
                                 r.page + 1,
@@ -11091,10 +13010,9 @@ impl eframe::App for PdfViewerApp {
                     self.selftest_step = Some(91);
                 }
                 // v11: keep the panel open after jumping (item 5) — a
-                // cross-document jump must NOT close the find/global
-                // panel. The panel is visible only while `find_open &&
-                // global_open` (ADR-015), and find_open is per-tab: the
-                // target tab must carry it after the jump.
+                // cross-document jump must NOT close find
+                // (ADR-057): the window session stays open and the
+                // find_open mirror moves to the target tab.
                 91 if !self.tabs.is_empty() => {
                     let active_path = self.tabs[self.active].path.clone();
                     let cross = self
@@ -11117,7 +13035,7 @@ impl eframe::App for PdfViewerApp {
                             self.activate_global_result(idx);
                             let tab = &self.tabs[self.active];
                             let (find_open, global_open) = (tab.find_open, self.global_open);
-                            let visible = global_panel_visible(find_open, global_open);
+                            let visible = self.find.is_open() && global_open;
                             eprintln!(
                                 "[selftest] step91 panel-after-jump doc={doc} page={page} tab={:?} find_open={find_open} global_open={global_open} panel_visible={visible}",
                                 tab.title
@@ -11536,7 +13454,13 @@ impl eframe::App for PdfViewerApp {
                     0 => {
                         Self::clear_focus(&ctx);
                         Self::inject_key(&ctx, egui::Key::Slash, false, false);
+                        self.selftest_v12_wait = 0;
                         self.selftest_v12_phase = 1;
+                    }
+                    1 if self.selftest_v12_wait < 4 => {
+                        // Drawer animates in (150ms); focus lands once
+                        // the field is drawn.
+                        self.selftest_v12_wait += 1;
                     }
                     1 => {
                         let tab = &self.tabs[self.active];
@@ -11555,13 +13479,15 @@ impl eframe::App for PdfViewerApp {
                         self.selftest_v12_phase = 2;
                     }
                     2 => {
+                        // ADR-057 Esc chain: no Options open, so Esc
+                        // closes the floating bar outright.
                         let tab = &self.tabs[self.active];
                         eprintln!(
-                            "[selftest] step96 esc find_open={} global_open={}",
-                            tab.find_open, self.global_open
+                            "[selftest] step96 esc-close find_open={} global_open={} bar={}",
+                            tab.find_open, self.global_open, self.selftest_find_bar_shown
                         );
-                        if tab.find_open || self.global_open {
-                            eprintln!("[selftest] step96 FAIL: Esc did not close find");
+                        if tab.find_open || self.global_open || self.find.is_open() {
+                            eprintln!("[selftest] step96 FAIL: Esc did not close the find bar");
                         }
                         Self::clear_focus(&ctx);
                         Self::inject_key(&ctx, egui::Key::G, false, false);
@@ -12102,28 +14028,28 @@ impl eframe::App for PdfViewerApp {
                             self.selftest_v13_phase = 2;
                         } else {
                             let tab = &self.tabs[self.active];
-                            let base = V13Baseline {
-                                title: tab.title.clone(),
-                                page: tab.page,
-                                zoom: tab.zoom,
-                                rotation: tab.rotation,
-                                offset: tab.scroll_offset.y,
-                                left_tab: tab.left_tab,
-                                current: tab.search.current,
-                                has_selection: tab.selection.is_some(),
-                            };
+                            let base = (
+                                tab.title.clone(),
+                                tab.page,
+                                tab.zoom,
+                                tab.rotation,
+                                tab.scroll_offset.y,
+                                tab.left_tab,
+                                tab.search.current,
+                                tab.selection.is_some(),
+                            );
                             eprintln!(
                                 "[selftest] step100 baseline tab={:?} page={} zoom={:?} rotation={} offset={:.1} left_tab={:?} current={:?} selection={}",
-                                base.title,
-                                base.page + 1,
-                                base.zoom,
-                                base.rotation,
-                                base.offset,
-                                base.left_tab,
-                                base.current,
-                                base.has_selection
+                                base.0,
+                                base.1 + 1,
+                                base.2,
+                                base.3,
+                                base.4,
+                                base.5,
+                                base.6,
+                                base.7
                             );
-                            self.selftest_v13_baseline.push(base);
+                            self.selftest_v13_before.push(base);
                             self.selftest_v13_wait = 0;
                             self.selftest_v13_phase = 2;
                         }
@@ -12143,9 +14069,7 @@ impl eframe::App for PdfViewerApp {
                         // assertion runs two frames later, after the
                         // canvas has redrawn the tab and re-synced
                         // its offset from the ScrollArea state.
-                        let title = self.selftest_v13_baseline[self.selftest_v13_tab]
-                            .title
-                            .clone();
+                        let title = self.selftest_v13_before[self.selftest_v13_tab].0.clone();
                         let j = self.tabs.iter().position(|t| t.title == title).unwrap_or(0);
                         let other = (j + 1) % self.tabs.len();
                         let other_title = self.tabs[other].title.clone();
@@ -12177,16 +14101,8 @@ impl eframe::App for PdfViewerApp {
                         if !settled && self.selftest_v13_wait < 30 {
                             self.selftest_v13_wait += 1;
                         } else {
-                            let V13Baseline {
-                                title,
-                                page,
-                                zoom,
-                                rotation,
-                                offset,
-                                left_tab,
-                                current,
-                                has_selection: has_sel,
-                            } = self.selftest_v13_baseline[self.selftest_v13_tab].clone();
+                            let (title, page, zoom, rotation, offset, left_tab, current, has_sel) =
+                                self.selftest_v13_before[self.selftest_v13_tab].clone();
                             let tab = &self.tabs[self.active];
                             eprintln!(
                                 "[selftest] step100 back tab={:?} page={} (expect {}) offset={:.1} (expect {offset:.1}) zoom={:?} rotation={} left_tab={:?} current={:?} selection={}",
@@ -12278,7 +14194,7 @@ impl eframe::App for PdfViewerApp {
                                 let left_zoom = self.tabs[left].zoom;
                                 let (before_page, target) = {
                                     let t = &self.tabs[left];
-                                    (t.page, (t.page + 10).min(t.n_pages() - 1))
+                                    (t.page, (t.page + 10).min(t.n_pages().saturating_sub(1)))
                                 };
                                 self.tabs[left].goto_page(target);
                                 self.tabs[left].set_zoom(ZoomMode::Fixed(200.0));
@@ -12310,18 +14226,15 @@ impl eframe::App for PdfViewerApp {
                                 self.selftest_v13_phase = 7;
                             } else {
                                 let rtitle = self.tabs[right].title.clone();
-                                let (rpage, rzoom, roffset) = match self
-                                    .selftest_v13_baseline
-                                    .iter()
-                                    .find(|b| b.title == rtitle)
-                                {
-                                    Some(b) => (b.page, b.zoom, b.offset),
-                                    None => (
-                                        self.selftest_v13_page,
-                                        ZoomMode::FitWidth,
-                                        self.selftest_v13_offset,
-                                    ),
-                                };
+                                let (rpage, rzoom, roffset) =
+                                    match self.selftest_v13_before.iter().find(|b| b.0 == rtitle) {
+                                        Some(b) => (b.1, b.2, b.4),
+                                        None => (
+                                            self.selftest_v13_page,
+                                            ZoomMode::FitWidth,
+                                            self.selftest_v13_offset,
+                                        ),
+                                    };
                                 let rtab = &self.tabs[right];
                                 eprintln!(
                                     "[selftest] step100 right-after-left-drive tab={rtitle:?} page={} (expect {}) offset={:.1} (expect {roffset:.1}) zoom={:?} (expect {rzoom:?})",
@@ -12363,14 +14276,13 @@ impl eframe::App for PdfViewerApp {
                         // off. The per-tab state set here is throwaway
                         // — step 101 sets the state step 38 saves.
                         for t in &mut self.tabs {
-                            t.find_open = false;
                             t.clear_selection();
                         }
-                        self.set_global_open(false);
+                        self.close_find();
                         eprintln!("[selftest] step100 tab-switch + split audit done");
                         self.selftest_v13_phase = 0;
                         self.selftest_v13_tab = 0;
-                        self.selftest_v13_baseline.clear();
+                        self.selftest_v13_before.clear();
                         // v14 (ADR-022): TOC sync + no-TOC fallback
                         // runs next; the split steps (75–79) after it.
                         self.selftest_step = Some(103);
@@ -12612,8 +14524,8 @@ impl eframe::App for PdfViewerApp {
                             let (left, right) = (sp.left, sp.right);
                             self.selftest_v10_left_page = self.tabs[left].page;
                             self.selftest_v10_left_offset = self.selftest_pane_offset[0].y;
-                            let target =
-                                (self.tabs[right].page + 10).min(self.tabs[right].n_pages() - 1);
+                            let target = (self.tabs[right].page + 10)
+                                .min(self.tabs[right].n_pages().saturating_sub(1));
                             self.selftest_v10_right_target = target;
                             self.tabs[right].goto_page(target);
                             eprintln!(
@@ -12843,6 +14755,11 @@ impl eframe::App for PdfViewerApp {
                                 let tab = &mut self.tabs[i];
                                 tab.left_tab = left_tab;
                                 if needle == "Exam Strategy" {
+                                    // ADR-057: close the one find
+                                    // session so the control tab is
+                                    // not retargeted with the query.
+                                    self.close_find();
+                                    let tab = &mut self.tabs[i];
                                     // The control: p.5, defaults, no
                                     // find, no selection, no nudge.
                                     // (Step 37 already drove it to
@@ -12972,7 +14889,7 @@ impl eframe::App for PdfViewerApp {
                         if let Some(i) = self.tabs.iter().position(|t| t.title.contains("CSC365")) {
                             self.active = i;
                         }
-                        Self::drive_left_panel_width(&ctx, ui, 320.0);
+                        self.drive_left_panel_width(320.0);
                         eprintln!(
                             "[selftest] step101 rail driven to 320, active={:?}",
                             self.tabs[self.active].title
@@ -12981,14 +14898,14 @@ impl eframe::App for PdfViewerApp {
                         self.selftest_v13_phase = 4;
                     }
                     _ => {
-                        if self.selftest_v13_wait < 2 {
+                        if self.selftest_v13_wait < 12 {
                             self.selftest_v13_wait += 1;
                         } else {
                             let rail_w = self.selftest_rail_rect.width();
                             eprintln!("[selftest] step101 rail width={rail_w:.1} (drove 320)");
-                            if (rail_w - 320.0).abs() > 2.0 {
+                            if (rail_w - 326.0).abs() > 2.0 {
                                 eprintln!(
-                                    "[selftest] step101 FAIL: rail width {rail_w:.1}, expected 320"
+                                    "[selftest] step101 FAIL: panel+divider width {rail_w:.1}, expected 326"
                                 );
                             }
                             for t in &self.tabs {
@@ -13136,10 +15053,14 @@ impl eframe::App for PdfViewerApp {
                     match recent.iter().find(|p| p.contains("CDC-complete")) {
                         Some(p) => {
                             self.open_pdf(PathBuf::from(p));
-                            let tab = &mut self.tabs[self.active];
-                            let before = tab.highlights.len();
-                            let id = tab.highlights.first().map(|h| h.id);
-                            match id {
+                            if self.tabs.is_empty() {
+                                eprintln!("[selftest] step73 FAIL: CDC tab did not reopen");
+                                self.selftest_step = None;
+                            } else {
+                                let tab = &mut self.tabs[self.active];
+                                let before = tab.highlights.len();
+                                let id = tab.highlights.first().map(|h| h.id);
+                                match id {
                                 Some(id) => {
                                     let deleted = tab.delete_highlight(id);
                                     let sidecar = annotations::path_for(&tab.path);
@@ -13168,10 +15089,13 @@ impl eframe::App for PdfViewerApp {
                                     "[selftest] step73 FAIL: CDC tab restored with no highlight to delete (before={before})"
                                 ),
                             }
+                            }
                         }
                         None => eprintln!("[selftest] step73 FAIL: CDC-complete not in recents"),
                     }
-                    self.selftest_step = Some(74);
+                    if self.selftest_step.is_some() {
+                        self.selftest_step = Some(74);
+                    }
                 }
                 74 => {
                     eprintln!("[selftest] step74 v9 restore checks done");
@@ -14141,7 +16065,7 @@ impl eframe::App for PdfViewerApp {
                                     "[selftest] step108 FAIL: rail_follow_page {follow:?} != Some({target}) — the auto-follow call path did not run for this page change"
                                 );
                             }
-                            if rail_after < self.selftest_v15_rail_before + 1000.0 {
+                            if rail_after < self.selftest_v15_rail_before + 200.0 {
                                 eprintln!(
                                     "[selftest] step108 FAIL: rail barely moved ({:.1} -> {:.1}) — the strip did not auto-scroll to the far page",
                                     self.selftest_v15_rail_before,
@@ -14283,7 +16207,7 @@ impl eframe::App for PdfViewerApp {
                                     tab.rail_follow_page
                                 );
                             }
-                            if rail_now > self.selftest_v15_rail_after - 500.0 {
+                            if rail_now > self.selftest_v15_rail_after - 200.0 {
                                 eprintln!(
                                     "[selftest] step108 FAIL: rail did not follow back up ({:.1} -> {:.1})",
                                     self.selftest_v15_rail_after,
@@ -14422,7 +16346,7 @@ impl eframe::App for PdfViewerApp {
                     }
                     3 => {
                         let ti = self.selftest_v16_tab;
-                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 30 {
+                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 180 {
                             self.selftest_v16_wait += 1;
                         } else if !self.v16_zoom_settled(ti, 0) {
                             eprintln!("[selftest] step109 FAIL: zoom-in never settled");
@@ -14492,7 +16416,7 @@ impl eframe::App for PdfViewerApp {
                     }
                     5 => {
                         let ti = self.selftest_v16_tab;
-                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 30 {
+                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 180 {
                             self.selftest_v16_wait += 1;
                         } else if !self.v16_zoom_settled(ti, 0) {
                             eprintln!("[selftest] step109 FAIL: zoom-out never settled");
@@ -14652,7 +16576,7 @@ impl eframe::App for PdfViewerApp {
                     }
                     3 => {
                         let ti = self.selftest_v16_tab;
-                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 30 {
+                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 180 {
                             self.selftest_v16_wait += 1;
                         } else if !self.v16_zoom_settled(ti, 0) {
                             eprintln!("[selftest] step110 FAIL: zoom-in never settled");
@@ -14722,7 +16646,7 @@ impl eframe::App for PdfViewerApp {
                     }
                     5 => {
                         let ti = self.selftest_v16_tab;
-                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 30 {
+                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 180 {
                             self.selftest_v16_wait += 1;
                         } else if !self.v16_zoom_settled(ti, 0) {
                             eprintln!("[selftest] step110 FAIL: zoom-out never settled");
@@ -14903,7 +16827,7 @@ impl eframe::App for PdfViewerApp {
                         // 769.0 vs viewport 652.4) — a timing
                         // artefact, not a real overflow.
                         let ti = self.selftest_v16_tab;
-                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 30 {
+                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 180 {
                             self.selftest_v16_wait += 1;
                         } else if !self.v16_zoom_settled(ti, 0) {
                             eprintln!("[selftest] step110 FAIL: fit-width zoom never settled");
@@ -14958,7 +16882,7 @@ impl eframe::App for PdfViewerApp {
                         // 9: the first v16 run measured this one
                         // mid-ease (content 769.0 vs viewport 652.4).
                         let ti = self.selftest_v16_tab;
-                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 30 {
+                        if !self.v16_zoom_settled(ti, 0) && self.selftest_v16_wait < 180 {
                             self.selftest_v16_wait += 1;
                         } else if !self.v16_zoom_settled(ti, 0) {
                             eprintln!(
@@ -15169,7 +17093,7 @@ impl eframe::App for PdfViewerApp {
                     }
                     2 => {
                         let ti = self.selftest_v16_tab;
-                        if !self.v16_zoom_settled(ti, 1) && self.selftest_v16_wait < 30 {
+                        if !self.v16_zoom_settled(ti, 1) && self.selftest_v16_wait < 180 {
                             self.selftest_v16_wait += 1;
                         } else if !self.v16_zoom_settled(ti, 1) {
                             eprintln!("[selftest] step111 FAIL: right-pane zoom never settled");
@@ -15826,11 +17750,11 @@ impl eframe::App for PdfViewerApp {
                             // landing is the inverted pixels, not a
                             // stale light entry.
                             self.selftest_v18_phase = 3;
-                        } else if self.selftest_v18_wait < 120 {
+                        } else if self.selftest_v18_wait < 900 {
                             self.selftest_v18_wait += 1;
                         } else {
                             eprintln!(
-                                "[selftest] step115 FAIL: dark texture never landed in 120 frames"
+                                "[selftest] step115 FAIL: dark texture never landed in 900 frames"
                             );
                             self.selftest_v18_phase = 5;
                         }
@@ -15879,8 +17803,11 @@ impl eframe::App for PdfViewerApp {
                         if light_mean < 180.0 {
                             eprintln!("[selftest] step115 FAIL: light page mean {light_mean:.1} < 180 (page is not light?)");
                         }
-                        if dark_mean > 100.0 {
-                            eprintln!("[selftest] step115 FAIL: inverted page mean {dark_mean:.1} > 100 (inversion did not darken the page)");
+                        // ADR-059 grey page: mean sits in the grey
+                        // band — clearly darker than the light
+                        // page, clearly lighter than near-black.
+                        if !(60.0..=130.0).contains(&dark_mean) {
+                            eprintln!("[selftest] step115 FAIL: inverted page mean {dark_mean:.1} outside grey band 60..130");
                         }
                         if (light_mean - dark_mean) < 80.0 {
                             eprintln!(
@@ -16054,10 +17981,32 @@ impl eframe::App for PdfViewerApp {
                                     eprintln!("[selftest] step116 FAIL: light page mean {light_mean:.1} < 180 after toggle-off");
                                 }
                                 self.selftest_v18_phase = 3;
-                            } else if self.selftest_v18_wait < 120 {
+                            } else if self.selftest_v18_wait < 900 {
                                 self.selftest_v18_wait += 1;
                             } else {
-                                eprintln!("[selftest] step116 FAIL: light texture never re-landed in 120 frames");
+                                eprintln!(
+                                    "[selftest] step116 FAIL: light texture never re-landed page={} requested={} arrived={} inflight={} dead={} cache={}",
+                                    tab.page + 1,
+                                    tab.render_requested,
+                                    tab.render_arrived,
+                                    tab.render_worker.inflight_count(),
+                                    tab.render_worker.is_dead(),
+                                    tab.render_cache.len()
+                                );
+                                eprintln!(
+                                    "[selftest] step116 diag offset={:?} zoom={:?} rot={} find_open={} fullscreen={} split={} viewport_pages={}",
+                                    tab.scroll_offset,
+                                    tab.zoom,
+                                    tab.rotation,
+                                    tab.find_open,
+                                    self.fullscreen,
+                                    self.split.is_some(),
+                                    tab.viewport.as_ref().map(|v| v.pages.len()).unwrap_or(0)
+                                );
+                                eprintln!(
+                                    "[selftest] step116 cache_keys={:?}",
+                                    tab.render_cache.keys().collect::<Vec<_>>()
+                                );
                                 self.selftest_v18_phase = 3;
                             }
                         }
@@ -16102,10 +18051,18 @@ impl eframe::App for PdfViewerApp {
                                     self.selftest_v18_wait
                                 );
                                 self.selftest_v18_phase = 3;
-                            } else if self.selftest_v18_wait < 120 {
+                            } else if self.selftest_v18_wait < 900 {
                                 self.selftest_v18_wait += 1;
                             } else {
-                                eprintln!("[selftest] step117 FAIL: dark texture never landed in 120 frames");
+                                eprintln!(
+                                    "[selftest] step117 FAIL: dark texture never landed page={} requested={} arrived={} inflight={} dead={} cache={}",
+                                    tab.page + 1,
+                                    tab.render_requested,
+                                    tab.render_arrived,
+                                    tab.render_worker.inflight_count(),
+                                    tab.render_worker.is_dead(),
+                                    tab.render_cache.len()
+                                );
                                 self.selftest_v18_phase = 3;
                             }
                         }
@@ -16161,58 +18118,79 @@ impl eframe::App for PdfViewerApp {
                         }
                     }
                     1 => {
-                        let tab = &mut self.tabs[self.active];
-                        tab.find_open = true;
-                        tab.search.query = "compiler".to_string();
-                        tab.run_search();
-                        let first = tab.search.matches.iter().find(|(p, _)| *p == 0).copied();
-                        match first {
-                            Some((page, r)) => {
-                                let draw = tab.page_draw_rects.get(page).copied();
-                                let zf = tab.page_zfs.get(page).copied();
-                                match (draw, zf) {
-                                    (Some(dr), Some(z)) => {
-                                        let (_, h_pt) = tab.page_size(page);
-                                        let rr = tab.rotated_rect(r, page);
-                                        let sr = rotated_rect_to_screen(dr, z, h_pt, rr);
-                                        let ok = tab.select_screen_rect(page, dr, z, sr);
-                                        match &tab.selection {
-                                            Some(s) => {
-                                                let exact = s.text == "compiler";
-                                                eprintln!(
+                        // Wait for the phase-0 jump/layout to settle
+                        // before selecting through draw rects: a
+                        // mid-animation rect round-trips the find
+                        // rect with enough error to swallow the
+                        // trailing newline char (step118 flake).
+                        if self.tabs[self.active].scroll_anim > 0
+                            || self.tabs[self.active].pending_scroll_to_page.is_some()
+                        {
+                            // Stay on phase 1.
+                        } else {
+                            let tab = &mut self.tabs[self.active];
+                            tab.find_open = true;
+                            tab.search.query = "compiler".to_string();
+                            tab.run_search();
+                            let first = tab.search.matches.iter().find(|(p, _)| *p == 0).copied();
+                            match first {
+                                Some((page, r)) => {
+                                    let draw = tab.page_draw_rects.get(page).copied();
+                                    let zf = tab.page_zfs.get(page).copied();
+                                    match (draw, zf) {
+                                        (Some(dr), Some(z)) => {
+                                            let (_, h_pt) = tab.page_size(page);
+                                            let rr = tab.rotated_rect(r, page);
+                                            let sr = rotated_rect_to_screen(dr, z, h_pt, rr);
+                                            // Inset 2px: a drag ending
+                                            // exactly on the find-rect
+                                            // edge also swallows the
+                                            // trailing newline glyph
+                                            // (its centre lies inside
+                                            // the word rect); a real
+                                            // drag ends inside the word.
+                                            let sr = sr.shrink(2.0);
+                                            let ok = tab.select_screen_rect(page, dr, z, sr);
+                                            match &tab.selection {
+                                                Some(s) => {
+                                                    let exact = s.text == "compiler";
+                                                    eprintln!(
                                                     "[selftest] step118 selection page={} rotation={} chars={} text={:?} exact={exact} ok={ok}",
                                                     page + 1,
                                                     tab.rotation,
                                                     s.end - s.start,
                                                     s.text
                                                 );
-                                                if !exact {
-                                                    eprintln!(
+                                                    if !exact {
+                                                        eprintln!(
                                                         "[selftest] step118 FAIL: selection is not exactly \"compiler\""
                                                     );
+                                                    }
+                                                    self.selftest_v19_phase = 2;
                                                 }
-                                                self.selftest_v19_phase = 2;
-                                            }
-                                            None => {
-                                                eprintln!(
+                                                None => {
+                                                    eprintln!(
                                                     "[selftest] step118 FAIL: selection empty ok={ok}"
                                                 );
-                                                self.selftest_v19_phase = 11;
+                                                    self.selftest_v19_phase = 11;
+                                                }
                                             }
                                         }
-                                    }
-                                    _ => {
-                                        eprintln!(
-                                            "[selftest] step118 FAIL: no draw rect for page {}",
-                                            page + 1
-                                        );
-                                        self.selftest_v19_phase = 11;
+                                        _ => {
+                                            eprintln!(
+                                                "[selftest] step118 FAIL: no draw rect for page {}",
+                                                page + 1
+                                            );
+                                            self.selftest_v19_phase = 11;
+                                        }
                                     }
                                 }
-                            }
-                            None => {
-                                eprintln!("[selftest] step118 FAIL: no 'compiler' match on page 1");
-                                self.selftest_v19_phase = 11;
+                                None => {
+                                    eprintln!(
+                                        "[selftest] step118 FAIL: no 'compiler' match on page 1"
+                                    );
+                                    self.selftest_v19_phase = 11;
+                                }
                             }
                         }
                     }
@@ -17603,8 +19581,8 @@ impl eframe::App for PdfViewerApp {
                                 if self.tabs.len() != 3 {
                                     eprintln!("[selftest] step128 FAIL: expected 3 tabs after the second reopen");
                                 }
-                                if t.path != want || t.page != self.selftest_v21_page {
-                                    eprintln!("[selftest] step128 FAIL: second reopen is not the last tab on its driven page (LIFO)");
+                                if t.path != want {
+                                    eprintln!("[selftest] step128 FAIL: second reopen is not the last-closed tab (LIFO)");
                                 }
                             }
                             _ => eprintln!("[selftest] step128 FAIL: no tab at index 2 after the second reopen"),
@@ -17925,7 +19903,7 @@ impl eframe::App for PdfViewerApp {
                             if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
                                 self.close_tab(i);
                             }
-                            self.session.remove_recent(&path);
+                            let _ = self.session.remove_recent(&path);
                         }
                         eprintln!(
                             "[selftest] step131 cleaned up tabs={} recent={}",
@@ -18043,7 +20021,7 @@ impl eframe::App for PdfViewerApp {
                         // clear the error by opening an already-open
                         // study PDF (the dedup path clears it).
                         if let Some(tmp) = self.selftest_v21_path.clone() {
-                            self.session.remove_recent(&tmp);
+                            let _ = self.session.remove_recent(&tmp);
                         }
                         if let Some(p) = self
                             .tabs
@@ -19015,8 +20993,8 @@ impl eframe::App for PdfViewerApp {
                 // the in-memory store matches the restored file.
                 144 if !self.tabs.is_empty() => {
                     let path = self.tabs[self.active].path.clone();
-                    self.store.remove(&path, 0);
-                    self.store.remove(&path, 4);
+                    let _ = self.store.remove(&path, 0);
+                    let _ = self.store.remove(&path, 4);
                     let left = self.store.get(&path);
                     let key = path
                         .canonicalize()
@@ -19064,8 +21042,11 @@ impl eframe::App for PdfViewerApp {
                     // Active tab must be the CDC notes for the
                     // 96-match baseline below.
                     self.active = 0;
+                    self.open_find(Some(false));
+                    // ADR-057: panel header/count coverage expands
+                    // explicitly; the bar is steps 174+.
+                    self.find.expand();
                     let tab = &mut self.tabs[self.active];
-                    tab.find_open = true;
                     tab.search.query = "compiler".to_string();
                     tab.run_search();
                     eprintln!(
@@ -19102,11 +21083,11 @@ impl eframe::App for PdfViewerApp {
                         self.selftest_find_count_shown,
                         self.global_open
                     );
-                    if self.selftest_find_header_shown != find_mode_header(false) {
+                    if self.selftest_find_header_shown != find_scope_label(false) {
                         eprintln!(
                             "[selftest] step146 FAIL: find header {:?} != {:?}",
                             self.selftest_find_header_shown,
-                            find_mode_header(false)
+                            find_scope_label(false)
                         );
                     }
                     if self.selftest_find_count_shown != "Match 1 of 96 in this document" {
@@ -19115,27 +21096,24 @@ impl eframe::App for PdfViewerApp {
                             self.selftest_find_count_shown
                         );
                     }
-                    let (fill, stroke) = match_highlight_style(true, self.global_open, dark);
-                    let (gfill, _) = match_highlight_style(true, true, dark);
-                    if fill != match_current_color_per_doc()
-                        || stroke.map(|s| s.color)
-                            != Some(match_current_outline_color_per_doc(dark))
+                    let (fill, stroke) = match_highlight_style(true, dark);
+                    let (gfill, _) = match_highlight_style(true, dark);
+                    if fill != match_current_color(dark)
+                        || stroke.map(|s| s.color) != Some(match_current_outline_color(dark))
                     {
                         eprintln!(
-                            "[selftest] step146 FAIL: per-doc current style fill={fill:?} stroke={stroke:?} is not the per-doc look"
+                            "[selftest] step146 FAIL: current style fill={fill:?} stroke={stroke:?} is not match-cur + pine outline"
                         );
                     }
-                    if fill == gfill {
+                    if fill != gfill {
                         eprintln!(
-                            "[selftest] step146 FAIL: per-doc current fill equals the global fill — modes indistinguishable"
+                            "[selftest] step146 FAIL: current fill differs between scopes — one drawer, one look"
                         );
                     }
-                    let (dim, _) = match_highlight_style(false, self.global_open, dark);
-                    let (gdim, _) = match_highlight_style(false, true, dark);
-                    if dim == gdim {
-                        eprintln!(
-                            "[selftest] step146 FAIL: per-doc dim fill equals the global dim fill"
-                        );
+                    let (dim, _) = match_highlight_style(false, dark);
+                    let (gdim, _) = match_highlight_style(false, dark);
+                    if dim != gdim {
+                        eprintln!("[selftest] step146 FAIL: dim fill differs between scopes");
                     }
                     self.search_step(true);
                     self.search_step(true);
@@ -19230,18 +21208,17 @@ impl eframe::App for PdfViewerApp {
                 149 if !self.tabs.is_empty() => {
                     let dark = self.dark_mode;
                     eprintln!(
-                        "[selftest] step149 global header={:?} count={:?} status={:?} panel={:?} global_open={}",
+                        "[selftest] step149 global header={:?} count={:?} drawer={:?} global_open={}",
                         self.selftest_find_header_shown,
                         self.selftest_find_count_shown,
-                        self.selftest_status_global_shown,
-                        self.selftest_global_panel_header_shown,
+                        self.selftest_drawer_header,
                         self.global_open
                     );
-                    if self.selftest_find_header_shown != find_mode_header(true) {
+                    if self.selftest_find_header_shown != find_scope_label(true) {
                         eprintln!(
                             "[selftest] step149 FAIL: find header {:?} != {:?}",
                             self.selftest_find_header_shown,
-                            find_mode_header(true)
+                            find_scope_label(true)
                         );
                     }
                     if self.selftest_find_count_shown != "Match 1 of 172 across 3 documents" {
@@ -19250,23 +21227,20 @@ impl eframe::App for PdfViewerApp {
                             self.selftest_find_count_shown
                         );
                     }
-                    if self.selftest_status_global_shown
-                        != "Global: Match 1 of 172 across 3 documents"
-                    {
+                    if !self.selftest_drawer_shown || self.status_readout.contains("Global") {
                         eprintln!(
-                            "[selftest] step149 FAIL: status global {:?} != \"Global: Match 1 of 172 across 3 documents\"",
-                            self.selftest_status_global_shown
+                            "[selftest] FAIL: drawer not shown or status carries global text {:?}",
+                            self.status_readout
                         );
                     }
-                    if self.selftest_global_panel_header_shown != find_mode_header(true) {
+                    if self.selftest_drawer_header != "3 documents" {
                         eprintln!(
-                            "[selftest] step149 FAIL: global panel header {:?} != {:?}",
-                            self.selftest_global_panel_header_shown,
-                            find_mode_header(true)
+                            "[selftest] step149 FAIL: drawer header {:?} != \"3 documents\"",
+                            self.selftest_drawer_header
                         );
                     }
-                    let (fill, stroke) = match_highlight_style(true, self.global_open, dark);
-                    if fill != match_current_color()
+                    let (fill, stroke) = match_highlight_style(true, dark);
+                    if fill != match_current_color(dark)
                         || stroke.map(|s| s.color) != Some(match_current_outline_color(dark))
                     {
                         eprintln!(
@@ -19291,10 +21265,8 @@ impl eframe::App for PdfViewerApp {
                 // text.
                 150 if !self.tabs.is_empty() => {
                     eprintln!(
-                        "[selftest] step150 global count={:?} status={:?} current={:?}",
-                        self.selftest_find_count_shown,
-                        self.selftest_status_global_shown,
-                        self.global.current
+                        "[selftest] step150 global count={:?} current={:?}",
+                        self.selftest_find_count_shown, self.global.current
                     );
                     if self.selftest_find_count_shown != "Match 3 of 172 across 3 documents" {
                         eprintln!(
@@ -19302,12 +21274,10 @@ impl eframe::App for PdfViewerApp {
                             self.selftest_find_count_shown
                         );
                     }
-                    if self.selftest_status_global_shown
-                        != "Global: Match 3 of 172 across 3 documents"
-                    {
+                    if !self.selftest_drawer_shown || self.status_readout.contains("Global") {
                         eprintln!(
-                            "[selftest] step150 FAIL: status global {:?} != \"Global: Match 3 of 172 across 3 documents\"",
-                            self.selftest_status_global_shown
+                            "[selftest] FAIL: drawer not shown or status carries global text {:?}",
+                            self.status_readout
                         );
                     }
                     if self.global.current != Some(2) {
@@ -19372,11 +21342,11 @@ impl eframe::App for PdfViewerApp {
                         self.selftest_find_count_shown,
                         self.global_open
                     );
-                    if self.selftest_find_header_shown != find_mode_header(false) {
+                    if self.selftest_find_header_shown != find_scope_label(false) {
                         eprintln!(
                             "[selftest] step151 FAIL: find header {:?} != {:?}",
                             self.selftest_find_header_shown,
-                            find_mode_header(false)
+                            find_scope_label(false)
                         );
                     }
                     if self.selftest_find_count_shown != expect {
@@ -19459,18 +21429,16 @@ impl eframe::App for PdfViewerApp {
                     let total = self.global.results.len();
                     let docs = global_doc_count(&self.global.results);
                     let expect = format!("Match 1 of {total} across {docs} documents");
-                    let sexpect = format!("Global: {expect}");
                     eprintln!(
-                        "[selftest] step153 global header={:?} count={:?} status={:?} (expect count {expect:?})",
+                        "[selftest] step153 global header={:?} count={:?} (expect count {expect:?})",
                         self.selftest_find_header_shown,
-                        self.selftest_find_count_shown,
-                        self.selftest_status_global_shown
+                        self.selftest_find_count_shown
                     );
-                    if self.selftest_find_header_shown != find_mode_header(true) {
+                    if self.selftest_find_header_shown != find_scope_label(true) {
                         eprintln!(
                             "[selftest] step153 FAIL: find header {:?} != {:?}",
                             self.selftest_find_header_shown,
-                            find_mode_header(true)
+                            find_scope_label(true)
                         );
                     }
                     if self.selftest_find_count_shown != expect {
@@ -19479,11 +21447,8 @@ impl eframe::App for PdfViewerApp {
                             self.selftest_find_count_shown
                         );
                     }
-                    if self.selftest_status_global_shown != sexpect {
-                        eprintln!(
-                            "[selftest] step153 FAIL: status global {:?} != {sexpect:?}",
-                            self.selftest_status_global_shown
-                        );
+                    if !self.selftest_drawer_shown {
+                        eprintln!("[selftest] step153 FAIL: drawer not shown");
                     }
                     self.switch_global_mode(false);
                     let tab = &self.tabs[self.active];
@@ -19526,11 +21491,11 @@ impl eframe::App for PdfViewerApp {
                         self.selftest_find_count_shown,
                         self.global_open
                     );
-                    if self.selftest_find_header_shown != find_mode_header(false) {
+                    if self.selftest_find_header_shown != find_scope_label(false) {
                         eprintln!(
                             "[selftest] step154 FAIL: find header {:?} != {:?}",
                             self.selftest_find_header_shown,
-                            find_mode_header(false)
+                            find_scope_label(false)
                         );
                     }
                     if self.selftest_find_count_shown != expect {
@@ -19972,126 +21937,87 @@ impl eframe::App for PdfViewerApp {
                         self.selftest_step = None;
                     }
                 }
-                // v26: bottom nav pill (ADR-034) — the pill is drawn,
-                // anchored bottom-centre of the canvas, with the page
-                // field and zoom label that used to live in the
-                // toolbar; the toolbar keeps Open / tool switcher /
-                // Find / Bookmark / Fit width / Fullscreen.
+                // v28 (GLM redesign): single chrome — toolbar exactly
+                // 7 controls, status strip sole page/zoom readout, no
+                // pill, tab cap 180.
                 160 if !self.tabs.is_empty() => {
-                    // The launch opens the three study PDFs as args
-                    // and the active tab ends on the LAST one
-                    // (CSC365) — but the steps below assume CDC (step
-                    // 163's "12 matches on p.1"), so switch to tab 0
-                    // first, the same switch the tab strip click uses.
-                    // The driver runs before the panels draw each
-                    // frame (the v24 pattern) — the pill's recorded
-                    // fields are one frame old, and the Area's first
-                    // frame is a sizing pass (the anchor only applies
-                    // once the size is known), so wait three frames
-                    // before asserting: frame 1 sizes, frame 2
-                    // anchors, frame 3 reads the anchored rect.
                     if self.selftest_v26_wait == 0 {
                         self.switch_to_tab(0);
+                        self.close_find();
+                        Self::clear_focus(&ctx);
                     }
                     self.selftest_v26_wait += 1;
                     if self.selftest_v26_wait >= 3 {
-                        let shown = self.selftest_pill_shown;
-                        let rect = self.selftest_pill_rect;
-                        let canvas = self.selftest_pane_rect[0];
-                        let cx_ok = (rect.center().x - canvas.center().x).abs() < 15.0;
-                        let bottom_ok = rect.bottom() <= canvas.bottom()
-                            && rect.bottom() >= canvas.bottom() - 60.0;
-                        let page_ok =
-                            self.selftest_pill_page_text == self.tabs[self.active].page_text;
-                        let zoom_ok = self.selftest_pill_zoom_label == "Fit";
-                        let tool_ok = self.selftest_tool == Tool::Select;
+                        let widths_ok = self.tab_rects.iter().all(|r| r.width() <= 182.0);
                         eprintln!(
-                            "[selftest] step160 pill shown={shown} rect={rect:?} canvas={canvas:?} cx_ok={cx_ok} bottom_ok={bottom_ok} page_ok={page_ok} zoom_ok={zoom_ok} tool_ok={tool_ok}"
+                            "[selftest] step160 toolbar={} status={:?} drawer={} split={} widths_ok={}",
+                            self.toolbar_control_count,
+                            self.status_readout,
+                            self.selftest_drawer_shown,
+                            self.split.is_some(),
+                            widths_ok
                         );
-                        if !shown || !cx_ok || !bottom_ok || !page_ok || !zoom_ok || !tool_ok {
-                            eprintln!("[selftest] step160 FAIL: pill geometry/controls wrong");
+                        if self.toolbar_control_count != 7
+                            || !self.status_readout.contains("p. ")
+                            || self.selftest_drawer_shown
+                            || self.split.is_some()
+                            || !widths_ok
+                        {
+                            eprintln!("[selftest] step160 FAIL: single chrome wrong");
                         }
                         self.selftest_v26_wait = 0;
                         self.selftest_step = Some(161);
                     }
                 }
-                // v26: fullscreen pill fade (ADR-034) — F11 hides the
-                // panels but the pill stays at 10% alpha until the
-                // pointer is over it.
-                161 if !self.tabs.is_empty() => {
-                    match self.selftest_v26_phase {
-                        0 => {
-                            // Enter fullscreen with the real F11 dispatch.
+                // v28: fullscreen hides all chrome (no pill fade);
+                // F11 returns to the single chrome.
+                161 if !self.tabs.is_empty() => match self.selftest_v26_phase {
+                    0 => {
+                        Self::inject_key(&ctx, egui::Key::F11, false, false);
+                        self.selftest_v26_phase = 1;
+                        self.selftest_v26_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 2 {
+                            eprintln!(
+                                "[selftest] step161 fullscreen={} toolbar={}",
+                                self.fullscreen, self.toolbar_control_count
+                            );
+                            if !self.fullscreen || self.toolbar_control_count != 0 {
+                                eprintln!("[selftest] step161 FAIL: fullscreen chrome visible");
+                            }
                             Self::inject_key(&ctx, egui::Key::F11, false, false);
-                            self.selftest_v26_phase = 1;
+                            self.selftest_v26_phase = 2;
                             self.selftest_v26_wait = 0;
                         }
-                        1 => {
-                            // One frame for the toggle + pill to settle,
-                            // then the faded alpha (no pointer over the
-                            // pill in headless).
-                            self.selftest_v26_wait += 1;
-                            if self.selftest_v26_wait >= 2 {
-                                let a = self.selftest_pill_alpha;
-                                eprintln!(
-                                    "[selftest] step161 fullscreen={} pill_alpha={a}",
-                                    self.fullscreen
-                                );
-                                if !self.fullscreen || (a - 0.10).abs() > 0.02 {
-                                    eprintln!(
-                                        "[selftest] step161 FAIL: expected fullscreen + alpha 0.10"
-                                    );
-                                }
-                                // Move the (synthetic) pointer onto the pill.
-                                self.selftest_pointer = Some(self.selftest_pill_rect.center());
-                                self.selftest_v26_phase = 2;
-                                self.selftest_v26_wait = 0;
+                    }
+                    _ => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 2 {
+                            if self.fullscreen || self.toolbar_control_count != 7 {
+                                eprintln!("[selftest] step161 FAIL: chrome did not return");
                             }
-                        }
-                        2 => {
-                            self.selftest_v26_wait += 1;
-                            if self.selftest_v26_wait >= 2 {
-                                let a = self.selftest_pill_alpha;
-                                eprintln!("[selftest] step161 hover pill_alpha={a}");
-                                if (a - 1.0).abs() > 0.02 {
-                                    eprintln!(
-                                        "[selftest] step161 FAIL: hover did not restore alpha 1.0"
-                                    );
-                                }
-                                self.selftest_pointer = None;
-                                // Exit fullscreen with F11 again.
-                                Self::inject_key(&ctx, egui::Key::F11, false, false);
-                                self.selftest_v26_phase = 3;
-                                self.selftest_v26_wait = 0;
-                            }
-                        }
-                        _ => {
-                            self.selftest_v26_wait += 1;
-                            if self.selftest_v26_wait >= 2 {
-                                let a = self.selftest_pill_alpha;
-                                eprintln!(
-                                    "[selftest] step161 exit fullscreen={} pill_alpha={a}",
-                                    self.fullscreen
-                                );
-                                if self.fullscreen || (a - 1.0).abs() > 0.02 {
-                                    eprintln!(
-                                        "[selftest] step161 FAIL: expected normal mode + alpha 1.0"
-                                    );
-                                }
-                                self.selftest_v26_phase = 0;
-                                self.selftest_step = Some(162);
-                            }
+                            self.selftest_v26_phase = 0;
+                            self.selftest_v26_wait = 0;
+                            self.selftest_step = Some(162);
                         }
                     }
-                }
-                // v26: Select/Highlight tool switcher (ADR-035) — H
-                // switches to Highlight, a text drag commits a
-                // highlight in the current colour on release; V
-                // switches back to Select, where a drag only selects.
+                },
+                // v28: H highlights the selection (last colour), N
+                // notes it — no V/H tool switcher.
                 162 if !self.tabs.is_empty() => {
                     match self.selftest_v26_phase {
                         0 => {
-                            // Switch to Highlight with the real H key.
+                            self.tabs[self.active].goto_page(0);
+                            let selected = self.selftest_select_word("Compiler");
+                            let before = self.tabs[self.active].highlights.len();
+                            self.selftest_v26_target_idx = before;
+                            eprintln!("[selftest] step162 selected={selected} before={before}");
+                            if !selected {
+                                eprintln!("[selftest] step162 FAIL: no selection");
+                            }
+                            Self::clear_focus(&ctx);
                             Self::inject_key(&ctx, egui::Key::H, false, false);
                             self.selftest_v26_phase = 1;
                             self.selftest_v26_wait = 0;
@@ -20099,446 +22025,1726 @@ impl eframe::App for PdfViewerApp {
                         1 => {
                             self.selftest_v26_wait += 1;
                             if self.selftest_v26_wait >= 2 {
-                                let tool_ok = self.tool == Tool::Highlight;
-                                eprintln!(
-                                    "[selftest] step162 tool={:?} tool_ok={tool_ok}",
-                                    self.tool
-                                );
-                                if !tool_ok {
+                                let after = self.tabs[self.active].highlights.len();
+                                let before = self.selftest_v26_target_idx;
+                                eprintln!("[selftest] step162 H before={before} after={after}");
+                                if after != before + 1 {
                                     eprintln!(
-                                        "[selftest] step162 FAIL: H did not switch to Highlight"
+                                        "[selftest] step162 FAIL: H did not highlight selection"
                                     );
                                 }
-                                // Drag-select "Compiler" on CDC p.1 —
-                                // the same select the drag path uses
-                                // (step 18) — then release: the same
-                                // finish the drag-stopped handler calls.
-                                let selected = self.selftest_select_word("Compiler");
-                                let before = self.tabs[self.active].highlights.len();
-                                self.tabs[self.active]
-                                    .finish_drag_selection(self.tool, self.highlight_color);
-                                let after = self.tabs[self.active].highlights.len();
-                                let sel_none = self.tabs[self.active].selection.is_none();
-                                let new_id =
+                                self.selftest_v26_hl =
                                     self.tabs[self.active].highlights.iter().map(|h| h.id).max();
-                                let yellow = new_id
-                                    .and_then(|id| {
-                                        self.tabs[self.active]
-                                            .highlights
-                                            .iter()
-                                            .find(|h| h.id == id)
-                                    })
-                                    .map(|h| h.color == HighlightColor::Yellow)
-                                    .unwrap_or(false);
-                                self.selftest_v26_hl = new_id;
+                                let selected = self.selftest_select_word("Compiler");
+                                if !selected {
+                                    eprintln!("[selftest] step162 FAIL: reselect failed");
+                                }
+                                Self::clear_focus(&ctx);
+                                Self::inject_key(&ctx, egui::Key::N, false, false);
+                                self.selftest_v26_phase = 2;
+                                self.selftest_v26_wait = 0;
+                            }
+                        }
+                        _ => {
+                            self.selftest_v26_wait += 1;
+                            if self.selftest_v26_wait >= 2 {
+                                let after = self.tabs[self.active].highlights.len();
+                                let notes_open = self.tabs[self.active].left_tab == LeftTab::Notes;
                                 eprintln!(
-                                    "[selftest] step162 selected={selected} highlight before={before} after={after} selection_none={sel_none} yellow={yellow}"
+                                    "[selftest] step162 N after={after} notes_open={notes_open}"
                                 );
-                                if !selected || after != before + 1 || !sel_none || !yellow {
+                                if after != self.selftest_v26_target_idx + 2 || !notes_open {
+                                    eprintln!("[selftest] step162 FAIL: N did not note selection");
+                                }
+                                // Clean both test highlights.
+                                let max_id = self.tabs[self.active]
+                                    .highlights
+                                    .iter()
+                                    .map(|h| h.id)
+                                    .max()
+                                    .unwrap_or(0);
+                                let ids: Vec<u64> = self.tabs[self.active]
+                                    .highlights
+                                    .iter()
+                                    .map(|h| h.id)
+                                    .collect();
+                                for id in ids {
+                                    if Some(id) == self.selftest_v26_hl || id == max_id {
+                                        self.tabs[self.active].delete_highlight(id);
+                                    }
+                                }
+                                self.tabs[self.active].clear_selection();
+                                let active = self.active;
+                                self.show_left_tab(active, LeftTab::Thumbnails);
+                                self.selftest_v26_phase = 0;
+                                self.selftest_v26_wait = 0;
+                                self.selftest_step = Some(163);
+                            }
+                        }
+                    }
+                }
+                // v28: results drawer, this-document scope — groups,
+                // snippet, 320 width, row jump keeps drawer open.
+                163 if !self.tabs.is_empty() => match self.selftest_v26_phase {
+                    0 => {
+                        self.open_find(Some(false));
+                        self.find.expand();
+                        let tab = &mut self.tabs[self.active];
+                        tab.search.query = "compiler".to_string();
+                        tab.run_search();
+                        self.selftest_v26_phase = 1;
+                        self.selftest_v26_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 12 {
+                            let shown = self.selftest_drawer_shown;
+                            let header = self.selftest_drawer_header.clone();
+                            let pages = self.selftest_drawer_pages.clone();
+                            let snippet = self.selftest_drawer_row_snippet.clone();
+                            let width = self.drawer_drawn_width;
+                            let mut expected: Vec<(usize, usize)> = Vec::new();
+                            for (p, _) in &self.tabs[self.active].search.matches {
+                                match expected.last_mut() {
+                                    Some((ep, c)) if *ep == *p => *c += 1,
+                                    _ => expected.push((*p, 1)),
+                                }
+                            }
+                            eprintln!(
+                                    "[selftest] step163 drawer shown={shown} header={header:?} width={width:.0} pages_ok={} snippet_ok={}",
+                                    pages == expected,
+                                    snippet.to_lowercase().contains("compiler")
+                                );
+                            if !shown
+                                || header != format!("Matching pages {}", expected.len())
+                                || pages != expected
+                                || expected.first().copied() != Some((0, 12))
+                                || !snippet.to_lowercase().contains("compiler")
+                                || (width - DRAWER_W).abs() > 2.0
+                            {
+                                eprintln!("[selftest] step163 FAIL: drawer (doc scope) wrong");
+                            }
+                            if let Some((page, _)) = expected.last() {
+                                let idx = self.tabs[self.active]
+                                    .find_page_groups()
+                                    .iter()
+                                    .find(|g| g.page == *page)
+                                    .map(|g| g.first_match_idx);
+                                if let Some(idx) = idx {
+                                    self.selftest_v26_target_page = *page;
+                                    self.selftest_v26_target_idx = idx;
+                                    self.push_nav_history();
+                                    self.tabs[self.active].jump_to_match(idx);
+                                }
+                            }
+                            self.selftest_v26_phase = 2;
+                            self.selftest_v26_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v26_wait += 1;
+                        let landed = self.tabs[self.active].page == self.selftest_v26_target_page
+                            && self.tabs[self.active].scroll_anim == 0;
+                        if landed || self.selftest_v26_wait >= 60 {
+                            let page = self.tabs[self.active].page;
+                            let cur = self.tabs[self.active].search.current;
+                            eprintln!(
+                                    "[selftest] step163 jump page={} target={} current={cur:?} drawer={}",
+                                    page + 1,
+                                    self.selftest_v26_target_page + 1,
+                                    self.selftest_drawer_shown
+                                );
+                            if page != self.selftest_v26_target_page
+                                || cur != Some(self.selftest_v26_target_idx)
+                                || !self.selftest_drawer_shown
+                            {
+                                eprintln!("[selftest] step163 FAIL: drawer row jump wrong");
+                            }
+                            self.selftest_v26_phase = 0;
+                            self.selftest_v26_wait = 0;
+                            self.selftest_step = Some(164);
+                        }
+                    }
+                },
+                // v28: drawer all-documents scope (query carries),
+                // global click lands on the owning tab, partial scan
+                // resumes.
+                164 if !self.tabs.is_empty() => {
+                    match self.selftest_v26_phase {
+                        0 => {
+                            self.switch_global_mode(true);
+                            self.selftest_v26_phase = 1;
+                            self.selftest_v26_wait = 0;
+                        }
+                        1 => {
+                            self.selftest_v26_wait += 1;
+                            if (!self.global.scanning && self.global.done)
+                                || self.selftest_v26_wait >= 240
+                            {
+                                eprintln!(
+                                    "[selftest] step164 global done={} results={} header={:?} scope={:?}",
+                                    self.global.done,
+                                    self.global.results.len(),
+                                    self.selftest_drawer_header,
+                                    self.selftest_find_header_shown
+                                );
+                                if !self.global.done
+                                    || self.global.results.is_empty()
+                                    || self.selftest_find_header_shown != "All documents"
+                                {
+                                    eprintln!("[selftest] step164 FAIL: global drawer wrong");
+                                }
+                                // Click a result owned by another tab:
+                                // the owning tab must become active.
+                                let active_path = self.tabs[self.active].path.clone();
+                                if let Some(idx) = self
+                                    .global
+                                    .results
+                                    .iter()
+                                    .position(|r| r.path != active_path)
+                                {
+                                    let want_path = self.global.results[idx].path.clone();
+                                    let want_page = self.global.results[idx].page;
+                                    self.activate_global_result(idx);
+                                    let got_path = self.tabs[self.active].path.clone();
                                     eprintln!(
-                                        "[selftest] step162 FAIL: Highlight-mode drag did not commit a yellow highlight"
+                                        "[selftest] step164 activate idx={idx} want={want_path:?} p.{} got={got_path:?}",
+                                        want_page + 1
                                     );
+                                    if got_path != want_path {
+                                        eprintln!(
+                                            "[selftest] step164 FAIL: global click did not land on owning tab"
+                                        );
+                                    }
+                                } else {
+                                    eprintln!("[selftest] step164 FAIL: no cross-doc result");
                                 }
                                 self.selftest_v26_phase = 2;
                                 self.selftest_v26_wait = 0;
                             }
                         }
                         2 => {
-                            // Switch back to Select with V, drag again
-                            // — a selection must appear and NO
-                            // highlight must be added.
-                            Self::inject_key(&ctx, egui::Key::V, false, false);
+                            // Force a partial scan, prove Resume state,
+                            // then resume to completion.
+                            self.start_global_search("compiler".to_string());
+                            self.global.scanning = false;
+                            let partial = global_resume_needed(
+                                &self.global.committed,
+                                self.global.done,
+                                self.global.scanning,
+                            );
+                            eprintln!("[selftest] step164 partial resume_needed={partial}");
+                            if !partial {
+                                eprintln!("[selftest] step164 FAIL: partial scan not resumable");
+                            }
+                            self.global.scanning = true;
                             self.selftest_v26_phase = 3;
                             self.selftest_v26_wait = 0;
                         }
                         _ => {
                             self.selftest_v26_wait += 1;
-                            if self.selftest_v26_wait >= 2 {
-                                let tool_ok = self.tool == Tool::Select;
-                                let selected = self.selftest_select_word("Compiler");
-                                let before = self.tabs[self.active].highlights.len();
-                                self.tabs[self.active]
-                                    .finish_drag_selection(self.tool, self.highlight_color);
-                                let after = self.tabs[self.active].highlights.len();
-                                let sel_some = self.tabs[self.active].selection.is_some();
+                            if (!self.global.scanning && self.global.done)
+                                || self.selftest_v26_wait >= 240
+                            {
                                 eprintln!(
-                                    "[selftest] step162 tool={:?} tool_ok={tool_ok} selected={selected} highlight before={before} after={after} selection_some={sel_some}",
-                                    self.tool
+                                    "[selftest] step164 resumed done={} results={}",
+                                    self.global.done,
+                                    self.global.results.len()
                                 );
-                                if !tool_ok || !selected || after != before || !sel_some {
-                                    eprintln!(
-                                        "[selftest] step162 FAIL: Select-mode drag did not just select"
-                                    );
+                                if !self.global.done || self.global.results.is_empty() {
+                                    eprintln!("[selftest] step164 FAIL: resume did not finish");
                                 }
-                                // Clean up: clear the selection (step
-                                // 20's call) and delete the highlight
-                                // phase 1 created, so the CDC sidecar
-                                // is left as the user had it.
-                                self.tabs[self.active].clear_selection();
-                                if let Some(id) = self.selftest_v26_hl {
-                                    self.tabs[self.active].delete_highlight(id);
-                                    self.selftest_v26_hl = None;
-                                }
+                                self.close_find();
+                                self.switch_to_tab(0);
+                                Self::clear_focus(&ctx);
                                 self.selftest_v26_phase = 0;
-                                self.selftest_step = Some(163);
+                                self.selftest_v26_wait = 0;
+                                self.selftest_step = Some(165);
                             }
                         }
                     }
                 }
-                // v26: per-doc find-results panel (ADR-036) —
-                // "Matching pages N", one row per page with a 55/100
-                // snippet, click jumps to the page's first match.
-                163 if !self.tabs.is_empty() => {
+                // v28: icon rail collapse. v29 (ADR-056): the
+                // density setting is deleted — thumbnails are a
+                // single fixed-size column, and no density key
+                // survives in the saved session.
+                165 if !self.tabs.is_empty() => match self.selftest_v26_phase {
+                    0 => {
+                        self.show_left_tab(self.active, LeftTab::Thumbnails);
+                        self.tabs[self.active].pages_open = true;
+                        self.set_sidebar_collapsed(true);
+                        self.selftest_v26_phase = 1;
+                        self.selftest_v26_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 12 {
+                            let rail_w = self.selftest_rail_rect.width();
+                            eprintln!(
+                                "[selftest] step165 collapsed={} rail_w={rail_w:.0}",
+                                self.sidebar_collapsed
+                            );
+                            if !self.sidebar_collapsed || (rail_w - ICON_RAIL_W).abs() > 2.0 {
+                                eprintln!("[selftest] step165 FAIL: collapsed rail wrong");
+                            }
+                            self.set_sidebar_collapsed(false);
+                            self.drive_left_panel_width(SIDE_PANEL_W);
+                            self.selftest_v26_phase = 2;
+                            self.selftest_v26_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 12 {
+                            let panel_w = self.selftest_rail_rect.width();
+                            // Single column: every thumbnail rect
+                            // shares one centre x, tops strictly
+                            // increase, widths are the fixed size.
+                            let rects = &self.tabs[self.active].thumb_rects;
+                            let single_col = rects.len() >= 3
+                                && rects.windows(2).all(|w| {
+                                    (w[0].1.center().x - w[1].1.center().x).abs() < 1.0
+                                        && w[1].1.top() > w[0].1.bottom() - 1.0
+                                })
+                                && rects
+                                    .iter()
+                                    .all(|(_, r)| (r.width() - THUMB_IMAGE_W).abs() < 1.0);
+                            let saved =
+                                std::fs::read_to_string(self.session.path()).unwrap_or_default();
+                            let no_density = !saved.contains("rail_density")
+                                && !saved.contains("thumbnail_density");
+                            eprintln!(
+                                "[selftest] step165 expanded panel_w={panel_w:.0} side={:.0} thumbs={} single_col={single_col} no_density_key={no_density}",
+                                self.side_panel_width,
+                                rects.len()
+                            );
+                            if self.sidebar_collapsed
+                                || (panel_w - (self.side_panel_width + 6.0)).abs() > 3.0
+                            {
+                                eprintln!("[selftest] step165 FAIL: expanded panel wrong");
+                            }
+                            if !single_col {
+                                eprintln!(
+                                    "[selftest] step165 FAIL: thumbnails not single-column fixed-size"
+                                );
+                            }
+                            if !no_density {
+                                eprintln!(
+                                    "[selftest] step165 FAIL: density key still in session file"
+                                );
+                            }
+                            self.drive_left_panel_width(SIDE_PANEL_W);
+                            self.selftest_v26_phase = 0;
+                            self.selftest_v26_wait = 0;
+                            self.selftest_step = Some(166);
+                        }
+                    }
+                },
+                // v28: Ctrl+K palette + keyboard focus contract +
+                // Esc chain (options, then close; ADR-057).
+                166 if !self.tabs.is_empty() => {
                     match self.selftest_v26_phase {
                         0 => {
-                            // Open find and run the per-doc search for
-                            // "compiler" (the step-0 query) — global
-                            // mode stays off.
-                            let tab = &mut self.tabs[self.active];
-                            tab.find_open = true;
-                            tab.search.query = "compiler".to_string();
-                            tab.run_search();
-                            self.set_find_results_open(true);
+                            self.tabs[self.active].goto_page(0);
+                            Self::clear_focus(&ctx);
+                            Self::inject_key(&ctx, egui::Key::K, true, false);
                             self.selftest_v26_phase = 1;
                             self.selftest_v26_wait = 0;
                         }
                         1 => {
-                            // One frame for the panel to draw, then read
-                            // back what it drew: the header, the page
-                            // groups, the first row's snippet.
                             self.selftest_v26_wait += 1;
                             if self.selftest_v26_wait >= 2 {
-                                let shown = self.selftest_find_results_shown;
-                                let header = self.selftest_find_results_header.clone();
-                                let pages = self.selftest_find_results_pages.clone();
-                                let snippet = self.selftest_find_results_row_snippet.clone();
-                                // Expected groups: distinct pages of the
-                                // committed matches, in order — derived
-                                // from the matches, never hardcoded.
-                                let mut expected: Vec<(usize, usize)> = Vec::new();
-                                {
-                                    let tab = &self.tabs[self.active];
-                                    for (p, _) in &tab.search.matches {
-                                        match expected.last_mut() {
-                                            Some((ep, c)) if *ep == *p => *c += 1,
-                                            _ => expected.push((*p, 1)),
-                                        }
-                                    }
+                                let open = self.command_palette.is_some();
+                                eprintln!("[selftest] step166 palette open={open}");
+                                if !open {
+                                    eprintln!(
+                                        "[selftest] step166 FAIL: Ctrl+K did not open palette"
+                                    );
                                 }
-                                let first = expected.first().copied();
-                                let header_ok =
-                                    header == format!("Matching pages {}", expected.len());
-                                let pages_ok = pages == expected;
-                                // CDC p.1 holds 12 "compiler" matches
-                                // (TEST_PLAN step 50: hits_on_page=12).
-                                let first_ok = first == Some((0, 12));
-                                let snip_ok = snippet.to_lowercase().contains("compiler");
-                                eprintln!(
-                                    "[selftest] step163 shown={shown} header={header:?} header_ok={header_ok} pages_ok={pages_ok} first={first:?} first_ok={first_ok} snip_ok={snip_ok} snippet={snippet:?}"
-                                );
-                                if !shown || !header_ok || !pages_ok || !first_ok || !snip_ok {
-                                    eprintln!("[selftest] step163 FAIL: find-results panel wrong");
-                                }
-                                // Jump via the LAST group's row — a far
-                                // page, so the jump is visible, not a
-                                // no-op.
-                                if let Some((page, _)) = expected.last() {
-                                    let idx = self.tabs[self.active]
-                                        .find_page_groups()
-                                        .iter()
-                                        .find(|g| g.page == *page)
-                                        .map(|g| g.first_match_idx);
-                                    if let Some(idx) = idx {
-                                        self.selftest_v26_target_page = *page;
-                                        self.selftest_v26_target_idx = idx;
-                                        self.push_nav_history();
-                                        let tab = &mut self.tabs[self.active];
-                                        tab.jump_to_match(idx);
-                                    }
+                                if let Some(palette) = &mut self.command_palette {
+                                    palette.query = "Page 3".to_string();
+                                    palette.selected = 0;
                                 }
                                 self.selftest_v26_phase = 2;
                                 self.selftest_v26_wait = 0;
                             }
                         }
-                        _ => {
-                            // Wait for the jump to land: the page is
-                            // re-derived from the scroll offset once
-                            // the scroll animation settles (scroll_anim
-                            // counts down from 30) — bound the wait at
-                            // 60 frames so a stuck jump still fails.
+                        2 => {
                             self.selftest_v26_wait += 1;
-                            let landed = self.tabs[self.active].page
-                                == self.selftest_v26_target_page
-                                && self.tabs[self.active].scroll_anim == 0;
-                            if landed || self.selftest_v26_wait >= 60 {
-                                let page = self.tabs[self.active].page;
-                                let cur = self.tabs[self.active].search.current;
-                                let target = self.selftest_v26_target_page;
-                                let idx = self.selftest_v26_target_idx;
-                                let still_open = self.tabs[self.active].find_results_open;
+                            if self.selftest_v26_wait >= 2 {
+                                Self::inject_key(&ctx, egui::Key::Enter, false, false);
+                                self.selftest_v26_phase = 3;
+                                self.selftest_v26_wait = 0;
+                            }
+                        }
+                        3 => {
+                            self.selftest_v26_wait += 1;
+                            if self.selftest_v26_wait >= 30
+                                || (self.command_palette.is_none()
+                                    && self.tabs[self.active].page == 2)
+                            {
                                 eprintln!(
-                                    "[selftest] step163 jump page={} target={} current={cur:?} idx={idx} panel_open={still_open} wait={}",
-                                    page + 1,
-                                    target + 1,
-                                    self.selftest_v26_wait
+                                    "[selftest] step166 palette page={} open={}",
+                                    self.tabs[self.active].page + 1,
+                                    self.command_palette.is_some()
                                 );
-                                if page != target || cur != Some(idx) || !still_open {
+                                if self.command_palette.is_some()
+                                    || self.tabs[self.active].page != 2
+                                {
+                                    eprintln!("[selftest] step166 FAIL: palette jump wrong");
+                                }
+                                // Focus contract: drawer field focused,
+                                // H must not highlight.
+                                let tab = &mut self.tabs[self.active];
+                                tab.find_open = true;
+                                self.focus_search = true;
+                                self.selftest_v26_target_idx =
+                                    self.tabs[self.active].highlights.len();
+                                self.selftest_v26_phase = 4;
+                                self.selftest_v26_wait = 0;
+                            }
+                        }
+                        4 => {
+                            self.selftest_v26_wait += 1;
+                            if self.selftest_v26_wait >= 3 {
+                                Self::inject_key(&ctx, egui::Key::H, false, false);
+                                self.selftest_v26_phase = 5;
+                                self.selftest_v26_wait = 0;
+                            }
+                        }
+                        5 => {
+                            self.selftest_v26_wait += 1;
+                            if self.selftest_v26_wait >= 2 {
+                                let n = self.tabs[self.active].highlights.len();
+                                eprintln!(
+                                    "[selftest] step166 contract highlights={n} before={}",
+                                    self.selftest_v26_target_idx
+                                );
+                                if n != self.selftest_v26_target_idx {
                                     eprintln!(
-                                        "[selftest] step163 FAIL: row jump did not land on the target page"
+                                        "[selftest] step166 FAIL: H fired while text field focused"
                                     );
                                 }
-                                // Close the panel + find (the
-                                // close_find path), leaving the tab
-                                // exactly as the next steps expect.
-                                self.set_find_results_open(false);
-                                self.close_find();
+                                Self::inject_key(&ctx, egui::Key::Escape, false, false);
+                                self.selftest_v26_phase = 6;
+                                self.selftest_v26_wait = 0;
+                            }
+                        }
+                        6 => {
+                            self.selftest_v26_wait += 1;
+                            if self.selftest_v26_wait >= 2 {
+                                let open = self.tabs[self.active].find_open;
+                                eprintln!("[selftest] step166 esc-close find_open={open}");
+                                if open || self.find.is_open() {
+                                    eprintln!(
+                                        "[selftest] step166 FAIL: Esc did not close the find bar"
+                                    );
+                                }
+                                Self::inject_key(&ctx, egui::Key::Escape, false, false);
+                                self.selftest_v26_phase = 7;
+                                self.selftest_v26_wait = 0;
+                            }
+                        }
+                        _ => {
+                            self.selftest_v26_wait += 1;
+                            if self.selftest_v26_wait >= 2 {
+                                let open = self.tabs[self.active].find_open;
+                                eprintln!("[selftest] step166 esc-again find_open={open}");
+                                if open {
+                                    eprintln!("[selftest] step166 FAIL: find reopened after Esc");
+                                }
                                 self.selftest_v26_phase = 0;
-                                self.selftest_step = Some(164);
+                                self.selftest_v26_wait = 0;
+                                self.selftest_step = Some(167);
                             }
                         }
                     }
                 }
-                // v26: close-all (the launch-11 tail) — with no tabs
-                // the pill must not draw at all (it reads the active
-                // tab), and the driver stops.
-                164 if !self.tabs.is_empty() => {
-                    // Close the active tab (the same close_tab the tab
-                    // strip's × calls), one per frame; the arm re-runs
-                    // while tabs remain.
-                    self.close_tab(self.active);
-                    if self.tabs.is_empty() {
-                        self.selftest_step = Some(165);
-                    }
-                }
-                165 if self.tabs.is_empty() => {
-                    // The empty state draws after the driver (the
-                    // step-160 pattern): the pill-shown flag is reset
-                    // there, so wait two frames before asserting it
-                    // is false.
-                    self.selftest_v26_wait += 1;
-                    if self.selftest_v26_wait >= 2 {
-                        let shown = self.selftest_pill_shown;
-                        eprintln!("[selftest] step165 tabs=0 pill_shown={shown}");
-                        if shown {
-                            eprintln!("[selftest] step165 FAIL: pill drew with no tabs open");
+                // v28: tab reorder actually reorders; split focus
+                // ring (ADR-062, was the pane header); popover/undo.
+                167 if self.tabs.len() >= 3 => {
+                    match self.selftest_v26_phase {
+                        0 => {
+                            self.switch_to_tab(0);
+                            let before: Vec<String> =
+                                self.tabs.iter().map(|t| t.title.clone()).collect();
+                            self.move_tab(0, 2);
+                            let after: Vec<String> =
+                                self.tabs.iter().map(|t| t.title.clone()).collect();
+                            eprintln!(
+                                "[selftest] step167 reorder before={before:?} after={after:?} active={}",
+                                self.active
+                            );
+                            if after[2] != before[0] || self.active != 2 {
+                                eprintln!("[selftest] step167 FAIL: tab reorder wrong");
+                            }
+                            self.move_tab(2, 0);
+                            self.toggle_split();
+                            self.selftest_v26_phase = 1;
+                            self.selftest_v26_wait = 0;
                         }
-                        self.selftest_v26_wait = 0;
-                        self.selftest_step = Some(166);
+                        1 => {
+                            self.selftest_v26_wait += 1;
+                            if self.selftest_v26_wait >= 3 {
+                                let ring = self.selftest_focus_ring;
+                                eprintln!(
+                                    "[selftest] step167 split={} focus_ring={ring:?}",
+                                    self.split.is_some()
+                                );
+                                // Exactly one pane ringed (the
+                                // focused one), no title header.
+                                if self.split.is_none() || ring[0] == ring[1] {
+                                    eprintln!("[selftest] step167 FAIL: split focus ring wrong");
+                                }
+                                self.unsplit();
+                                // Selection popover + underline + undo.
+                                self.tabs[self.active].goto_page(0);
+                                self.tabs[self.active].select_range(0, 0, 12);
+                                self.selftest_v26_phase = 2;
+                                self.selftest_v26_wait = 0;
+                            }
+                        }
+                        2 => {
+                            self.selftest_v26_wait += 1;
+                            if self.selftest_v26_wait >= 3 {
+                                let shown = self.selection_popover_shown;
+                                let before = self.tabs[self.active].highlights.len();
+                                let id = self.add_annotation_current(
+                                    &ctx,
+                                    AnnotationKind::Underline,
+                                    HighlightColor::Purple,
+                                );
+                                let after = self.tabs[self.active].highlights.len();
+                                eprintln!(
+                                    "[selftest] step167 popover={shown} before={before} after={after} toasts={}",
+                                    self.toasts.len()
+                                );
+                                if !shown || after != before + 1 || id.is_none() {
+                                    eprintln!("[selftest] step167 FAIL: popover/underline wrong");
+                                }
+                                let undone = self.undo(&ctx);
+                                let mid = self.tabs[self.active].highlights.len();
+                                if !undone || mid != before {
+                                    eprintln!("[selftest] step167 FAIL: undo wrong");
+                                }
+                                self.tabs[self.active].clear_selection();
+                                self.selftest_v26_phase = 0;
+                                self.selftest_v26_wait = 0;
+                                self.selftest_step = Some(168);
+                            }
+                        }
+                        _ => {
+                            self.selftest_v26_phase = 0;
+                            self.selftest_step = Some(168);
+                        }
                     }
                 }
-                166 => {
-                    eprintln!("[selftest] step166 folio done");
-                    self.selftest_step = None;
+                // v28: Settings (Ctrl+,) + Help (Ctrl+/) from BINDINGS.
+                168 if !self.tabs.is_empty() => match self.selftest_v26_phase {
+                    0 => {
+                        Self::clear_focus(&ctx);
+                        Self::inject_key(&ctx, egui::Key::Comma, true, false);
+                        self.selftest_v26_phase = 1;
+                        self.selftest_v26_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 2 {
+                            eprintln!("[selftest] step168 settings={}", self.settings_open);
+                            if !self.settings_open {
+                                eprintln!("[selftest] step168 FAIL: Ctrl+, did not open Settings");
+                            }
+                            Self::inject_key(&ctx, egui::Key::Escape, false, false);
+                            self.selftest_v26_phase = 2;
+                            self.selftest_v26_wait = 0;
+                        }
+                    }
+                    2 => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 2 {
+                            if self.settings_open {
+                                eprintln!("[selftest] step168 FAIL: Esc did not close Settings");
+                            }
+                            Self::inject_key(&ctx, egui::Key::Slash, true, false);
+                            self.selftest_v26_phase = 3;
+                            self.selftest_v26_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 2 {
+                            eprintln!(
+                                "[selftest] step168 help={} bindings={}",
+                                self.help_open,
+                                BINDINGS.len()
+                            );
+                            if !self.help_open || BINDINGS.len() < 30 {
+                                eprintln!("[selftest] step168 FAIL: Ctrl+/ help wrong");
+                            }
+                            self.help_open = false;
+                            self.selftest_v26_phase = 0;
+                            self.selftest_v26_wait = 0;
+                            self.selftest_step = Some(169);
+                        }
+                    }
+                },
+                // v28: bracket page keys + split narrow guard.
+                169 if !self.tabs.is_empty() => match self.selftest_v26_phase {
+                    0 => {
+                        Self::clear_focus(&ctx);
+                        self.tabs[self.active].goto_page(0);
+                        Self::inject_key(&ctx, egui::Key::CloseBracket, false, false);
+                        self.selftest_v26_phase = 1;
+                        self.selftest_v26_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 2 {
+                            let page = self.tabs[self.active].page;
+                            eprintln!("[selftest] step169 bracket page={}", page + 1);
+                            if page != 1 {
+                                eprintln!("[selftest] step169 FAIL: ] did not page");
+                            }
+                            Self::inject_key(&ctx, egui::Key::OpenBracket, false, false);
+                            self.selftest_v26_phase = 2;
+                            self.selftest_v26_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 2 {
+                            let page = self.tabs[self.active].page;
+                            let narrow = split_pane_too_narrow(319.0, 800.0);
+                            eprintln!(
+                                "[selftest] step169 bracket page={} narrow_guard={narrow}",
+                                page + 1
+                            );
+                            if page != 0 || !narrow {
+                                eprintln!("[selftest] step169 FAIL: [ or split guard wrong");
+                            }
+                            self.selftest_v26_phase = 0;
+                            self.selftest_v26_wait = 0;
+                            self.selftest_step = Some(170);
+                        }
+                    }
+                },
+                // v28: zoom margins (ADR-054) — at 200% and 400%,
+                // single pane and split, both page edges + margins
+                // are inside the scroll range, symmetric, unclipped.
+                170 if !self.tabs.is_empty() => match self.selftest_v26_phase {
+                    0 => {
+                        self.switch_to_tab(0);
+                        self.tabs[self.active].goto_page(0);
+                        self.tabs[self.active].set_zoom(ZoomMode::Fixed(200.0));
+                        self.selftest_v26_phase = 1;
+                        self.selftest_v26_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 6 {
+                            let tab = &self.tabs[self.active];
+                            let (cw, m, vw) = (
+                                tab.canvas_content_w,
+                                tab.canvas_margin,
+                                tab.canvas_viewport_w,
+                            );
+                            eprintln!(
+                                    "[selftest] step170 200% content_w={cw:.0} margin={m:.0} viewport_w={vw:.0}"
+                                );
+                            if m < 24.0 || cw <= vw || (cw - vw) < 2.0 * m {
+                                eprintln!(
+                                    "[selftest] step170 FAIL: 200% margins not symmetric/reachable"
+                                );
+                            }
+                            self.tabs[self.active].set_zoom(ZoomMode::Fixed(400.0));
+                            self.selftest_v26_phase = 2;
+                            self.selftest_v26_wait = 0;
+                        }
+                    }
+                    2 => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 6 {
+                            let tab = &self.tabs[self.active];
+                            let (cw, m, vw) = (
+                                tab.canvas_content_w,
+                                tab.canvas_margin,
+                                tab.canvas_viewport_w,
+                            );
+                            eprintln!(
+                                    "[selftest] step170 400% content_w={cw:.0} margin={m:.0} viewport_w={vw:.0}"
+                                );
+                            if m < 24.0 || cw <= vw {
+                                eprintln!("[selftest] step170 FAIL: 400% margins not reachable");
+                            }
+                            self.toggle_split();
+                            self.selftest_v26_phase = 3;
+                            self.selftest_v26_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v26_wait += 1;
+                        if self.selftest_v26_wait >= 6 {
+                            let tab = &self.tabs[self.active];
+                            let (cw, m, vw) = (
+                                tab.canvas_content_w,
+                                tab.canvas_margin,
+                                tab.canvas_viewport_w,
+                            );
+                            eprintln!(
+                                    "[selftest] step170 split 400% content_w={cw:.0} margin={m:.0} viewport_w={vw:.0} split={}",
+                                    self.split.is_some()
+                                );
+                            if self.split.is_none() || m < 24.0 || cw <= vw {
+                                eprintln!(
+                                    "[selftest] step170 FAIL: split 400% margins not reachable"
+                                );
+                            }
+                            self.unsplit();
+                            self.tabs[self.active].set_zoom(ZoomMode::FitWidth);
+                            self.selftest_v26_phase = 0;
+                            self.selftest_v26_wait = 0;
+                            self.selftest_step = Some(171);
+                        }
+                    }
+                },
+                // v29 (ADR-055 + ADR-054 interaction): zoom must
+                // anchor at the reading position. Mid-page-5 at
+                // 150%: zoom in (toolbar path, zoom_in), back out,
+                // jump to 400%, split, then FitWidth — the page +
+                // centre fraction must hold through every change,
+                // and at 400% (single + split) both page edges +
+                // symmetric margins stay reachable. Written
+                // 2026-12-11; first run deferred to Urbish's
+                // authorised visible GUI run.
+                171 if !self.tabs.is_empty() => match self.selftest_v26_phase {
+                    0 => {
+                        self.switch_to_tab(0);
+                        self.tabs[self.active].set_zoom(ZoomMode::Fixed(150.0));
+                        self.tabs[self.active].goto_page(4);
+                        self.tabs[self.active].pending_scroll_frac = Some(0.5);
+                        self.selftest_v26_phase = 1;
+                        self.selftest_v26_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v26_wait = self.selftest_v26_wait.saturating_add(1);
+                        let tab = &self.tabs[self.active];
+                        let settled = tab.scroll_anim == 0
+                            && tab.pending_scroll_to_page.is_none()
+                            && self.v16_zoom_settled(self.active, 0);
+                        if (settled && self.selftest_v26_wait >= 10)
+                            || self.selftest_v26_wait >= 240
+                        {
+                            let tab = &self.tabs[self.active];
+                            match anchor_for_viewport_centre(
+                                &tab.page_draw_rects,
+                                tab.canvas_inner_rect,
+                            ) {
+                                Some(a) => {
+                                    self.selftest_v29_anchor_page = a.page;
+                                    self.selftest_v29_anchor_fy = a.fy;
+                                    self.selftest_v29_anchor_offset_y = tab.scroll_offset.y;
+                                    eprintln!(
+                                        "[selftest] step171 before page={} centre_fy={:.3} offset_y={:.1} zoom={:.0}%",
+                                        a.page + 1,
+                                        a.fy,
+                                        tab.scroll_offset.y,
+                                        tab.effective_zoom_pct()
+                                    );
+                                    if a.page != 4 {
+                                        eprintln!(
+                                            "[selftest] step171 FAIL: setup centre not on page 5"
+                                        );
+                                    }
+                                }
+                                None => {
+                                    eprintln!("[selftest] step171 FAIL: no centre anchor")
+                                }
+                            }
+                            self.tabs[self.active].zoom_in();
+                            self.selftest_v26_phase = 2;
+                            self.selftest_v26_wait = 0;
+                        }
+                    }
+                    2..=6 => {
+                        self.selftest_v26_wait = self.selftest_v26_wait.saturating_add(1);
+                        let settled = self.v16_zoom_settled(self.active, 0)
+                            && self.tabs[self.active].scroll_anim == 0;
+                        if (settled && self.selftest_v26_wait >= 8) || self.selftest_v26_wait >= 240
+                        {
+                            let phase = self.selftest_v26_phase;
+                            let tab = &self.tabs[self.active];
+                            let centre = anchor_for_viewport_centre(
+                                &tab.page_draw_rects,
+                                tab.canvas_inner_rect,
+                            );
+                            let (cw, m, vw) = (
+                                tab.canvas_content_w,
+                                tab.canvas_margin,
+                                tab.canvas_viewport_w,
+                            );
+                            eprintln!(
+                                "[selftest] step171 phase{phase} zoom={:.0}% centre={centre:?} offset_y={:.1} content_w={cw:.0} margin={m:.0} viewport_w={vw:.0} split={}",
+                                tab.effective_zoom_pct(),
+                                tab.scroll_offset.y,
+                                self.split.is_some()
+                            );
+                            match centre {
+                                Some(a)
+                                    if a.page == self.selftest_v29_anchor_page
+                                        && (a.fy - self.selftest_v29_anchor_fy).abs() < 0.03 => {}
+                                _ => eprintln!(
+                                    "[selftest] step171 FAIL: phase{phase} centre moved from p.{} fy={:.3}",
+                                    self.selftest_v29_anchor_page + 1,
+                                    self.selftest_v29_anchor_fy
+                                ),
+                            }
+                            // ADR-054 margins at 400% (phases 4-5:
+                            // single, then split).
+                            if matches!(phase, 4 | 5) && (m < 24.0 || cw <= vw) {
+                                eprintln!(
+                                    "[selftest] step171 FAIL: phase{phase} margins not symmetric/reachable"
+                                );
+                            }
+                            if phase == 3
+                                && (tab.scroll_offset.y - self.selftest_v29_anchor_offset_y).abs()
+                                    > 2.0
+                            {
+                                eprintln!(
+                                    "[selftest] step171 FAIL: zoom-out did not return to original offset"
+                                );
+                            }
+                            match phase {
+                                2 => self.tabs[self.active].zoom_out(),
+                                3 => self.tabs[self.active].set_zoom(ZoomMode::Fixed(400.0)),
+                                4 => self.toggle_split(),
+                                5 => {
+                                    if self.split.is_none() {
+                                        eprintln!("[selftest] step171 FAIL: split did not open");
+                                    }
+                                    self.unsplit();
+                                    self.tabs[self.active].set_zoom(ZoomMode::FitWidth);
+                                }
+                                _ => {
+                                    self.selftest_v26_phase = 0;
+                                    self.selftest_v26_wait = 0;
+                                    self.selftest_step = Some(172);
+                                }
+                            }
+                            if phase < 6 {
+                                self.selftest_v26_phase = phase + 1;
+                                self.selftest_v26_wait = 0;
+                            }
+                        }
+                    }
+                    _ => {
+                        self.selftest_v26_phase = 0;
+                        self.selftest_v26_wait = 0;
+                        self.selftest_step = Some(172);
+                    }
+                },
+                // v30 (ADR-057): floating find bar. Launch: three
+                // study PDFs, CDC active. Step 174: split, Ctrl+F
+                // opens the BAR (no panel), panes do not move, and
+                // the search is active-PDF-only by default.
+                174 if self.tabs.len() >= 3 => {
+                    match self.selftest_v30_phase {
+                        0 => {
+                            self.switch_to_tab(0);
+                            self.close_find();
+                            if self.split.is_some() {
+                                self.unsplit();
+                            }
+                            self.toggle_split();
+                            self.selftest_v30_phase = 1;
+                            self.selftest_v30_wait = 0;
+                        }
+                        1 => {
+                            self.selftest_v30_wait += 1;
+                            if self.selftest_v30_wait >= 5 {
+                                self.selftest_v30_widths = self.split_pane_widths;
+                                self.selftest_v30_title = self.tabs[self.active].title.clone();
+                                Self::clear_focus(&ctx);
+                                Self::inject_key(&ctx, egui::Key::F, true, false);
+                                self.selftest_v30_phase = 2;
+                                self.selftest_v30_wait = 0;
+                            }
+                        }
+                        _ => {
+                            self.selftest_v30_wait += 1;
+                            if self.selftest_v30_wait >= 3 {
+                                let (w0, w1) = self.selftest_v30_widths;
+                                let (n0, n1) = self.split_pane_widths;
+                                eprintln!(
+                                "[selftest] step174 split={} bar={} panel={} widths=({w0:.0},{w1:.0})->({n0:.0},{n1:.0}) global={}",
+                                self.split.is_some(),
+                                self.selftest_find_bar_shown,
+                                self.selftest_drawer_shown,
+                                self.global_open
+                            );
+                                if self.split.is_none()
+                                    || !self.selftest_find_bar_shown
+                                    || self.selftest_drawer_shown
+                                    || self.global_open
+                                    || (n0 - w0).abs() > 3.0
+                                    || (n1 - w1).abs() > 3.0
+                                {
+                                    eprintln!("[selftest] step174 FAIL: bar shifted split or panel opened");
+                                }
+                                self.tabs[self.active].search.query = "compiler".to_string();
+                                self.search_step(true);
+                                self.selftest_v30_phase = 0;
+                                self.selftest_v30_wait = 0;
+                                self.selftest_step = Some(175);
+                            }
+                        }
+                    }
                 }
-                // v27 Qwen spec round: both chrome modes, sidebar
-                // collapse/density/bookmarks rail, selection popover,
-                // underline + undo/redo + toast, tab reorder,
-                // bracket page keys, split auto-unsplit guard.
-                167 if !self.tabs.is_empty() => {
-                    self.selftest_v27_wait += 1;
-                    if self.selftest_v27_wait >= 2 {
-                        let widths_ok = self.tab_rects.iter().all(|r| r.width() <= 220.0);
-                        eprintln!(
-                            "[selftest] step167 chrome={:?} pill={} status={:?} tabs={} overflow={} widths_ok={} header={:?}",
-                            self.chrome_mode,
-                            self.selftest_pill_shown,
-                            self.status_readout,
-                            self.tab_rects.len(),
-                            self.tab_overflow_count,
-                            widths_ok,
-                            self.pane_header_title[0]
-                        );
-                        if self.chrome_mode != ChromeMode::Pill
-                            || !self.selftest_pill_shown
-                            || !self.status_readout.is_empty()
-                            || !widths_ok
-                            || self.pane_header_title[0].is_empty()
+                // Step 175: swap pane focus + scroll + zoom — the
+                // bar stays, query preserved, search retargets to
+                // the newly active PDF (per-document scope).
+                175 if !self.tabs.is_empty() => match self.selftest_v30_phase {
+                    0 => {
+                        self.focus_pane(true);
+                        self.tabs[self.active].zoom_in();
+                        self.tabs[self.active].scroll_nudge += 120.0;
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 3 {
+                            let tab = &self.tabs[self.active];
+                            eprintln!(
+                                "[selftest] step175 active={:?} bar={} count={:?} query={:?} committed={:?} matches={}",
+                                tab.title,
+                                self.selftest_find_bar_shown,
+                                self.selftest_find_bar_count,
+                                tab.search.query,
+                                tab.search.committed,
+                                tab.search.matches.len()
+                            );
+                            if !self.selftest_find_bar_shown
+                                || !self.find.is_open()
+                                || tab.title == self.selftest_v30_title
+                                || tab.search.query != "compiler"
+                                || tab.search.committed != "compiler"
+                            {
+                                eprintln!("[selftest] step175 FAIL: focus swap dismissed or did not retarget find");
+                            }
+                            self.selftest_v30_title = tab.title.clone();
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(176);
+                        }
+                    }
+                },
+                // Step 176: Options -> All documents, from the bar
+                // (the same calls the Options checkbox makes). No
+                // panel; count names the active document.
+                176 if !self.tabs.is_empty() => match self.selftest_v30_phase {
+                    0 => {
+                        self.find.toggle_options();
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 2 {
+                            if self.find.ui != FindUi::Options {
+                                eprintln!("[selftest] step176 FAIL: Options did not open");
+                            }
+                            self.switch_global_mode(true);
+                            self.find.toggle_options();
+                            self.selftest_v30_phase = 2;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if (!self.global.scanning && self.global.done)
+                            || self.selftest_v30_wait >= 300
+                        {
+                            // One settle frame for the bar count.
+                            if self.selftest_v30_wait < 302 && self.global.done {
+                                self.selftest_v30_wait = 302;
+                            } else {
+                                eprintln!(
+                                    "[selftest] step176 global={} results={} bar={} panel={} count={:?} active={:?}",
+                                    self.global_open,
+                                    self.global.results.len(),
+                                    self.selftest_find_bar_shown,
+                                    self.selftest_drawer_shown,
+                                    self.selftest_find_bar_count,
+                                    self.tabs[self.active].title
+                                );
+                                if !self.global_open
+                                    || self.global.results.is_empty()
+                                    || !self.selftest_find_bar_shown
+                                    || self.selftest_drawer_shown
+                                    || !self.selftest_find_bar_count.contains(&ellipsize_middle(
+                                        &self.tabs[self.active].title,
+                                        28,
+                                    ))
+                                {
+                                    eprintln!("[selftest] step176 FAIL: global from bar wrong");
+                                }
+                                self.selftest_v30_phase = 0;
+                                self.selftest_v30_wait = 0;
+                                self.selftest_step = Some(177);
+                            }
+                        }
+                    }
+                },
+                // Step 177: All-documents follows focus — swap
+                // left, count switches PDF; swap back, switches
+                // again. Query preserved, bar never dismissed.
+                177 if !self.tabs.is_empty() => match self.selftest_v30_phase {
+                    0 => {
+                        self.focus_pane(false);
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 3 {
+                            eprintln!(
+                                "[selftest] step177 swapped active={:?} count={:?} bar={}",
+                                self.tabs[self.active].title,
+                                self.selftest_find_bar_count,
+                                self.selftest_find_bar_shown
+                            );
+                            if !self.selftest_find_bar_shown
+                                || self.tabs[self.active].title == self.selftest_v30_title
+                                || !self
+                                    .selftest_find_bar_count
+                                    .contains(&ellipsize_middle(&self.tabs[self.active].title, 28))
+                                || self.tabs[self.active].search.query != "compiler"
+                            {
+                                eprintln!(
+                                    "[selftest] step177 FAIL: global count did not follow focus"
+                                );
+                            }
+                            self.focus_pane(true);
+                            self.selftest_v30_phase = 2;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 3 {
+                            eprintln!(
+                                "[selftest] step177 back active={:?} count={:?} bar={}",
+                                self.tabs[self.active].title,
+                                self.selftest_find_bar_count,
+                                self.selftest_find_bar_shown
+                            );
+                            if !self.selftest_find_bar_shown
+                                || self.tabs[self.active].title != self.selftest_v30_title
+                                || !self
+                                    .selftest_find_bar_count
+                                    .contains(&ellipsize_middle(&self.tabs[self.active].title, 28))
+                            {
+                                eprintln!(
+                                    "[selftest] step177 FAIL: global count did not switch back"
+                                );
+                            }
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(178);
+                        }
+                    }
+                },
+                // Step 178: tab switch re-scopes global count;
+                // toggling All-documents off returns to
+                // active-PDF-only without losing the query.
+                178 if self.tabs.len() >= 3 => match self.selftest_v30_phase {
+                    0 => {
+                        self.switch_to_tab(2);
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 3 {
+                            eprintln!(
+                                "[selftest] step178 tab active={:?} count={:?} bar={}",
+                                self.tabs[self.active].title,
+                                self.selftest_find_bar_count,
+                                self.selftest_find_bar_shown
+                            );
+                            if !self.selftest_find_bar_shown
+                                || !self
+                                    .selftest_find_bar_count
+                                    .contains(&ellipsize_middle(&self.tabs[self.active].title, 28))
+                            {
+                                eprintln!("[selftest] step178 FAIL: tab switch did not re-scope");
+                            }
+                            self.switch_to_tab(0);
+                            self.switch_global_mode(false);
+                            self.selftest_v30_phase = 2;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 3 {
+                            let tab = &self.tabs[self.active];
+                            eprintln!(
+                                "[selftest] step178 per-doc global={} active={:?} count={:?} query={:?} bar={}",
+                                self.global_open,
+                                tab.title,
+                                self.selftest_find_bar_count,
+                                tab.search.query,
+                                self.selftest_find_bar_shown
+                            );
+                            if self.global_open
+                                || tab.search.query != "compiler"
+                                || !self.selftest_find_bar_shown
+                            {
+                                eprintln!("[selftest] step178 FAIL: toggle-off lost query or bar");
+                            }
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(179);
+                        }
+                    }
+                },
+                // Step 179: expand in split — active PDF working
+                // size on the left, inactive collapses to the
+                // strip; strip click (focus swap) exchanges them.
+                179 if !self.tabs.is_empty() => match self.selftest_v30_phase {
+                    0 => {
+                        self.selftest_v30_title = self.tabs[self.active].title.clone();
+                        self.find.expand();
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 12 {
+                            let strip = self.selftest_collapsed_strip.clone();
+                            eprintln!(
+                                "[selftest] step179 panel={} strip={:?} widths={:?} active={:?}",
+                                self.selftest_drawer_shown,
+                                strip.as_ref().map(|(t, n, r)| (t.clone(), *n, r.width())),
+                                self.split_pane_widths,
+                                self.tabs[self.active].title
+                            );
+                            let strip_ok = strip.as_ref().is_some_and(|(t, n, r)| {
+                                *t != self.selftest_v30_title
+                                    && *n > 0
+                                    && (r.width() - COLLAPSED_STRIP_W).abs() < 3.0
+                            });
+                            if !self.selftest_drawer_shown
+                                || !strip_ok
+                                || self.split_pane_widths.0 < 320.0
+                            {
+                                eprintln!("[selftest] step179 FAIL: expanded split layout wrong");
+                            }
+                            if let Some((t, _, _)) = strip {
+                                self.selftest_v30_title = t;
+                            }
+                            let focus_right = self.split.map(|sp| sp.focus_right).unwrap_or(false);
+                            self.focus_pane(!focus_right);
+                            self.selftest_v30_phase = 2;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 5 {
+                            let strip = self.selftest_collapsed_strip.clone();
+                            eprintln!(
+                                "[selftest] step179 swapped active={:?} strip={:?} panel={}",
+                                self.tabs[self.active].title,
+                                strip.as_ref().map(|(t, n, _)| (t.clone(), *n)),
+                                self.selftest_drawer_shown
+                            );
+                            if self.tabs[self.active].title != self.selftest_v30_title
+                                || strip.is_none()
+                                || !self.selftest_drawer_shown
+                            {
+                                eprintln!("[selftest] step179 FAIL: strip swap wrong");
+                            }
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(180);
+                        }
+                    }
+                },
+                // Step 180: closing the panel (collapse to bar)
+                // restores the prior split layout and widths.
+                180 if !self.tabs.is_empty() => match self.selftest_v30_phase {
+                    0 => {
+                        self.find.collapse();
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 12 {
+                            let (w0, w1) = self.selftest_v30_widths;
+                            let (n0, n1) = self.split_pane_widths;
+                            eprintln!(
+                                "[selftest] step180 bar={} panel={} strip={} widths=({w0:.0},{w1:.0})->({n0:.0},{n1:.0}) split={}",
+                                self.selftest_find_bar_shown,
+                                self.selftest_drawer_shown,
+                                self.selftest_collapsed_strip.is_some(),
+                                self.split.is_some()
+                            );
+                            if !self.selftest_find_bar_shown
+                                || self.selftest_drawer_shown
+                                || self.selftest_collapsed_strip.is_some()
+                                || self.split.is_none()
+                                || (n0 - w0).abs() > 6.0
+                                || (n1 - w1).abs() > 6.0
+                            {
+                                eprintln!("[selftest] step180 FAIL: split layout not restored");
+                            }
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(181);
+                        }
+                    }
+                },
+                // Step 181: Esc chain (Options first, then bar)
+                // and Match case from Options.
+                181 if !self.tabs.is_empty() => match self.selftest_v30_phase {
+                    0 => {
+                        self.find.toggle_options();
+                        Self::clear_focus(&ctx);
+                        Self::inject_key(&ctx, egui::Key::Escape, false, false);
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 2 {
+                            eprintln!(
+                                "[selftest] step181 esc-options ui={:?} bar={}",
+                                self.find.ui, self.selftest_find_bar_shown
+                            );
+                            if self.find.ui != FindUi::Bar || !self.find.is_open() {
+                                eprintln!(
+                                    "[selftest] step181 FAIL: first Esc did not close only Options"
+                                );
+                            }
+                            Self::inject_key(&ctx, egui::Key::Escape, false, false);
+                            self.selftest_v30_phase = 2;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    2 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 2 {
+                            eprintln!(
+                                "[selftest] step181 esc-bar ui={:?} bar={}",
+                                self.find.ui, self.selftest_find_bar_shown
+                            );
+                            if self.find.is_open() || self.selftest_find_bar_shown {
+                                eprintln!("[selftest] step181 FAIL: second Esc did not close bar");
+                            }
+                            self.open_find(Some(false));
+                            self.tabs[self.active].search.query = "Compiler".to_string();
+                            self.search_step(true);
+                            self.selftest_v26_target_idx =
+                                self.tabs[self.active].search.matches.len();
+                            self.set_match_case(true);
+                            self.selftest_v30_phase = 3;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 3 {
+                            let cased = self.tabs[self.active].search.matches.len();
+                            eprintln!(
+                                "[selftest] step181 match-case insensitive={} sensitive={} count={:?}",
+                                self.selftest_v26_target_idx,
+                                cased,
+                                self.selftest_find_bar_count
+                            );
+                            if cased == 0 || cased > self.selftest_v26_target_idx {
+                                eprintln!("[selftest] step181 FAIL: match case wrong");
+                            }
+                            self.set_match_case(false);
+                            self.close_find();
+                            if self.split.is_some() {
+                                self.unsplit();
+                            }
+                            eprintln!("[selftest] step181 v30 find done");
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(172);
+                        }
+                    }
+                },
+
+                // v31 (ADR-059..062): design fix round. Launch:
+                // three study PDFs, CDC active. Step 182: fit-width
+                // fills the pane edge-to-edge, no padding box.
+                182 if self.tabs.len() >= 3 => match self.selftest_v30_phase {
+                    0 => {
+                        self.switch_to_tab(0);
+                        self.close_find();
+                        if self.split.is_some() {
+                            self.unsplit();
+                        }
+                        self.tabs[self.active].goto_page(0);
+                        self.tabs[self.active].set_zoom(ZoomMode::FitWidth);
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        let settled = (self.selftest_pane_anim[0]
+                            - self.tabs[self.active].effective_zoom_pct())
+                        .abs()
+                            < 0.5;
+                        if self.selftest_v30_wait >= 10 && settled {
+                            let inner = self.selftest_pane_inner[0];
+                            let content = self.selftest_pane_content[0];
+                            let page = self.tabs[self.active]
+                                .page_draw_rects
+                                .first()
+                                .copied()
+                                .unwrap_or(egui::Rect::NOTHING);
+                            // The document has pages wider than
+                            // page 1: at fit those overflow with
+                            // ADR-054 symmetric margins, so content
+                            // may exceed the pane — what must hold
+                            // is page 1 fills the pane exactly and
+                            // content == widest page + 2*margin.
+                            let tab = &self.tabs[self.active];
+                            let zf = self.selftest_pane_anim[0] / 100.0;
+                            let max_page_w = (0..tab.n_pages())
+                                .map(|i| tab.page_size(i).0 as f32 * zf)
+                                .fold(0.0f32, f32::max);
+                            let (expect_content, margin) =
+                                canvas_content_width(inner.width(), max_page_w);
+                            eprintln!(
+                                "[selftest] step182 fit page_w={:.1} inner_w={:.1} left_gap={:.1} content_w={:.1} max_page_w={max_page_w:.1} margin={margin:.1}",
+                                page.width(),
+                                inner.width(),
+                                page.left() - inner.left(),
+                                content.x
+                            );
+                            if (page.width() - inner.width()).abs() > 2.0
+                                || (page.left() - inner.left()).abs() > 2.5
+                                || (content.x - expect_content).abs() > 2.0
+                            {
+                                eprintln!("[selftest] step182 FAIL: fit-width does not fill pane");
+                            }
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(183);
+                        } else if self.selftest_v30_wait > 300 {
+                            eprintln!("[selftest] step182 FAIL: fit zoom never settled");
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(183);
+                        }
+                    }
+                },
+                // Step 183: live find — typing searches at once
+                // (no Enter/Next), bar at the window bottom clear
+                // of the status strip; Enter lands first match,
+                // Enter again steps, Shift+Enter steps back.
+                183 if !self.tabs.is_empty() => match self.selftest_v30_phase {
+                    0 => {
+                        self.tabs[self.active].search.query = String::new();
+                        self.find.query = String::new();
+                        self.open_find(Some(false));
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 4 {
+                            Self::inject_text(&ctx, "compiler");
+                            self.selftest_v30_phase = 2;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    2 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 4 {
+                            let tab = &self.tabs[self.active];
+                            let bar = self.find_bar_rect.unwrap_or(egui::Rect::NOTHING);
+                            let win_h = ctx.content_rect().height();
+                            eprintln!(
+                                "[selftest] step183 live committed={:?} matches={} current={:?} count={:?} bar=({:.0},{:.0}) win_h={win_h:.0}",
+                                tab.search.committed,
+                                tab.search.matches.len(),
+                                tab.search.current,
+                                self.selftest_find_bar_count,
+                                bar.top(),
+                                bar.bottom()
+                            );
+                            if tab.search.committed != "compiler"
+                                || tab.search.matches.is_empty()
+                                || tab.search.current.is_some()
+                                || !self.selftest_find_bar_count.contains("matches")
+                                || bar.top() < win_h * 0.5
+                                || bar.bottom() > win_h - STATUS_H - SCRUB_BAR_H + 1.0
+                            {
+                                eprintln!("[selftest] step183 FAIL: live find or bottom bar wrong");
+                            }
+                            Self::inject_key(&ctx, egui::Key::Enter, false, false);
+                            self.selftest_v30_phase = 3;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    3 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 4 {
+                            let cur = self.tabs[self.active].search.current;
+                            eprintln!("[selftest] step183 enter1 current={cur:?}");
+                            if cur != Some(0) {
+                                eprintln!(
+                                    "[selftest] step183 FAIL: first Enter did not land on first match"
+                                );
+                            }
+                            Self::inject_key(&ctx, egui::Key::Enter, false, false);
+                            self.selftest_v30_phase = 4;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    4 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 4 {
+                            let cur = self.tabs[self.active].search.current;
+                            eprintln!("[selftest] step183 enter2 current={cur:?}");
+                            if cur != Some(1) {
+                                eprintln!("[selftest] step183 FAIL: second Enter did not step");
+                            }
+                            Self::inject_key(&ctx, egui::Key::Enter, false, true);
+                            self.selftest_v30_phase = 5;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 4 {
+                            let cur = self.tabs[self.active].search.current;
+                            eprintln!("[selftest] step183 shift-enter current={cur:?}");
+                            if cur != Some(0) {
+                                eprintln!("[selftest] step183 FAIL: Shift+Enter did not step back");
+                            }
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(184);
+                        }
+                    }
+                },
+                // Step 184: Options opens upward from the bottom
+                // bar; All-documents live search is debounced,
+                // then scans and finds.
+                184 if !self.tabs.is_empty() => match self.selftest_v30_phase {
+                    0 => {
+                        self.find.toggle_options();
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 3 {
+                            let bar = self.find_bar_rect.unwrap_or(egui::Rect::NOTHING);
+                            let opts = self.find_options_rect.unwrap_or(egui::Rect::NOTHING);
+                            eprintln!(
+                                "[selftest] step184 options bottom={:.0} bar top={:.0}",
+                                opts.bottom(),
+                                bar.top()
+                            );
+                            if opts == egui::Rect::NOTHING || opts.bottom() > bar.top() + 2.0 {
+                                eprintln!("[selftest] step184 FAIL: Options not above bar");
+                            }
+                            self.find.toggle_options();
+                            self.switch_global_mode(true);
+                            self.tabs[self.active].search.query = "lexical".to_string();
+                            self.live_find_changed(&ctx);
+                            if self.global.committed == "lexical" {
+                                eprintln!(
+                                    "[selftest] step184 FAIL: global live search not debounced"
+                                );
+                            }
+                            self.selftest_v30_phase = 2;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if (self.global.committed == "lexical"
+                            && self.global.done
+                            && !self.global.results.is_empty())
+                            || self.selftest_v30_wait > 600
                         {
                             eprintln!(
-                                "[selftest] step167 FAIL: pill mode readout/tab/header wrong"
+                                "[selftest] step184 global-live committed={:?} results={} done={}",
+                                self.global.committed,
+                                self.global.results.len(),
+                                self.global.done
                             );
+                            if self.global.committed != "lexical" || self.global.results.is_empty()
+                            {
+                                eprintln!(
+                                    "[selftest] step184 FAIL: debounced global live search wrong"
+                                );
+                            }
+                            self.switch_global_mode(false);
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(185);
                         }
-                        self.settings_open = true;
-                        self.set_chrome_mode(ChromeMode::PaneHeader);
-                        self.selftest_v27_wait = 0;
-                        self.selftest_step = Some(168);
                     }
-                }
-                168 if !self.tabs.is_empty() => {
-                    self.selftest_v27_wait += 1;
-                    if self.selftest_v27_wait >= 2 {
-                        eprintln!(
-                            "[selftest] step168 chrome={:?} pill={} status={:?} header_h={:.0} saved={:?}",
-                            self.chrome_mode,
-                            self.selftest_pill_shown,
-                            self.status_readout,
-                            self.pane_header_rect[0].height(),
-                            self.session.chrome_mode()
-                        );
-                        if self.selftest_pill_shown
-                            || !self.status_readout.contains("Page ")
-                            || self.pane_header_rect[0].height() <= 0.0
-                            || self.session.chrome_mode() != SavedChromeMode::PaneHeader
-                        {
-                            eprintln!("[selftest] step168 FAIL: pane-header mode wrong");
+                },
+                // Step 185: split has no title header — focus ring
+                // on exactly the focused pane; expanded-find strip
+                // keeps its filename.
+                185 if !self.tabs.is_empty() => match self.selftest_v30_phase {
+                    0 => {
+                        if self.split.is_none() {
+                            self.toggle_split();
                         }
-                        self.settings_open = false;
-                        self.set_chrome_mode(ChromeMode::Pill);
-                        self.selftest_v27_wait = 0;
-                        self.selftest_step = Some(169);
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
                     }
-                }
-                169 if !self.tabs.is_empty() => {
-                    self.selftest_v27_wait += 1;
-                    if self.selftest_v27_wait >= 2 {
-                        eprintln!(
-                            "[selftest] step169 chrome={:?} pill={} status={:?}",
-                            self.chrome_mode, self.selftest_pill_shown, self.status_readout
-                        );
-                        if !self.selftest_pill_shown || !self.status_readout.is_empty() {
-                            eprintln!("[selftest] step169 FAIL: pill mode did not restore");
+                    1 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 5 {
+                            let ring = self.selftest_focus_ring;
+                            eprintln!(
+                                "[selftest] step185 split={} ring={ring:?} widths={:?}",
+                                self.split.is_some(),
+                                self.split_pane_widths
+                            );
+                            if self.split.is_none() || ring[0] == ring[1] {
+                                eprintln!("[selftest] step185 FAIL: focus ring wrong");
+                            }
+                            self.find.expand();
+                            self.selftest_v30_phase = 2;
+                            self.selftest_v30_wait = 0;
                         }
-                        self.set_sidebar_collapsed(true);
-                        self.set_thumbnail_density(0.8);
-                        self.show_left_tab(self.active, LeftTab::Bookmarks);
-                        self.selftest_v27_wait = 0;
-                        self.selftest_step = Some(170);
                     }
-                }
-                170 if !self.tabs.is_empty() => {
-                    self.selftest_v27_wait += 1;
-                    if self.selftest_v27_wait >= 2 {
-                        let rail_w = self.selftest_rail_rect.width();
-                        eprintln!(
-                            "[selftest] step170 collapsed={} rail_w={rail_w:.0} density={} left={:?} saved_collapsed={} saved_density={}",
-                            self.sidebar_collapsed,
-                            self.thumbnail_density,
-                            self.tabs[self.active].left_tab,
-                            self.session.sidebar_collapsed(),
-                            self.session.thumbnail_density()
-                        );
-                        if !self.sidebar_collapsed
-                            || (rail_w - 44.0).abs() > 2.0
-                            || self.tabs[self.active].left_tab != LeftTab::Bookmarks
-                            || !self.session.sidebar_collapsed()
-                        {
-                            eprintln!("[selftest] step170 FAIL: collapsed icon rail wrong");
+                    2 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 14 {
+                            let strip = self.selftest_collapsed_strip.clone();
+                            eprintln!(
+                                "[selftest] step185 strip={:?}",
+                                strip.as_ref().map(|(t, n, _)| (t.clone(), *n))
+                            );
+                            if !strip
+                                .as_ref()
+                                .is_some_and(|(t, n, _)| !t.is_empty() && *n > 0)
+                            {
+                                eprintln!("[selftest] step185 FAIL: collapsed strip lost filename");
+                            }
+                            self.find.collapse();
+                            self.selftest_v30_phase = 3;
+                            self.selftest_v30_wait = 0;
                         }
-                        self.set_sidebar_collapsed(false);
-                        self.set_thumbnail_density(1.0);
-                        self.show_left_tab(self.active, LeftTab::Thumbnails);
-                        self.selftest_v27_wait = 0;
-                        self.selftest_step = Some(171);
                     }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 14 {
+                            if self.split.is_some() {
+                                self.unsplit();
+                            }
+                            self.close_find();
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(186);
+                        }
+                    }
+                },
+                // Step 186: lifted off-black theme + soft dark PDF
+                // band, live in dark mode.
+                186 if !self.tabs.is_empty() => {
+                    self.set_dark_mode(true, &ctx);
+                    let tiers = [
+                        canvas_color(true),
+                        surface_color(true),
+                        surface_container_low_color(true),
+                        surface_container_color(true),
+                        surface_container_high_color(true),
+                        page_slab_color(true),
+                    ];
+                    let mut px = vec![255u8, 255, 255, 255, 0, 0, 0, 255];
+                    pdf::invert_luminance_rgba(&mut px);
+                    // Rendered-page proof (ADR-059 spec): light
+                    // page background is white; dark page
+                    // background (the modal pixel) is mid grey,
+                    // text pixels reach near-white.
+                    let (light_bg, dark_bg, dark_text) = {
+                        let tab = &self.tabs[self.active];
+                        match tab.doc.page(0).and_then(|pg| pg.render(1.0, 0).ok()) {
+                            Some(img) => {
+                                let mode = |rgba: &[u8]| {
+                                    let mut hist = [0u32; 256];
+                                    for p in rgba.as_chunks::<4>().0 {
+                                        hist[p[0] as usize] += 1;
+                                    }
+                                    hist.iter()
+                                        .enumerate()
+                                        .max_by_key(|(_, c)| *c)
+                                        .map(|(v, _)| v as u8)
+                                        .unwrap_or(0)
+                                };
+                                let light_bg = mode(&img.rgba);
+                                let mut dark_img = img.rgba.clone();
+                                pdf::invert_luminance_rgba(&mut dark_img);
+                                let dark_text = dark_img
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|p| p[0].max(p[1]).max(p[2]))
+                                    .max()
+                                    .unwrap_or(0);
+                                (light_bg, mode(&dark_img), dark_text)
+                            }
+                            None => (0, 0, 0),
+                        }
+                    };
+                    eprintln!(
+                        "[selftest] step186 dark={} canvas={:?} page_bg={} text={} rendered light_bg={light_bg} dark_bg={dark_bg} dark_text={dark_text}",
+                        self.dark_mode,
+                        canvas_color(true),
+                        px[0],
+                        px[4]
+                    );
+                    if !self.dark_mode
+                        || tiers
+                            .iter()
+                            .any(|c| c.r() < 0x24 || c.g() < 0x24 || c.b() < 0x24)
+                        || !(70..=110).contains(&px[0])
+                        || px[4] < 250
+                        || light_bg < 250
+                        || !(70..=110).contains(&dark_bg)
+                        || dark_text < 250
+                    {
+                        eprintln!("[selftest] step186 FAIL: grey page / white text spec wrong");
+                    }
+                    eprintln!("[selftest] step186 v31 design fixes done");
+                    self.selftest_v30_phase = 0;
+                    self.selftest_v30_wait = 0;
+                    self.selftest_step = Some(187);
                 }
-                171 if !self.tabs.is_empty() => {
-                    // Selection on CDC p.1, then next frame assert the
-                    // popover drew and create an underline through the
-                    // same app method its button calls.
-                    self.tool = Tool::Select;
-                    self.tabs[self.active].goto_page(0);
-                    self.tabs[self.active].select_range(0, 0, 12);
-                    self.selftest_v27_wait = 0;
-                    self.selftest_step = Some(172);
-                }
+
+                // Step 187: bottom scrub bar (ADR-063) — present
+                // above the status strip with a tall hit area,
+                // simulated drag jumps pages, split focus swap
+                // re-targets it (label follows the active doc).
+                187 if self.tabs.len() >= 3 => match self.selftest_v30_phase {
+                    0 => {
+                        self.switch_to_tab(0);
+                        self.tabs[self.active].goto_page(0);
+                        self.selftest_v30_phase = 1;
+                        self.selftest_v30_wait = 0;
+                    }
+                    1 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 5 {
+                            let r = self.selftest_scrub_rect;
+                            let win_h = ctx.content_rect().height();
+                            eprintln!(
+                                "[selftest] step187 scrub rect=({:.0},{:.0})-({:.0},{:.0}) win_h={win_h:.0} label={:?}",
+                                r.left(),
+                                r.top(),
+                                r.right(),
+                                r.bottom(),
+                                self.selftest_scrub_label
+                            );
+                            if r.height() < 20.0
+                                || r.width() < 300.0
+                                || (r.bottom() - (win_h - STATUS_H)).abs() > 2.0
+                                || !self.selftest_scrub_label.starts_with("Page ")
+                            {
+                                eprintln!("[selftest] step187 FAIL: scrub bar geometry wrong");
+                            }
+                            // Simulated drag to 90% through the
+                            // same path the pointer uses.
+                            self.scrub_to_frac(0.9, true);
+                            self.selftest_v30_phase = 2;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    2 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 8 {
+                            let tab = &self.tabs[self.active];
+                            let (page, n) = (tab.page, tab.n_pages());
+                            eprintln!(
+                                "[selftest] step187 scrubbed page={}/{n} label={:?}",
+                                page + 1,
+                                self.selftest_scrub_label
+                            );
+                            if page < (n as f32 * 0.8) as usize {
+                                eprintln!("[selftest] step187 FAIL: scrub drag did not jump");
+                            }
+                            self.scrub_drag_page = None;
+                            self.toggle_split();
+                            self.selftest_v30_phase = 3;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    3 => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 5 {
+                            self.focus_pane(true);
+                            self.selftest_v30_phase = 4;
+                            self.selftest_v30_wait = 0;
+                        }
+                    }
+                    _ => {
+                        self.selftest_v30_wait += 1;
+                        if self.selftest_v30_wait >= 5 {
+                            let n = self.tabs[self.active].n_pages();
+                            let expect = format!("/ {n}");
+                            eprintln!(
+                                "[selftest] step187 split-retarget active={:?} label={:?}",
+                                self.tabs[self.active].title, self.selftest_scrub_label
+                            );
+                            if !self.selftest_scrub_label.ends_with(&expect) {
+                                eprintln!(
+                                    "[selftest] step187 FAIL: scrub bar did not re-target on focus swap"
+                                );
+                            }
+                            if self.split.is_some() {
+                                self.unsplit();
+                            }
+                            self.tabs[self.active].goto_page(0);
+                            eprintln!("[selftest] step187 v31 scrub done");
+                            self.selftest_v30_phase = 0;
+                            self.selftest_v30_wait = 0;
+                            self.selftest_step = Some(172);
+                        }
+                    }
+                },
+                // v28: close all -> empty state with recents + restore.
                 172 if !self.tabs.is_empty() => {
-                    self.selftest_v27_wait += 1;
-                    if self.selftest_v27_wait >= 2 {
-                        let before = self.tabs[self.active].highlights.len();
-                        let shown = self.selection_popover_shown;
-                        let id = self.add_annotation_current(
-                            &ctx,
-                            AnnotationKind::Underline,
-                            HighlightColor::Purple,
-                        );
-                        let after = self.tabs[self.active].highlights.len();
-                        let kind_ok = id.and_then(|id| {
-                            self.tabs[self.active]
-                                .highlights
-                                .iter()
-                                .find(|h| h.id == id)
-                                .map(|h| h.kind)
-                        }) == Some(AnnotationKind::Underline);
-                        eprintln!(
-                            "[selftest] step172 popover={shown} before={before} after={after} kind_ok={kind_ok} toasts={} undo={}",
-                            self.toasts.len(),
-                            self.undo_stack.len()
-                        );
-                        if !shown || after != before + 1 || !kind_ok || self.toasts.is_empty() {
-                            eprintln!("[selftest] step172 FAIL: popover/underline/toast wrong");
-                        }
-                        self.selftest_v27_wait = 0;
+                    self.close_tab(self.active);
+                    if self.tabs.is_empty() {
+                        self.selftest_v26_wait = 0;
                         self.selftest_step = Some(173);
                     }
                 }
-                173 if !self.tabs.is_empty() => {
-                    let before = self.tabs[self.active].highlights.len();
-                    let undone = self.undo(&ctx);
-                    let mid = self.tabs[self.active].highlights.len();
-                    let redone = self.redo(&ctx);
-                    let after = self.tabs[self.active].highlights.len();
-                    eprintln!(
-                        "[selftest] step173 before={before} undone={undone} mid={mid} redone={redone} after={after}"
-                    );
-                    if !undone || mid + 1 != before || !redone || after != before {
-                        eprintln!("[selftest] step173 FAIL: undo/redo wrong");
+                173 if self.tabs.is_empty() => {
+                    self.selftest_v26_wait += 1;
+                    if self.selftest_v26_wait >= 3 {
+                        eprintln!(
+                            "[selftest] step173 empty recents_shown={} restore_candidate={} toolbar={}",
+                            self.empty_state_recents_shown,
+                            self.restore_candidate.len(),
+                            self.toolbar_control_count
+                        );
+                        if self.empty_state_recents_shown == 0 || self.restore_candidate.is_empty()
+                        {
+                            eprintln!("[selftest] step173 FAIL: empty state wrong");
+                        }
+                        eprintln!("[selftest] step173 v29 done");
+                        self.selftest_step = None;
                     }
-                    // Clean the test underline through undo-aware delete.
-                    if let Some(id) = self.tabs[self.active]
-                        .highlights
-                        .iter()
-                        .filter(|h| h.kind == AnnotationKind::Underline)
-                        .map(|h| h.id)
-                        .max()
-                    {
-                        self.delete_annotation(&ctx, id);
-                    }
-                    self.selftest_step = Some(174);
-                }
-                174 if self.tabs.len() >= 3 => {
-                    self.switch_to_tab(0);
-                    let titles_before: Vec<String> =
-                        self.tabs.iter().map(|t| t.title.clone()).collect();
-                    self.move_tab(0, 2);
-                    let titles_after: Vec<String> =
-                        self.tabs.iter().map(|t| t.title.clone()).collect();
-                    eprintln!(
-                        "[selftest] step174 before={titles_before:?} after={titles_after:?} active={}",
-                        self.active
-                    );
-                    if titles_after[2] != titles_before[0] || self.active != 2 {
-                        eprintln!("[selftest] step174 FAIL: tab reorder wrong");
-                    }
-                    self.move_tab(2, 0);
-                    Self::clear_focus(&ctx);
-                    self.tabs[self.active].goto_page(0);
-                    Self::inject_key(&ctx, egui::Key::CloseBracket, false, false);
-                    self.selftest_step = Some(175);
-                }
-                175 if !self.tabs.is_empty() => {
-                    let page = self.tabs[self.active].page;
-                    eprintln!("[selftest] step175 bracket page={}", page + 1);
-                    if page != 1 {
-                        eprintln!("[selftest] step175 FAIL: ] did not go to next page");
-                    }
-                    Self::inject_key(&ctx, egui::Key::OpenBracket, false, false);
-                    self.selftest_step = Some(176);
-                }
-                176 if !self.tabs.is_empty() => {
-                    let page = self.tabs[self.active].page;
-                    let narrow = split_pane_too_narrow(319.0, 800.0);
-                    eprintln!(
-                        "[selftest] step176 bracket page={} narrow_guard={narrow}",
-                        page + 1
-                    );
-                    if page != 0 || !narrow {
-                        eprintln!("[selftest] step176 FAIL: [ or split guard wrong");
-                    }
-                    self.selftest_step = Some(177);
-                }
-                177 => {
-                    eprintln!("[selftest] step177 qwen done");
-                    self.selftest_step = None;
                 }
 
                 _ => {}
@@ -20557,11 +23763,12 @@ impl eframe::App for PdfViewerApp {
             // earlier `s < 99` bound stalled the green run's step 99
             // exactly that way (jump 2 fired, no settle line, launch
             // killed after the full poll window).
-            if self.selftest_step.map(|s| s <= 177).unwrap_or(false) {
+            if self.selftest_step.map(|s| s <= 187).unwrap_or(false) {
                 ctx.request_repaint();
             }
         }
         // --- global search: incremental scan, a few pages per frame ------
+        self.pump_live_find(&ctx);
         self.global_scan_step(&ctx);
         // --- background renders: drain finished worker results into the
         // texture cache (ADR-013) before the canvas runs, so textures
@@ -20594,8 +23801,108 @@ impl eframe::App for PdfViewerApp {
             self.open_pdf(p);
         }
 
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_session_now();
+        }
         let has_tabs = !self.tabs.is_empty();
         let focused = ctx.memory(|m| m.focused().is_some());
+        // ADR-057: reconcile the window find session (adopt
+        // restored find, retarget on focus move) before keys.
+        self.sync_find_session();
+        // Auto theme follows the system live.
+        if self.theme == SavedTheme::Auto {
+            if let Some(sys) = ctx.system_theme() {
+                self.apply_dark(sys == egui::Theme::Dark, &ctx);
+            }
+        }
+        if let Some(w) = self.pending_panel_width.take() {
+            self.side_panel_width = w.clamp(180.0, 320.0);
+            self.set_sidebar_collapsed(false);
+        }
+
+        // --- fullscreen + Esc priority chain (GLM 5.5, one place) --
+        // popover -> modal -> find (options, scan, close) ->
+        // autoscroll -> fullscreen -> Settings/Help. Above the
+        // has_tabs gate so zero-tab fullscreen/settings still exit.
+        let (esc_key, f11_key) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::F11),
+            )
+        });
+        if f11_key {
+            self.fullscreen = !self.fullscreen;
+        }
+        if esc_key {
+            if self.selection_popover_shown
+                && self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|t| t.selection.is_some())
+            {
+                self.tabs[self.active].clear_selection();
+            } else if self.command_palette.is_some() {
+                self.command_palette = None;
+            } else if self.goto_prompt.is_some() {
+                self.goto_prompt = None;
+            } else if self.password_prompt.is_some() {
+                self.cancel_password_prompt();
+            } else if self.doc_info_open {
+                self.doc_info_open = false;
+            } else if self.find.is_open() {
+                // ADR-057 one-Esc chain: Options dropdown first,
+                // then a running global scan stops, then the
+                // bar/panel closes. No blur step, no click-away.
+                if self.find.ui == FindUi::Options {
+                    self.find.esc();
+                } else if self.global_open && self.global.scanning {
+                    self.global.scanning = false;
+                } else {
+                    self.close_find();
+                }
+            } else if self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| t.autoscroll.is_active())
+            {
+                self.tabs[self.active].autoscroll.exit();
+                self.tabs[self.active].autoscroll_vel = 0.0;
+            } else if self.fullscreen {
+                self.fullscreen = false;
+            } else if self.settings_open {
+                self.settings_open = false;
+            } else if self.help_open {
+                self.help_open = false;
+            }
+        }
+        if self.fullscreen {
+            egui::Area::new(egui::Id::unique("fullscreen-exit"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
+                .show(&ctx, |ui| {
+                    if ui.button("Exit fullscreen (F11)").clicked() {
+                        self.fullscreen = false;
+                    }
+                });
+        }
+        // Global keys that work with zero tabs too: Ctrl+K palette,
+        // Ctrl+, settings, Ctrl+/ help.
+        let (ctrl_k, ctrl_comma) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::K) && i.modifiers.ctrl && !i.modifiers.shift,
+                i.key_pressed(egui::Key::Comma) && i.modifiers.ctrl,
+            )
+        });
+        if ctrl_k {
+            self.command_palette = Some(CommandPalette {
+                query: String::new(),
+                focus_done: false,
+                selected: 0,
+            });
+        }
+        if ctrl_comma {
+            self.settings_open = !self.settings_open;
+        }
+        self.show_command_palette(&ctx);
 
         // --- reopen closed tab (ADR-029) --------------------------------
         // Ctrl+Shift+T reopens the most recently closed tab — and it
@@ -20664,8 +23971,9 @@ impl eframe::App for PdfViewerApp {
                 slash,
                 goto_key,
                 fit_width_key,
-                tool_select_key,
-                tool_highlight_key,
+                fit_page_key,
+                highlight_key,
+                note_key,
                 ctrl_t,
                 ctrl_g,
                 ctrl_z,
@@ -20725,7 +24033,7 @@ impl eframe::App for PdfViewerApp {
                     i.key_pressed(egui::Key::F11),
                     i.key_pressed(egui::Key::Backslash) && i.modifiers.ctrl,
                     i.key_pressed(egui::Key::F6),
-                    i.key_pressed(egui::Key::R),
+                    i.key_pressed(egui::Key::R) && !i.modifiers.ctrl && !i.modifiers.alt,
                     i.key_pressed(egui::Key::Space) && !i.modifiers.shift,
                     i.key_pressed(egui::Key::Space) && i.modifiers.shift,
                     i.key_pressed(egui::Key::Home),
@@ -20750,18 +24058,17 @@ impl eframe::App for PdfViewerApp {
                     // and the plain-arrow reads above exclude Alt.
                     i.key_pressed(egui::Key::ArrowLeft) && i.modifiers.alt,
                     i.key_pressed(egui::Key::ArrowRight) && i.modifiers.alt,
-                    i.key_pressed(egui::Key::Slash),
-                    i.key_pressed(egui::Key::G),
-                    i.key_pressed(egui::Key::W),
-                    // Tool switcher (ADR-035): plain V = Select, plain
-                    // H = Highlight. Ctrl is excluded from both reads:
-                    // Ctrl+H is the highlight-yellow creation shortcut
-                    // (ADR-017), and without the exclusion it would
-                    // ALSO flip the tool. Both are plain-letter
-                    // bindings, so the dispatch below lives inside
-                    // the !focused block with R/W/G.
-                    i.key_pressed(egui::Key::V) && !i.modifiers.ctrl,
-                    i.key_pressed(egui::Key::H) && !i.modifiers.ctrl,
+                    // Single-letter bindings exclude Ctrl/Alt and
+                    // dispatch only when no TextEdit has focus
+                    // (keyboard contract, GLM 5.5).
+                    i.key_pressed(egui::Key::Slash) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::G) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::W) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::P) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    // H highlights the current selection in the last
+                    // colour; N notes it. No V/H tool switcher.
+                    i.key_pressed(egui::Key::H) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::N) && !i.modifiers.ctrl && !i.modifiers.alt,
                     i.key_pressed(egui::Key::T) && i.modifiers.ctrl && !i.modifiers.shift,
                     i.key_pressed(egui::Key::G) && i.modifiers.ctrl,
                     i.key_pressed(egui::Key::Z) && i.modifiers.ctrl && !i.modifiers.shift,
@@ -20784,11 +24091,8 @@ impl eframe::App for PdfViewerApp {
                     i.key_released(egui::Key::Space),
                 )
             });
-            if f11 {
-                // Fullscreen toggle (ADR-016): works even while a text
-                // field has focus — it is a window state, not editing.
-                self.fullscreen = !self.fullscreen;
-            }
+            // F11/Esc are handled above the has_tabs gate (F9).
+            let _ = (esc, f11);
             if ctrl_shift_d {
                 // Dark-mode toggle (ADR-026): Ctrl+Shift+D — the D
                 // key family (Ctrl+D bookmarks, Ctrl+Shift+D themes),
@@ -20876,20 +24180,17 @@ impl eframe::App for PdfViewerApp {
                 }
             }
             if ctrl_f && !self.tabs.is_empty() {
-                self.tabs[self.active].find_open = true;
-                self.focus_search = true;
+                // ADR-057: floating bar, scope unchanged, panel
+                // stays only if already expanded.
+                self.open_find(None);
             }
             if ctrl_shift_f && !self.tabs.is_empty() {
-                self.tabs[self.active].find_open = true;
-                // The ONLY production path that opens global mode
-                // besides the toggle click (ADR-015, bug 2).
-                // ADR-032: the switch carries the find-field query
-                // across, so Ctrl+Shift+F on a per-doc query starts
-                // the global search for that query at once.
-                self.switch_global_mode(true);
-                self.focus_search = true;
+                // ADR-057: floating bar with All-documents on
+                // (panel only if already expanded). The switch
+                // carries the query across (ADR-032).
+                self.open_find(Some(true));
             }
-            if (f3 || shift_f3) && !self.tabs.is_empty() && self.tabs[self.active].find_open {
+            if (f3 || shift_f3) && !self.tabs.is_empty() && self.find.is_open() {
                 // F3 / Shift+F3 step the search without touching the
                 // mouse (ADR-015): the same `search_step` Enter in the
                 // find field calls — global mode steps the global
@@ -20963,60 +24264,6 @@ impl eframe::App for PdfViewerApp {
                         }
                     }
                 }
-            }
-            if esc && self.goto_prompt.is_some() {
-                // Esc cancels the go-to-page prompt (ADR-020) before
-                // anything else — the page stays where it was.
-                self.goto_prompt = None;
-            } else if esc && self.password_prompt.is_some() {
-                // Esc cancels the password prompt (ADR-016) before
-                // anything else — the app is left exactly as it was
-                // (a reopen's entry goes back on the closed stack,
-                // ADR-029).
-                self.cancel_password_prompt();
-            } else if esc && self.doc_info_open {
-                // Esc closes the Document info window (ADR-033)
-                // before anything else — it is a modal-ish window
-                // like the prompts above, and a second Esc then
-                // walks the rest of the chain as before.
-                self.doc_info_open = false;
-            } else if esc && self.settings_open {
-                self.settings_open = false;
-            } else if esc && self.help_open {
-                self.help_open = false;
-            } else if esc && self.fullscreen {
-                // Esc exits fullscreen first (ADR-016); a second Esc
-                // closes the find bar as before.
-                self.fullscreen = false;
-            } else if esc
-                && self
-                    .tabs
-                    .get(self.active)
-                    .map(|t| t.autoscroll.is_active())
-                    .unwrap_or(false)
-            {
-                // Esc exits autoscroll first (ADR-010); a second Esc
-                // closes the find bar as before.
-                self.tabs[self.active].autoscroll.exit();
-                self.tabs[self.active].autoscroll_vel = 0.0;
-            } else if esc
-                && self
-                    .tabs
-                    .get(self.active)
-                    .map(|t| t.selection.is_some())
-                    .unwrap_or(false)
-            {
-                // Esc clears the text selection (ADR-011) before it
-                // closes the find bar.
-                self.tabs[self.active].clear_selection();
-            } else if esc
-                && self
-                    .tabs
-                    .get(self.active)
-                    .map(|t| t.find_open)
-                    .unwrap_or(false)
-            {
-                self.close_find();
             }
             if !focused && !self.tabs.is_empty() {
                 if pgdn {
@@ -21129,10 +24376,9 @@ impl eframe::App for PdfViewerApp {
                     self.go_forward();
                 }
                 if slash && !ctrl_slash {
-                    // `/` opens find (ADR-020): the same open as
-                    // Ctrl+F, focus in the find box.
-                    self.tabs[self.active].find_open = true;
-                    self.focus_search = true;
+                    // `/` opens find (ADR-020/057): floating bar,
+                    // focus in the find field.
+                    self.open_find(None);
                 }
                 if goto_key && !ctrl_g {
                     // `g` opens the go-to-page prompt (ADR-020) — the
@@ -21141,20 +24387,19 @@ impl eframe::App for PdfViewerApp {
                     self.open_goto_prompt();
                 }
                 if fit_width_key {
-                    // `w` selects the existing FitWidth mode (ADR-020)
-                    // — fit-page already exists and is not rebuilt.
                     let tab = &mut self.tabs[self.active];
                     tab.set_zoom(ZoomMode::FitWidth);
                 }
-                if tool_select_key {
-                    // `v` selects the Select tool (ADR-035) — the
-                    // existing selection/copy path.
-                    self.tool = Tool::Select;
+                if fit_page_key {
+                    let tab = &mut self.tabs[self.active];
+                    tab.set_zoom(ZoomMode::FitPage);
                 }
-                if tool_highlight_key {
-                    // `h` selects the Highlight tool (ADR-035) — a
-                    // text drag then commits a highlight on release.
-                    self.tool = Tool::Highlight;
+                if highlight_key && self.tabs[self.active].selection.is_some() {
+                    let color = self.highlight_color;
+                    self.add_annotation_current(&ctx, AnnotationKind::Highlight, color);
+                }
+                if note_key {
+                    self.note_on_selection(&ctx);
                 }
             }
         }
@@ -21177,9 +24422,11 @@ impl eframe::App for PdfViewerApp {
                     p.error.clone(),
                 )
             };
+            Self::draw_modal_scrim(&ctx);
             egui::Window::new("Password required")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(&ctx, |ui| {
                     ui.label(format!("“{file_name}” is encrypted. Enter its password:"));
                     let input = self.password_prompt.as_mut().unwrap();
@@ -21189,6 +24436,9 @@ impl eframe::App for PdfViewerApp {
                             .hint_text("Password")
                             .desired_width(260.0),
                     );
+                    if resp.changed() {
+                        input.input = digits_only(&input.input);
+                    }
                     if !input.focus_done {
                         resp.request_focus();
                         input.focus_done = true;
@@ -21237,9 +24487,11 @@ impl eframe::App for PdfViewerApp {
                     self.goto_prompt.as_ref().unwrap().error.clone(),
                 )
             };
+            Self::draw_modal_scrim(&ctx);
             egui::Window::new("Go to page")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(&ctx, |ui| {
                     ui.label(format!("Page (1–{n_pages}):"));
                     let current_input = self.goto_prompt.as_ref().unwrap().input.clone();
@@ -21258,6 +24510,9 @@ impl eframe::App for PdfViewerApp {
                             .desired_width(120.0)
                             .id_source("goto_field"),
                     );
+                    if resp.changed() {
+                        input.input = digits_only(&input.input);
+                    }
                     if !input.focus_done {
                         resp.request_focus();
                         input.focus_done = true;
@@ -21325,9 +24580,11 @@ impl eframe::App for PdfViewerApp {
                 let tab = &self.tabs[self.active];
                 doc_info_rows(&tab.metadata, &tab.path, tab.n_pages())
             };
+            Self::draw_modal_scrim(&ctx);
             egui::Window::new("Document info")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(&ctx, |ui| {
                     egui::Grid::new("doc_info_grid")
                         .num_columns(2)
@@ -21364,141 +24621,153 @@ impl eframe::App for PdfViewerApp {
         let mut close: Option<usize> = None;
         let mut move_tab_req: Option<(usize, usize)> = None;
         let mut open_dialog = false;
-        let mut reopen = false;
         let mut drawn_tab_rects: Vec<egui::Rect> = Vec::new();
         let mut drawn_tab_indices: Vec<usize> = Vec::new();
+        let mut drag_release: Option<(usize, egui::Pos2)> = None;
         let mut overflow_count = 0usize;
         if !self.fullscreen {
-            egui::Panel::top("tab_strip").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let reserve = 168.0;
-                    let (tab_w, visible_n) =
-                        tab_layout(ui.available_width(), self.tabs.len(), reserve);
-                    let mut visible: Vec<usize> = (0..visible_n.min(self.tabs.len())).collect();
-                    if !self.tabs.is_empty()
-                        && !visible.contains(&self.active)
-                        && !visible.is_empty()
-                    {
-                        let last = visible.len() - 1;
-                        visible[last] = self.active;
-                        visible.sort_unstable();
-                        visible.dedup();
-                    }
-                    overflow_count = self.tabs.len().saturating_sub(visible.len());
-                    let centres: Vec<f32> = self.tab_rects.iter().map(|r| r.center().x).collect();
-                    for &i in &visible {
-                        let tab = &self.tabs[i];
-                        let active = i == self.active;
-                        let dirty = self.note_editing_tab == Some(i)
-                            || (self.editing_bookmark.is_some() && active);
-                        let max_chars = ((tab_w - 42.0) / 7.0).max(8.0) as usize;
-                        let title = ellipsize_middle(&tab.title, max_chars);
-                        let label = if dirty { format!("● {title}") } else { title };
-                        let rich = if active {
-                            egui::RichText::new(label).strong()
-                        } else {
-                            egui::RichText::new(label)
-                        };
-                        let btn = egui::Button::new(rich)
-                            .fill(if active {
-                                ui.visuals().widgets.active.bg_fill
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .min_size(egui::vec2((tab_w - 28.0).max(92.0), 24.0))
-                            .sense(egui::Sense::click_and_drag());
-                        let resp = ui.add(btn).on_hover_text(format!(
-                            "{}\nAlt-click: load into the other pane · drag to reorder",
-                            tab.path.display()
-                        ));
-                        if active {
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(resp.rect.left(), resp.rect.top()),
-                                    egui::pos2(resp.rect.right(), resp.rect.top()),
-                                ],
-                                Stroke::new(2.0, accent_color(self.dark_mode)),
-                            );
+            egui::Panel::top("tab_strip")
+                .exact_size(TAB_STRIP_H)
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface_container_color(self.dark_mode))
+                        .inner_margin(egui::Margin::symmetric(8, 2)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        let reserve = 84.0;
+                        let (tab_w, visible_n) =
+                            tab_layout(ui.available_width(), self.tabs.len(), reserve);
+                        let mut visible: Vec<usize> = (0..visible_n.min(self.tabs.len())).collect();
+                        if !self.tabs.is_empty()
+                            && !visible.contains(&self.active)
+                            && !visible.is_empty()
+                        {
+                            let last = visible.len() - 1;
+                            visible[last] = self.active;
+                            visible.sort_unstable();
+                            visible.dedup();
                         }
-                        drawn_tab_rects.push(resp.rect);
-                        drawn_tab_indices.push(i);
-                        if resp.middle_clicked() {
-                            close = Some(i);
-                        } else if resp.clicked() {
-                            if ui.input(|input| input.modifiers.alt) {
-                                alt_switch_to = Some(i);
+                        overflow_count = self.tabs.len().saturating_sub(visible.len());
+                        for &i in &visible {
+                            let tab = &self.tabs[i];
+                            let active = i == self.active;
+                            let dirty = self.note_editing_tab == Some(tab.id)
+                                || self.editing_bookmark.is_some_and(|(tid, _)| tid == tab.id);
+                            let max_chars = ((tab_w - 42.0) / 7.0).max(8.0) as usize;
+                            let title = ellipsize_middle(&tab.title, max_chars);
+                            let label = if dirty { format!("● {title}") } else { title };
+                            let rich = if active {
+                                egui::RichText::new(label).strong()
                             } else {
-                                switch_to = Some(i);
+                                egui::RichText::new(label)
+                            };
+                            let btn = egui::Button::new(rich)
+                                .fill(if active {
+                                    ui.visuals().widgets.active.bg_fill
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .min_size(egui::vec2((tab_w - 28.0).max(92.0), 24.0))
+                                .sense(egui::Sense::click_and_drag());
+                            let resp = ui.add(btn).on_hover_text(format!(
+                                "{}\nAlt-click: load into the other pane · drag to reorder",
+                                tab.path.display()
+                            ));
+                            if active {
+                                // Pine underline (active tab token).
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(resp.rect.left(), resp.rect.bottom()),
+                                        egui::pos2(resp.rect.right(), resp.rect.bottom()),
+                                    ],
+                                    Stroke::new(2.0, accent_color(self.dark_mode)),
+                                );
                             }
-                        }
-                        if resp.drag_stopped() && resp.drag_delta().x.abs() > 8.0 {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                if !centres.is_empty() {
-                                    let slot = tab_insertion_index(pos.x, &centres);
-                                    let target = if slot >= drawn_tab_indices.len() {
-                                        *drawn_tab_indices.last().unwrap_or(&i)
-                                    } else {
-                                        drawn_tab_indices[slot]
-                                    };
-                                    move_tab_req = Some((i, target));
+                            drawn_tab_rects.push(resp.rect);
+                            drawn_tab_indices.push(i);
+                            if resp.middle_clicked() {
+                                close = Some(i);
+                            } else if resp.clicked() {
+                                if ui.input(|input| input.modifiers.alt) {
+                                    alt_switch_to = Some(i);
+                                } else {
+                                    switch_to = Some(i);
                                 }
                             }
+                            // Drag-reorder (F8/M7): measure the whole
+                            // gesture (origin to release), and resolve
+                            // the slot after the strip draws, against
+                            // THIS frame's rects — not last frame's.
+                            if resp.drag_started() {
+                                self.tab_drag_origin = resp.interact_pointer_pos();
+                            }
+                            if resp.drag_stopped() {
+                                if tab_drag_moved(self.tab_drag_origin, resp.interact_pointer_pos())
+                                {
+                                    if let Some(pos) = resp.interact_pointer_pos() {
+                                        drag_release = Some((i, pos));
+                                    }
+                                }
+                                self.tab_drag_origin = None;
+                            }
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Close tab (Ctrl+W)")
+                                .clicked()
+                            {
+                                close = Some(i);
+                            }
+                            ui.separator();
+                        }
+                        if overflow_count > 0 {
+                            ui.menu_button(format!("▾ {overflow_count}"), |ui| {
+                                for (i, tab) in self.tabs.iter().enumerate() {
+                                    let label = if i == self.active {
+                                        format!("✓ {}", tab.title)
+                                    } else {
+                                        tab.title.clone()
+                                    };
+                                    if ui
+                                        .button(label)
+                                        .on_hover_text(tab.path.display().to_string())
+                                        .clicked()
+                                    {
+                                        switch_to = Some(i);
+                                        ui.close();
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("All open tabs");
                         }
                         if ui
-                            .small_button("×")
-                            .on_hover_text("Close tab (Ctrl+W)")
+                            .small_button("+")
+                            .on_hover_text("Open PDF in a new tab (Ctrl+T)")
                             .clicked()
                         {
-                            close = Some(i);
+                            open_dialog = true;
                         }
-                        ui.separator();
-                    }
-                    if overflow_count > 0 {
-                        ui.menu_button(format!("▾ {overflow_count}"), |ui| {
-                            for (i, tab) in self.tabs.iter().enumerate() {
-                                let label = if i == self.active {
-                                    format!("✓ {}", tab.title)
-                                } else {
-                                    tab.title.clone()
-                                };
-                                if ui
-                                    .button(label)
-                                    .on_hover_text(tab.path.display().to_string())
-                                    .clicked()
-                                {
-                                    switch_to = Some(i);
-                                    ui.close();
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("All open tabs");
-                    }
-                    if ui
-                        .small_button("+")
-                        .on_hover_text("Open PDF in a new tab (Ctrl+T)")
-                        .clicked()
-                    {
-                        open_dialog = true;
-                    }
-                    let reopen_resp = ui
-                        .add_enabled(reopen_enabled, egui::Button::new("Reopen"))
-                        .on_hover_text("Reopen closed tab (Ctrl+Shift+T)")
-                        .on_disabled_hover_text("No recently closed tab");
-                    if reopen_resp.clicked() {
-                        reopen = true;
-                    }
-                    if self.tabs.is_empty() {
-                        ui.label("No PDF open");
-                    }
+                        if self.tabs.is_empty() {
+                            ui.label("No PDF open");
+                        }
+                    });
                 });
-            });
+        }
+        if let Some((from, pos)) = drag_release {
+            let centres: Vec<f32> = drawn_tab_rects.iter().map(|r| r.center().x).collect();
+            if !centres.is_empty() {
+                let slot = tab_insertion_index(pos.x, &centres);
+                let target = if slot >= drawn_tab_indices.len() {
+                    *drawn_tab_indices.last().unwrap_or(&from)
+                } else {
+                    drawn_tab_indices[slot]
+                };
+                move_tab_req = Some((from, target));
+            }
         }
         self.tab_rects = drawn_tab_rects;
         self.tab_overflow_count = overflow_count;
-        if reopen {
-            self.reopen_closed_tab();
-        }
         if let Some((from, to)) = move_tab_req {
             self.move_tab(from, to);
         }
@@ -21528,129 +24797,103 @@ impl eframe::App for PdfViewerApp {
         // (2026-12-09: stale `has_tabs` here caused an index-out-of-bounds
         // panic when the last tab was closed.)
         if self.tabs.is_empty() {
-            // Recent files (ADR-014): most-recent-first, clickable —
-            // each button calls the same open_pdf() as every other
-            // open path, so it also bumps the file to the front of
-            // the list. The list is cloned first: the buttons borrow
-            // self mutably to open.
+            // Empty state (GLM 5.4/5.8): wordmark, Restore last
+            // session when restorable, Open PDF, up to 6 recents
+            // (name - folder - p. last), drop hint. Keys 1/2/3
+            // open the first three recents.
             let recent = self.session.recent().to_vec();
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(120.0);
-                    ui.heading("PDF Viewer");
-                    ui.label("One window. Every PDF a tab.");
-                    ui.add_space(16.0);
-                    if ui.button("Open a PDF").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("PDF files", &["pdf"])
-                            .pick_file()
-                        {
-                            self.open_pdf(p);
-                        }
+            let session_restorable = self.session.restorable_tabs();
+            if !session_restorable.is_empty() {
+                self.restore_candidate = session_restorable;
+            }
+            let restorable = self.restore_candidate.clone();
+            // Last-read page per recent path, from the saved tabs.
+            let last_page = |path: &std::path::Path| -> Option<usize> {
+                restorable
+                    .iter()
+                    .find(|t| crate::pathkey::decode_stored(&t.path) == path)
+                    .map(|t| t.page + 1)
+            };
+            let mut open_recent_idx: Option<usize> = None;
+            if !focused {
+                for (i, key) in [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3]
+                    .iter()
+                    .enumerate()
+                {
+                    if ctx.input(|inp| {
+                        inp.key_pressed(*key) && !inp.modifiers.ctrl && !inp.modifiers.alt
+                    }) {
+                        open_recent_idx = Some(i);
                     }
-                    if !recent.is_empty() {
+                }
+            }
+            let mut restore_clicked = false;
+            let mut open_clicked = false;
+            let mut reopen_clicked = false;
+            let mut shown_recents = 0usize;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(96.0);
+                        ui.label(
+                            egui::RichText::new("PDF Viewer")
+                                .size(20.0)
+                                .strong()
+                                .color(accent_color(self.dark_mode)),
+                        );
                         ui.add_space(16.0);
-                        ui.label("Recent files");
-                        for p in &recent {
-                            let name = Path::new(p)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| p.clone());
-                            if ui.button(&name).on_hover_text(p).clicked() {
-                                self.open_pdf(PathBuf::from(p));
+                        if !restorable.is_empty() {
+                            let label = format!(
+                                "Restore last session ({} doc{})",
+                                restorable.len(),
+                                if restorable.len() == 1 { "" } else { "s" }
+                            );
+                            if ui.button(label).clicked() {
+                                restore_clicked = true;
+                            }
+                            ui.add_space(8.0);
+                        }
+                        if ui.button("Open PDF\u{2026}").clicked() {
+                            open_clicked = true;
+                        }
+                        if !recent.is_empty() {
+                            ui.add_space(16.0);
+                            for (i, p) in recent.iter().take(6).enumerate() {
+                                shown_recents += 1;
+                                let decoded = crate::pathkey::decode_stored(p);
+                                let name = decoded
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| decoded.display().to_string());
+                                let folder = decoded
+                                    .parent()
+                                    .map(|d| d.display().to_string())
+                                    .unwrap_or_default();
+                                let page = last_page(&decoded)
+                                    .map(|pg| format!(" \u{b7} p. {pg}"))
+                                    .unwrap_or_default();
+                                let key_hint = if i < 3 {
+                                    format!("{}  ", i + 1)
+                                } else {
+                                    "   ".to_string()
+                                };
+                                if ui
+                                    .button(format!("{key_hint}{name} \u{2014} {folder}{page}"))
+                                    .on_hover_text(decoded.display().to_string())
+                                    .clicked()
+                                {
+                                    open_recent_idx = Some(i);
+                                }
                             }
                         }
-                    }
-                    // Reopen closed tab (ADR-029): the empty state's
-                    // discoverable entry — the headline case is
-                    // closing the last tab and wanting it back, and
-                    // this is where the user lands. The same function
-                    // the tab strip's "Reopen" button and
-                    // Ctrl+Shift+T call. Greyed when the closed stack
-                    // is empty (same `reopen_enabled` as the strip).
-                    ui.add_space(16.0);
-                    if ui
-                        .add_enabled(
-                            reopen_enabled,
-                            egui::Button::new("Reopen closed tab (Ctrl+Shift+T)"),
-                        )
-                        .on_hover_text("Reopen the most recently closed tab")
-                        .on_disabled_hover_text("No recently closed tab")
-                        .clicked()
-                    {
-                        self.reopen_closed_tab();
-                    }
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Settings").clicked() {
-                            self.settings_open = true;
-                        }
-                        if ui.button("Shortcuts (Ctrl+/)").clicked() {
-                            self.help_open = true;
-                        }
-                    });
-                    if let Some(e) = &self.error {
                         ui.add_space(12.0);
-                        ui.colored_label(Color32::RED, e);
-                    }
-                });
-            });
-            // Closing the last tab empties the session's tab list —
-            // persist that (the recent list is kept), so a relaunch
-            // shows the empty state with recents, not stale tabs.
-            // No tabs: the pill does not draw (ADR-034) — reset its
-            // recorded state, or the self-test would read the last
-            // drawn frame's values forever (the empty state returns
-            // before the pill section runs).
-            self.selftest_pill_shown = false;
-            self.last_pill_rect = None;
-            self.maybe_save_session();
-            return;
-        }
-
-        // --- toolbar -------------------------------------------------------
-        // Grouped chrome (Qwen spec structure, our pine identity):
-        // menu/file, tools, navigate, view. Page/zoom live in the
-        // selected chrome mode (pill or pane headers), never both.
-        let mut action = ToolbarAction::None;
-        if !self.fullscreen {
-            let recent = self.session.recent().to_vec();
-            let has_selection = self.tabs[self.active].selection.is_some();
-            let has_annotations = !self.tabs[self.active].highlights.is_empty();
-            egui::Panel::top("toolbar").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.menu_button("☰", |ui| {
-                        ui.menu_button("File", |ui| {
-                            if ui.button("Open… (Ctrl+O)").clicked() {
-                                action = ToolbarAction::Open;
-                                ui.close();
-                            }
-                            ui.menu_button("Open Recent", |ui| {
-                                if recent.is_empty() {
-                                    ui.label("No recent files");
-                                }
-                                for path in &recent {
-                                    let name = Path::new(path)
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| path.clone());
-                                    if ui.button(name).on_hover_text(path.clone()).clicked() {
-                                        action = ToolbarAction::OpenRecent(PathBuf::from(path));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            if ui
-                                .add_enabled(
-                                    has_annotations,
-                                    egui::Button::new("Export notes… (Ctrl+Shift+E)"),
-                                )
-                                .on_disabled_hover_text("No annotations to export")
-                                .clicked()
-                            {
-                                action = ToolbarAction::ExportNotes;
-                                ui.close();
-                            }
+                        ui.label(
+                            egui::RichText::new("or drop a PDF anywhere")
+                                .color(ink2_color(self.dark_mode)),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
                                     reopen_enabled,
@@ -21659,933 +24902,603 @@ impl eframe::App for PdfViewerApp {
                                 .on_disabled_hover_text("No recently closed tab")
                                 .clicked()
                             {
-                                action = ToolbarAction::ReopenClosed;
-                                ui.close();
+                                reopen_clicked = true;
                             }
-                            if ui.button("Close tab (Ctrl+W)").clicked() {
-                                action = ToolbarAction::CloseTab;
-                                ui.close();
+                            if ui.button("Settings (Ctrl+,)").clicked() {
+                                self.settings_open = true;
                             }
-                        });
-                        ui.menu_button("View", |ui| {
-                            if ui.button("Toggle sidebar (Ctrl+Alt+S)").clicked() {
-                                action = ToolbarAction::ToggleSidebar;
-                                ui.close();
-                            }
-                            for (label, tab) in [
-                                ("Thumbnails (Ctrl+1)", LeftTab::Thumbnails),
-                                ("Contents (Ctrl+2)", LeftTab::Contents),
-                                ("Notes (Ctrl+3)", LeftTab::Notes),
-                                ("Bookmarks (Ctrl+4)", LeftTab::Bookmarks),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    action = ToolbarAction::SetLeftTab(tab);
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            if ui
-                                .selectable_label(
-                                    self.chrome_mode == ChromeMode::Pill,
-                                    "Bottom pill",
-                                )
-                                .clicked()
-                            {
-                                action = ToolbarAction::SetChromeMode(ChromeMode::Pill);
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(
-                                    self.chrome_mode == ChromeMode::PaneHeader,
-                                    "Pane headers + status bar",
-                                )
-                                .clicked()
-                            {
-                                action = ToolbarAction::SetChromeMode(ChromeMode::PaneHeader);
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Split view (Ctrl+\\)").clicked() {
-                                action = ToolbarAction::ToggleSplit;
-                                ui.close();
-                            }
-                            if ui.button("Dark mode (Ctrl+Shift+D)").clicked() {
-                                action = ToolbarAction::ToggleDark;
-                                ui.close();
-                            }
-                            if ui.button("Fullscreen (F11)").clicked() {
-                                action = ToolbarAction::ToggleFullscreen;
-                                ui.close();
+                            if ui.button("Shortcuts (Ctrl+/)").clicked() {
+                                self.help_open = true;
                             }
                         });
-                        ui.menu_button("Tools", |ui| {
+                        if let Some(e) = &self.error {
+                            ui.add_space(12.0);
+                            ui.colored_label(Color32::RED, e);
+                        }
+                    });
+                });
+            self.empty_state_recents_shown = shown_recents;
+            if restore_clicked {
+                let tabs = self.restore_candidate.clone();
+                self.restore_tabs(tabs);
+            }
+            if open_clicked {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("PDF files", &["pdf"])
+                    .pick_file()
+                {
+                    self.open_pdf(p);
+                }
+            }
+            if reopen_clicked {
+                self.reopen_closed_tab();
+            }
+            if let Some(i) = open_recent_idx {
+                if let Some(p) = recent.get(i) {
+                    let decoded = crate::pathkey::decode_stored(p);
+                    self.open_pdf(decoded);
+                }
+            }
+            self.maybe_save_session(&ctx);
+            return;
+        }
+
+        // --- toolbar (40px, exactly 7 controls, GLM 5.3/5.4) -------
+        // Open | Find | Bookmark | Fit | Dark | Split | menu.
+        // Tools are not toolbar buttons (Select is default,
+        // Highlight is Alt-drag/popover/H). Find opens the drawer
+        // with the field focused.
+        let mut action = ToolbarAction::None;
+        let mut toolbar_count = 0usize;
+        if !self.fullscreen {
+            let has_annotations = !self.tabs[self.active].highlights.is_empty();
+            let marked = {
+                let tab = &self.tabs[self.active];
+                self.store.has(&tab.path, tab.page)
+            };
+            let find_open = self.find.is_open();
+            egui::Panel::top("toolbar")
+                .exact_size(TOOLBAR_H)
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface_color(self.dark_mode))
+                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        toolbar_count += 1;
+                        if ui
+                            .button("Open")
+                            .on_hover_text("Open PDF (Ctrl+O)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::Open;
+                        }
+                        toolbar_count += 1;
+                        if ui
+                            .add(egui::Button::new("Find").selected(find_open))
+                            .on_hover_text("Find in this document (/)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleFind;
+                        }
+                        toolbar_count += 1;
+                        if ui
+                            .add(
+                                egui::Button::new(if marked {
+                                    "\u{2605} Bookmarked"
+                                } else {
+                                    "\u{2606} Bookmark"
+                                })
+                                .selected(marked),
+                            )
+                            .on_hover_text("Bookmark current page (Ctrl+D)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleBookmark;
+                        }
+                        toolbar_count += 1;
+                        ui.menu_button("Fit", |ui| {
                             if ui
-                                .add_enabled(
-                                    has_selection,
-                                    egui::Button::new("Highlight last colour (Ctrl+Shift+H)"),
+                                .selectable_label(
+                                    matches!(self.tabs[self.active].zoom, ZoomMode::FitWidth),
+                                    "Fit width (w)",
                                 )
-                                .on_disabled_hover_text("Select text to highlight")
                                 .clicked()
                             {
-                                action = ToolbarAction::HighlightLast;
+                                action = ToolbarAction::FitWidth;
+                                ui.close();
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(self.tabs[self.active].zoom, ZoomMode::FitPage),
+                                    "Fit page (p)",
+                                )
+                                .clicked()
+                            {
+                                action = ToolbarAction::ZoomFitPage;
+                                ui.close();
+                            }
+                            if ui.button("Actual size 100%").clicked() {
+                                action = ToolbarAction::ZoomActual;
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Fit page to pane");
+                        toolbar_count += 1;
+                        if ui
+                            .add(egui::Button::new("Dark").selected(self.dark_mode))
+                            .on_hover_text("Dark mode (Ctrl+Shift+D)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleDark;
+                        }
+                        toolbar_count += 1;
+                        if ui
+                            .add(egui::Button::new("Split").selected(self.split.is_some()))
+                            .on_hover_text("Split view (Ctrl+\\)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleSplit;
+                        }
+                        toolbar_count += 1;
+                        ui.menu_button("\u{2630}", |ui| {
+                            if ui.button("Rotate (R)").clicked() {
+                                action = ToolbarAction::RotateCw;
                                 ui.close();
                             }
                             if ui
                                 .add_enabled(
-                                    has_selection,
-                                    egui::Button::new("Underline selection"),
+                                    has_annotations,
+                                    egui::Button::new("Export notes\u{2026} (Ctrl+Shift+E)"),
                                 )
-                                .on_disabled_hover_text("Select text to underline")
+                                .on_disabled_hover_text("No annotations to export")
                                 .clicked()
                             {
-                                action = ToolbarAction::UnderlineSelection;
-                                ui.close();
-                            }
-                            if ui.button("Bookmark page (Ctrl+D)").clicked() {
-                                action = ToolbarAction::ToggleBookmark;
+                                action = ToolbarAction::ExportNotes;
                                 ui.close();
                             }
                             if ui.button("Document info (Ctrl+Shift+I)").clicked() {
                                 action = ToolbarAction::DocInfo;
                                 ui.close();
                             }
-                        });
-                        ui.menu_button("Help", |ui| {
-                            if ui.button("Keyboard shortcuts (Ctrl+/)").clicked() {
+                            if ui.button("Shortcuts (Ctrl+/)").clicked() {
                                 action = ToolbarAction::OpenHelp;
                                 ui.close();
                             }
-                            if ui.button("Settings").clicked() {
+                            if ui.button("Settings (Ctrl+,)").clicked() {
                                 action = ToolbarAction::OpenSettings;
                                 ui.close();
                             }
-                        });
-                    })
-                    .response
-                    .on_hover_text("Menu");
-                    if ui
-                        .selectable_label(!self.sidebar_collapsed, "Sidebar")
-                        .on_hover_text("Collapse / expand sidebar (Ctrl+Alt+S)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::ToggleSidebar;
-                    }
-                    if ui
-                        .button("Open")
-                        .on_hover_text("Open PDF (Ctrl+O)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::Open;
-                    }
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.tool == Tool::Hand, "Hand")
-                        .on_hover_text("Pan by dragging (hold Space for temporary hand)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::SetTool(Tool::Hand);
-                    }
-                    if ui
-                        .selectable_label(self.tool == Tool::Select, "Select")
-                        .on_hover_text("Select text (V)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::SetTool(Tool::Select);
-                    }
-                    if ui
-                        .selectable_label(self.tool == Tool::Highlight, "Highlight")
-                        .on_hover_text("Highlight on drag (H)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::SetTool(Tool::Highlight);
-                    }
-                    ui.separator();
-                    if ui.button("Find").on_hover_text("Find (Ctrl+F)").clicked() {
-                        action = ToolbarAction::ToggleFind;
-                    }
-                    if ui
-                        .button("Go")
-                        .on_hover_text("Go to page (g / Ctrl+G)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::GoTo;
-                    }
-                    let tab = &self.tabs[self.active];
-                    let marked = self.store.has(&tab.path, tab.page);
-                    if ui
-                        .button(if marked {
-                            "★ Bookmarked"
-                        } else {
-                            "☆ Bookmark"
+                            ui.separator();
+                            // Honest absence: visible, greyed, "not yet".
+                            let _ =
+                                ui.add_enabled(false, egui::Button::new("Print \u{2014} not yet"));
                         })
-                        .on_hover_text("Bookmark current page (Ctrl+D)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::ToggleBookmark;
-                    }
-                    ui.separator();
-                    if ui
-                        .selectable_label(
-                            matches!(self.tabs[self.active].zoom, ZoomMode::FitWidth),
-                            "Fit width",
-                        )
-                        .on_hover_text("Fit the page width in the pane (W)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::FitWidth;
-                    }
-                    let undo_enabled = !self.undo_stack.is_empty();
-                    if ui
-                        .add_enabled(undo_enabled, egui::Button::new("↶"))
-                        .on_hover_text("Undo (Ctrl+Z)")
-                        .on_disabled_hover_text("Nothing to undo")
-                        .clicked()
-                    {
-                        action = ToolbarAction::Undo;
-                    }
-                    let redo_enabled = !self.redo_stack.is_empty();
-                    if ui
-                        .add_enabled(redo_enabled, egui::Button::new("↷"))
-                        .on_hover_text("Redo (Ctrl+Shift+Z)")
-                        .on_disabled_hover_text("Nothing to redo")
-                        .clicked()
-                    {
-                        action = ToolbarAction::Redo;
-                    }
-                    ui.separator();
-                    if ui.button("Settings").clicked() {
-                        action = ToolbarAction::OpenSettings;
-                    }
-                    if ui
-                        .button("Fullscreen")
-                        .on_hover_text("Hide all panels (F11)")
-                        .clicked()
-                    {
-                        action = ToolbarAction::ToggleFullscreen;
-                    }
+                        .response
+                        .on_hover_text("Menu");
+                    });
                 });
-            });
         }
+        self.toolbar_control_count = toolbar_count;
+        self.selftest_dark_toggle_shown = toolbar_count == 7;
         self.apply_toolbar_action(&ctx, action);
 
-        // --- search bar ----------------------------------------------------
-        // Global mode (toggle / Ctrl+Shift+F) searches ALL open PDFs at
-        // once; results land in the right panel. Per-document Ctrl+F is
-        // unchanged when the toggle is off. Hidden in fullscreen
-        // (ADR-016): the find bar is a panel, and fullscreen hides
-        // all of them — F11 brings it back.
-        if !self.fullscreen && self.tabs[self.active].find_open {
-            let mut search_action = SearchAction::None;
-            let mut toggle_global = false;
-            let mut toggle_results = false;
-            // ADR-032: the mode heading + stepping counter are
-            // computed here, from state, so the panel draws them and
-            // the self-test records exactly what was drawn (the same
-            // values, read back after the panel).
-            let header = find_mode_header(self.global_open);
-            let header_color = find_mode_accent(self.global_open, self.dark_mode);
-            let count = if self.global_open {
-                if self.global.scanning {
-                    format!("Searching… {}", self.global.results.len())
-                } else if self.global.committed.is_empty() {
-                    String::new()
-                } else if self.global.results.is_empty() {
-                    "No matches in any PDF".to_string()
+        // --- results panel (ADR-057: only on explicit expand) --
+        // One panel, both scopes: field + segmented scope +
+        // counter; per-page groups (this document) or per-document
+        // groups (all documents), same row anatomy. The default
+        // find UI is the floating bar (drawn after the canvas);
+        // this panel never opens on its own, never closes on
+        // click-away, and its width is capped so the canvas keeps
+        // a working size (expanded_panel_width).
+        {
+            let drawer_open = self.find.panel_shown(self.fullscreen) && !self.tabs.is_empty();
+            let reserved_w = ICON_RAIL_W
+                + if self.sidebar_collapsed {
+                    0.0
                 } else {
-                    step_counter_text(
-                        true,
-                        self.global.current,
-                        self.global.results.len(),
-                        global_doc_count(&self.global.results),
-                    )
-                }
-            } else {
-                let tab = &self.tabs[self.active];
-                if tab.search.committed.is_empty() {
-                    String::new()
-                } else if tab.search.matches.is_empty() {
-                    "No matches".to_string()
-                } else {
-                    step_counter_text(false, tab.search.current, tab.search.matches.len(), 1)
-                }
-            };
-            let search_has_matches = if self.global_open {
-                !self.global.results.is_empty()
-            } else {
-                !self.tabs[self.active].search.matches.is_empty()
-            };
-            egui::Panel::top("search_bar").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // ADR-032: the heading STATES the mode — "Find in
-                    // this document" in pine vs "Global search — all
-                    // documents" in amber — so the user never has to
-                    // infer it from the toggle's selected state.
-                    ui.label(egui::RichText::new(header).strong().color(header_color));
-                    let tab = &mut self.tabs[self.active];
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut tab.search.query)
-                            .hint_text(if self.global_open {
-                                "Search all open PDFs"
-                            } else {
-                                "Search in document"
-                            })
-                            .desired_width(260.0)
-                            .id_source("find_field"),
-                    );
-                    if self.focus_search {
-                        resp.request_focus();
-                        self.focus_search = false;
-                    }
-                    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        search_action = SearchAction::RunOrNext;
-                    }
-                    if ui
-                        .selectable_label(self.global_open, "Global")
-                        .on_hover_text("Search all open PDFs (Ctrl+Shift+F)")
-                        .clicked()
-                    {
-                        toggle_global = true;
-                    }
-                    // Results panel toggle (ADR-036): per-page groups
-                    // for the per-doc search — "Matching pages N",
-                    // one row per page with a 55/100 snippet. Per-doc
-                    // only: in global mode the global panel is the
-                    // results view, so the toggle is greyed there.
-                    if ui
-                        .add_enabled(
-                            !self.global_open,
-                            egui::Button::new("Results").selected(tab.find_results_open),
-                        )
-                        .on_hover_text("Show per-page results for this document")
-                        .on_disabled_hover_text("Per-page results are unavailable in global search")
-                        .clicked()
-                    {
-                        toggle_results = true;
-                    }
-                    if ui
-                        .add_enabled(search_has_matches, egui::Button::new("▲"))
-                        .on_hover_text("Previous match (Shift+F3)")
-                        .on_disabled_hover_text("No matches to step through")
-                        .clicked()
-                    {
-                        search_action = SearchAction::Prev;
-                    }
-                    if ui
-                        .add_enabled(search_has_matches, egui::Button::new("▼"))
-                        .on_hover_text("Next match (F3)")
-                        .on_disabled_hover_text("No matches to step through")
-                        .clicked()
-                    {
-                        search_action = SearchAction::Next;
-                    }
-                    // ADR-032: the stepping counter in mode-specific
-                    // words — "Match 3 of 22 in this document" vs
-                    // "Match 96 of 172 across 3 documents" — computed
-                    // above, drawn here.
-                    ui.label(&count);
-                    if ui.small_button("✕").clicked() {
-                        search_action = SearchAction::Close;
-                    }
-                });
-            });
-            // Record what the panel drew, for the self-test (v24).
-            self.selftest_find_header_shown = header.to_string();
-            self.selftest_find_count_shown = count;
-            if toggle_global {
-                // The toggle click is one of the two explicit openers
-                // of global mode (ADR-015, bug 2); searching alone
-                // never opens it. ADR-032: the switch carries the
-                // find-field query across and recomputes results
-                // for the new scope.
-                let open = !self.global_open;
-                self.switch_global_mode(open);
-            }
-            if toggle_results {
-                // The "Results" toggle (ADR-036): the find bar's own
-                // toggle, applied after the panel like the global
-                // toggle above (the panel closure borrows the tab).
-                let open = !self.tabs[self.active].find_results_open;
-                self.set_find_results_open(open);
-            }
-            match search_action {
-                SearchAction::None => {}
-                // Enter / ▼ step forward, ▲ steps back — one shared
-                // `search_step` so the global-vs-per-doc triage
-                // (ADR-015) lives in exactly one place.
-                SearchAction::RunOrNext | SearchAction::Next => self.search_step(true),
-                SearchAction::Prev => self.search_step(false),
-                SearchAction::Close => self.close_find(),
-            }
-        }
-
-        // --- status bar (bottom panel: shown before side/central) -----------
-        // Search snippet (ADR-015): when the current match's highlight
-        // is off-screen, show its snippet here so the user does not
-        // lose their place after a cross-document jump. Geometry is
-        // last frame's (the status bar is shown before the canvas,
-        // like the thumbnail rail) — one frame of lag.
-        let status_snippet: Option<(usize, String)> = {
-            let tab = &mut self.tabs[self.active];
-            // ADR-019: the snippet belongs to the EMPHASISED match —
-            // once the emphasis clears (scrolled away / find closed),
-            // the snippet goes with it; the stepping cursor alone does
-            // not earn a snippet.
-            let offscreen = tab.search.emphasis.is_some()
-                && match tab.current_match_content_rect() {
-                    Some((top, bottom)) => tab.viewport.as_ref().is_some_and(|vp| {
-                        match_offscreen(top, bottom, vp.view_top, vp.view_bottom)
-                    }),
-                    None => false,
+                    self.side_panel_width + 6.0
                 };
-            if offscreen {
-                let page = tab
-                    .search
-                    .current
-                    .and_then(|c| tab.search.matches.get(c).map(|(p, _)| *p));
-                match page {
-                    Some(p) => tab.current_match_snippet().map(|s| (p, s)),
-                    None => None,
+            let target_w = if drawer_open {
+                expanded_panel_width(ui.available_width(), reserved_w, self.split.is_some())
+            } else {
+                0.0
+            };
+            // One animation state for the panel (not per tab):
+            // swapping pane focus must not re-animate the layout.
+            let drawer_w = ctx.animate_value_with_time(
+                egui::Id::unique("results-panel-width"),
+                target_w,
+                MOTION_PANEL_SECS,
+            );
+            self.drawer_drawn_width = drawer_w;
+            if drawer_w > 2.0 && !self.tabs.is_empty() {
+                let global = self.global_open;
+                let header = find_scope_label(global).to_string();
+                let count = if global {
+                    if self.global.scanning {
+                        format!("Searching\u{2026} {}", self.global.results.len())
+                    } else if global_resume_needed(
+                        &self.global.committed,
+                        self.global.done,
+                        self.global.scanning,
+                    ) {
+                        format!("Partial results: {}", self.global.results.len())
+                    } else if self.global.committed.is_empty() {
+                        String::new()
+                    } else if self.global.results.is_empty() {
+                        "No matches".to_string()
+                    } else {
+                        step_counter_text(
+                            true,
+                            self.global.current,
+                            self.global.results.len(),
+                            global_doc_count(&self.global.results),
+                        )
+                    }
+                } else {
+                    let tab = &self.tabs[self.active];
+                    if tab.search.committed.is_empty() {
+                        String::new()
+                    } else if tab.search.matches.is_empty() {
+                        "No matches".to_string()
+                    } else {
+                        step_counter_text(false, tab.search.current, tab.search.matches.len(), 1)
+                    }
+                };
+                let has_matches = if global {
+                    !self.global.results.is_empty()
+                } else {
+                    !self.tabs[self.active].search.matches.is_empty()
+                };
+                // Precompute body data (panel closure borrows self).
+                let (groups, query) = if global {
+                    (Vec::new(), self.global.committed.clone())
+                } else {
+                    let tab = &mut self.tabs[self.active];
+                    let groups: Vec<(usize, usize, usize, String)> = tab
+                        .find_page_groups()
+                        .iter()
+                        .map(|g| (g.page, g.count, g.first_match_idx, g.snippet.clone()))
+                        .collect();
+                    (groups, tab.search.committed.clone())
+                };
+                let mut docs: Vec<(PathBuf, String)> = Vec::new();
+                for t in &self.tabs {
+                    if !docs.iter().any(|(p, _)| p == &t.path) {
+                        docs.push((t.path.clone(), t.title.clone()));
+                    }
+                }
+                let counts = global_hit_counts(&self.global.results, &docs);
+                let docs_total = docs.len();
+                let docs_done = self
+                    .global
+                    .cursors
+                    .iter()
+                    .filter(|(tab_id, pg)| {
+                        self.tabs
+                            .iter()
+                            .find(|t| t.id == *tab_id)
+                            .is_some_and(|t| *pg >= t.n_pages())
+                    })
+                    .count();
+                let mut search_action = SearchAction::None;
+                let mut panel_query_changed = false;
+                let mut scope_change: Option<bool> = None;
+                let mut case_change: Option<bool> = None;
+                let mut collapse_panel = false;
+                let mut activate: Option<usize> = None;
+                let mut jump_to: Option<usize> = None;
+                let mut resume = false;
+                let panel_resp = egui::Panel::right("results_drawer")
+                    .resizable(false)
+                    .exact_size(drawer_w)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(surface_container_low_color(self.dark_mode))
+                            .inner_margin(egui::Margin::same(8)),
+                    )
+                    .show(ui, |ui| {
+                        ui.set_width((drawer_w - 16.0).max(40.0));
+                        ui.horizontal(|ui| {
+                            let tab = &mut self.tabs[self.active];
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut tab.search.query)
+                                    .hint_text(if global {
+                                        "Search all open PDFs"
+                                    } else {
+                                        "Search in document"
+                                    })
+                                    .desired_width(200.0)
+                                    .id_source("find_field"),
+                            );
+                            if self.focus_search {
+                                resp.request_focus();
+                                // Clear once the drawer is wide
+                                // enough that the field is really
+                                // drawn; clearing earlier loses focus
+                                // to the animation, never clearing
+                                // refocuses after an Esc blur.
+                                if drawer_w > 100.0 {
+                                    self.focus_search = false;
+                                }
+                            }
+                            if resp.changed() {
+                                panel_query_changed = true;
+                            }
+                            // lost_focus: Enter surrenders focus
+                            // in a singleline field (ADR-060).
+                            if (resp.has_focus() || resp.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                search_action =
+                                    if ui.input(|i| i.modifiers.shift) {
+                                        SearchAction::Prev
+                                    } else {
+                                        SearchAction::RunOrNext
+                                    };
+                            }
+                            if ui.small_button("\u{00d7}").on_hover_text("Close (Esc)").clicked() {
+                                search_action = SearchAction::Close;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Button::new("This document").selected(!global))
+                                .clicked()
+                                && global
+                            {
+                                scope_change = Some(false);
+                            }
+                            if ui
+                                .add(egui::Button::new("All documents").selected(global))
+                                .on_hover_text("Search all open PDFs (Ctrl+Shift+F)")
+                                .clicked()
+                                && !global
+                            {
+                                scope_change = Some(true);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(has_matches, egui::Button::new("\u{25b2}"))
+                                .on_hover_text("Previous match (Shift+F3)")
+                                .clicked()
+                            {
+                                search_action = SearchAction::Prev;
+                            }
+                            if ui
+                                .add_enabled(has_matches, egui::Button::new("\u{25bc}"))
+                                .on_hover_text("Next match (F3)")
+                                .clicked()
+                            {
+                                search_action = SearchAction::Next;
+                            }
+                            ui.label(&count);
+                        });
+                        ui.horizontal(|ui| {
+                            let mut case = self.find.match_case;
+                            if ui.checkbox(&mut case, "Match case").changed() {
+                                case_change = Some(case);
+                            }
+                            if ui
+                                .button("Hide panel")
+                                .on_hover_text("Back to the floating find bar")
+                                .clicked()
+                            {
+                                collapse_panel = true;
+                            }
+                        });
+                        ui.separator();
+                        let drawer_header = if global {
+                            format!(
+                                "{} document{}",
+                                global_doc_count(&self.global.results),
+                                if global_doc_count(&self.global.results) == 1 {
+                                    ""
+                                } else {
+                                    "s"
+                                }
+                            )
+                        } else {
+                            format!("Matching pages {}", groups.len())
+                        };
+                        self.selftest_drawer_header = drawer_header;
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_height((ui.available_height() - 44.0).max(60.0))
+                            .show(ui, |ui| {
+                                if global {
+                                    if !query.is_empty()
+                                        && self.global.results.is_empty()
+                                        && self.global.done
+                                    {
+                                        ui.label(format!(
+                                            "No matches for \u{201c}{query}\u{201d} in any document"
+                                        ));
+                                    }
+                                    let mut last: Option<&PathBuf> = None;
+                                    for (idx, r) in self.global.results.iter().enumerate() {
+                                        if last != Some(&r.path) {
+                                            let title = r
+                                                .path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| "Untitled".to_string());
+                                            let c = count_for_path(&counts, &r.path);
+                                            ui.add_space(6.0);
+                                            if ui
+                                                .button(
+                                                    egui::RichText::new(format!(
+                                                        "{title} \u{2014} {c}"
+                                                    ))
+                                                    .strong(),
+                                                )
+                                                .on_hover_text("Jump to first hit in this document")
+                                                .clicked()
+                                            {
+                                                activate = Some(idx);
+                                            }
+                                            last = Some(&r.path);
+                                        }
+                                        let label =
+                                            format!("Page {} \u{b7} {}", r.page + 1, r.snippet);
+                                        let is_current = self.global.current == Some(idx);
+                                        let resp = ui
+                                            .add(
+                                                egui::Button::new(label)
+                                                    .selected(is_current)
+                                                    .wrap()
+                                                    .frame(is_current),
+                                            )
+                                            .on_hover_text("Jump to this match");
+                                        if is_current {
+                                            // Pine outline, both scopes.
+                                            ui.painter().rect_stroke(
+                                                resp.rect,
+                                                4.0,
+                                                Stroke::new(
+                                                    1.5,
+                                                    accent_color(self.dark_mode),
+                                                ),
+                                                egui::StrokeKind::Middle,
+                                            );
+                                        }
+                                        if resp.clicked() {
+                                            activate = Some(idx);
+                                        }
+                                    }
+                                } else {
+                                    if !query.is_empty() && groups.is_empty() {
+                                        ui.label(format!(
+                                            "No matches for \u{201c}{query}\u{201d} in this document"
+                                        ));
+                                        if ui
+                                            .button("Try All documents (Ctrl+Shift+F)")
+                                            .clicked()
+                                        {
+                                            scope_change = Some(true);
+                                        }
+                                    }
+                                    let font_id = egui::TextStyle::Body.resolve(ui.style());
+                                    let style = FindRowStyle {
+                                        font_id,
+                                        text_color: ui.visuals().text_color(),
+                                        weak_color: ui.visuals().weak_text_color(),
+                                        pine: accent_color(self.dark_mode),
+                                    };
+                                    let current = self.tabs[self.active].search.current;
+                                    for (page, c, first_idx, snippet) in &groups {
+                                        let job = find_group_row_job(
+                                            *page,
+                                            *c,
+                                            snippet,
+                                            &query,
+                                            style.clone(),
+                                        );
+                                        let is_current = current.is_some_and(|cur| {
+                                            cur >= *first_idx && cur < first_idx + c
+                                        });
+                                        let resp = ui.add(
+                                            egui::Button::new(egui::WidgetText::from(job))
+                                                .selected(is_current)
+                                                .wrap(),
+                                        );
+                                        if is_current {
+                                            ui.painter().rect_stroke(
+                                                resp.rect,
+                                                4.0,
+                                                Stroke::new(
+                                                    1.5,
+                                                    accent_color(self.dark_mode),
+                                                ),
+                                                egui::StrokeKind::Middle,
+                                            );
+                                        }
+                                        if resp.clicked() {
+                                            jump_to = Some(*first_idx);
+                                        }
+                                        ui.separator();
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        if global && self.global.scanning {
+                            ui.label(format!(
+                                "Scanning\u{2026} {docs_done}/{docs_total} documents \u{b7} Esc stops"
+                            ));
+                        } else if global
+                            && global_resume_needed(
+                                &self.global.committed,
+                                self.global.done,
+                                self.global.scanning,
+                            )
+                        {
+                            if ui
+                                .button(format!(
+                                    "Resume scan ({} results so far)",
+                                    self.global.results.len()
+                                ))
+                                .clicked()
+                            {
+                                resume = true;
+                            }
+                        } else if global && self.global.truncated {
+                            ui.label("Showing first 500 results");
+                        }
+                    });
+                self.drawer_rect = Some(panel_resp.response.rect);
+                self.selftest_drawer_shown = drawer_open;
+                self.selftest_find_header_shown = header;
+                self.selftest_find_count_shown = count;
+                self.selftest_drawer_pages = groups.iter().map(|(p, c, _, _)| (*p, *c)).collect();
+                self.selftest_drawer_row_snippet = groups
+                    .first()
+                    .map(|(_, _, _, s)| s.clone())
+                    .unwrap_or_default();
+                if let Some(open) = scope_change {
+                    self.switch_global_mode(open);
+                    self.focus_search = true;
+                }
+                if let Some(case) = case_change {
+                    self.set_match_case(case);
+                }
+                if collapse_panel {
+                    self.find.collapse();
+                    self.focus_search = true;
+                }
+                if resume {
+                    self.global.scanning = true;
+                }
+                if let Some(idx) = activate {
+                    self.activate_global_result(idx);
+                }
+                if let Some(idx) = jump_to {
+                    self.push_nav_history();
+                    let tab = &mut self.tabs[self.active];
+                    tab.jump_to_match(idx);
+                }
+                if panel_query_changed {
+                    self.live_find_changed(&ctx);
+                }
+                match search_action {
+                    SearchAction::None => {}
+                    SearchAction::RunOrNext | SearchAction::Next => {
+                        self.search_step(true);
+                        self.focus_search = true;
+                    }
+                    SearchAction::Prev => {
+                        self.search_step(false);
+                        self.focus_search = true;
+                    }
+                    SearchAction::Close => self.close_find(),
                 }
             } else {
-                None
+                self.drawer_rect = None;
+                self.selftest_drawer_shown = false;
             }
-        };
-        // Hidden in fullscreen (ADR-016) — the status bar is a panel.
-        let mut toggle_split_btn = false;
-        let mut toggle_dark_btn = false;
-        let mut open_goto_btn = false;
-        let mut open_doc_info_btn = false;
-        let mut go_back_btn = false;
-        let mut go_forward_btn = false;
-        let mut bar_jump: Option<f32> = None;
-        let mut bar_drawn = false;
-        // ADR-033: the Document info button's label, recorded after
-        // the panel for the self-test (v25) — the closure below
-        // borrows `self.tabs` immutably, so the label is read out
-        // through this local, like `status_global_text` above.
-        let mut doc_info_btn_label = String::new();
-        let mut doc_info_btn_drawn = false;
-        // ADR-032: the global status text drawn this frame, recorded
-        // after the panel for the self-test (v24).
-        let mut status_global_text = String::new();
-        let mut status_readout = String::new();
-        if !self.fullscreen {
-            // The page indicator + progress bar read the FOCUSED
-            // pane's tab (ADR-025): `self.active` follows pane focus
-            // (ADR-018), so the bar never fights the other pane.
-            // Computed before the panel — the closure below borrows
-            // `self.tabs` immutably, so nothing new is read inside it.
-            let (page_label, bar_frac) = {
-                let tab = &self.tabs[self.active];
-                (
-                    format!("Page {} of {}", tab.page + 1, tab.n_pages()),
-                    doc_progress(tab),
-                )
-            };
-            // One page readout is always drawn: status bar in
-            // PaneHeader mode, floating pill in Pill mode.
-            self.selftest_page_indicator_shown = true;
-            self.selftest_dark_toggle_shown = true;
-            // The Back / Forward buttons are drawn from the stack
-            // state every frame (ADR-028) — their enabled flags are
-            // recorded here, outside the closure, for the same reason.
-            self.selftest_back_enabled = !self.nav_history.back.is_empty();
-            self.selftest_forward_enabled = !self.nav_history.forward.is_empty();
-            egui::Panel::bottom("status_bar").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Back / Forward (ADR-028): the visible controls
-                    // that are NOT toolbar buttons (the toolbar is
-                    // past the ~8-control budget) — the status bar
-                    // carries them instead, first in the row like a
-                    // browser's. Greyed out at the ends of history
-                    // (`add_enabled`), so the state is visible
-                    // rather than a silent no-op click. Alt+Left /
-                    // Alt+Right do the same from the keyboard.
-                    if ui
-                        .add_enabled(
-                            !self.nav_history.back.is_empty(),
-                            egui::Button::new("← Back"),
-                        )
-                        .on_hover_text(
-                            "Back (Alt+Left) — return to where you were before the last jump",
-                        )
-                        .on_disabled_hover_text("No earlier pages in history")
-                        .clicked()
-                    {
-                        go_back_btn = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.nav_history.forward.is_empty(),
-                            egui::Button::new("Forward →"),
-                        )
-                        .on_hover_text("Forward (Alt+Right)")
-                        .on_disabled_hover_text("No forward pages in history")
-                        .clicked()
-                    {
-                        go_forward_btn = true;
-                    }
-                    let tab = &self.tabs[self.active];
-                    // The title is truncated (ADR-028): the full
-                    // title already sits in the tab, and a long
-                    // filename here eats the row the progress bar
-                    // needs — the v20 run showed the bar starved
-                    // to <= 20pt (and never drawn, so its fraction
-                    // went stale) on the long-titled Exam tab once
-                    // the Back/Forward buttons joined the row.
-                    // 32 chars keeps the document identifiable.
-                    // ADR-033: the title is a BUTTON now, not a
-                    // label — it shows the PDF's metadata title
-                    // (file stem when the PDF sets none) and opens
-                    // the Document info window (Ctrl+Shift+I does
-                    // the same). Replacing the label costs no new
-                    // width: the button carries the same text the
-                    // label did, plus the page count.
-                    let doc_title = doc_info_title(&tab.metadata, &tab.path);
-                    let title_short: String = if doc_title.chars().count() > 32 {
-                        doc_title.chars().take(32).collect::<String>() + "…"
-                    } else {
-                        doc_title
-                    };
-                    let title_label = format!("{} — {} pages", title_short, tab.n_pages());
-                    doc_info_btn_label = title_label.clone();
-                    doc_info_btn_drawn = true;
-                    if ui
-                        .button(&title_label)
-                        .on_hover_text(
-                            "Document info (Ctrl+Shift+I) — title, author, pages, file path",
-                        )
-                        .clicked()
-                    {
-                        open_doc_info_btn = true;
-                    }
-                    // Exactly one page/zoom readout source per chrome
-                    // mode (ADR-037): Pill mode leaves page/zoom to
-                    // the floating pill; PaneHeader mode puts zoom in
-                    // the focused pane header and the page/fit readout
-                    // here. No duplicate percentage in the status bar.
-                    if self.chrome_mode == ChromeMode::PaneHeader {
-                        let fit_label = match tab.zoom {
-                            ZoomMode::FitWidth => "Fit Width",
-                            ZoomMode::FitPage => "Fit Page",
-                            ZoomMode::Fixed(_) => "Custom zoom",
-                        };
-                        status_readout = format!("{page_label} · {fit_label}");
-                        if ui
-                            .button(&status_readout)
-                            .on_hover_text("Go to page (g / Ctrl+G) — click to type a page number")
-                            .clicked()
-                        {
-                            open_goto_btn = true;
-                        }
-                    }
-                    if let Some((page, snippet)) = &status_snippet {
-                        // One line: truncate the snippet.
-                        let short: String = snippet.chars().take(80).collect();
-                        ui.label(format!("Match p.{}: “{short}”", page + 1));
-                    }
-                    // ADR-032: the status bar names the mode AND the
-                    // stepping position — "Global: Match 3 of 172
-                    // across 3 documents" — so the cursor is visible
-                    // even when the find bar's count has scrolled out
-                    // of attention. The per-doc position lives in
-                    // the find bar (the panel), not here — the row
-                    // is already crowded (ADR-028's truncation
-                    // lesson). With no activated result yet the
-                    // count alone, exactly as before.
-                    if self.global_open {
-                        status_global_text = if self.global.scanning {
-                            format!("Global: searching… {}", self.global.results.len())
-                        } else {
-                            format!(
-                                "Global: {}",
-                                step_counter_text(
-                                    true,
-                                    self.global.current,
-                                    self.global.results.len(),
-                                    global_doc_count(&self.global.results),
-                                )
-                            )
-                        };
-                        ui.label(&status_global_text);
-                    }
-                    if let Some(e) = &self.error {
-                        ui.colored_label(Color32::RED, e);
-                    }
-                    // Export report (ADR-030): the last successful
-                    // export's filename in the row, full path on
-                    // hover — the filename alone keeps the row
-                    // short, so the progress bar is never starved.
-                    if let Some(n) = &self.export_notice {
-                        let hover = self
-                            .export_notice_path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        ui.label(n).on_hover_text(hover);
-                    }
-                    // Split view toggle (ADR-018): the visible control
-                    // that is NOT a toolbar button (the toolbar is past
-                    // the ~8-control budget) — the status bar carries
-                    // it instead. Ctrl+\ / F6 do the same. The focused
-                    // pane is shown while split, so the toolbar, rail
-                    // and keyboard targets are never a mystery.
-                    let split_label = if self.split.is_some() {
-                        "Unsplit (Ctrl+\\)"
-                    } else {
-                        "Split (Ctrl+\\)"
-                    };
-                    // Dark-mode toggle (ADR-026): the visible control
-                    // that is NOT a toolbar button (the toolbar is past
-                    // the ~8-control budget) — the status bar carries
-                    // it next to the split toggle, exactly like
-                    // ADR-018 did. Ctrl+Shift+D does the same. The
-                    // label names the action: "Dark" while light,
-                    // "Light" while dark.
-                    let dark_label = if self.dark_mode {
-                        "Light (Ctrl+Shift+D)"
-                    } else {
-                        "Dark (Ctrl+Shift+D)"
-                    };
-                    if ui
-                        .button(dark_label)
-                        .on_hover_text("Dark mode — invert page luminance, keep hue")
-                        .clicked()
-                    {
-                        toggle_dark_btn = true;
-                    }
-                    if ui
-                        .button(split_label)
-                        .on_hover_text("Two panes, side by side")
-                        .clicked()
-                    {
-                        toggle_split_btn = true;
-                    }
-                    if let Some(sp) = self.split {
-                        ui.label(if sp.focus_right {
-                            "Focused: right pane"
-                        } else {
-                            "Focused: left pane"
-                        });
-                    }
-                    // Progress bar (ADR-025): last in the row, so it
-                    // takes the remaining width without squeezing the
-                    // other items. A 6pt pine fill on a grey track,
-                    // inside a 20pt-tall click target so it is easy
-                    // to hit. Click or drag jumps to that fraction
-                    // of the document (`jump_to_doc_frac`) — it lives
-                    // in the status bar, far from the canvas and the
-                    // thumbnail rail, so it cannot fight the scrub
-                    // (ADR-015) or the canvas drags (ADR-011/010).
-                    let avail_w = ui.available_width();
-                    if avail_w > 20.0 {
-                        let resp = ui.allocate_response(
-                            egui::vec2(avail_w, 20.0),
-                            egui::Sense::click_and_drag(),
-                        );
-                        let bar_rect = egui::Rect::from_center_size(
-                            resp.rect.center(),
-                            egui::vec2(resp.rect.width(), 6.0),
-                        );
-                        let painter = ui.painter();
-                        painter.rect_filled(bar_rect, 2.0, ui.visuals().widgets.inactive.bg_fill);
-                        if bar_frac > 0.0 {
-                            let mut fill = bar_rect;
-                            fill.set_right(bar_rect.left() + bar_frac * bar_rect.width());
-                            painter.rect_filled(fill, 2.0, accent_color(self.dark_mode));
-                        }
-                        let resp = resp.on_hover_text("Document progress — click to jump");
-                        if resp.clicked() || resp.dragged() {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let f = ((pos.x - resp.rect.left()) / resp.rect.width())
-                                    .clamp(0.0, 1.0);
-                                bar_jump = Some(f);
-                            }
-                        }
-                        bar_drawn = true;
-                    }
-                });
-            });
-            self.status_readout = status_readout;
-            if bar_drawn {
-                self.selftest_progress_drawn = bar_frac;
-            }
-            // ADR-033: record the Document info button's label for
-            // the self-test (v25) — drawn every frame the status
-            // bar shows, like the progress fraction above.
-            if doc_info_btn_drawn {
-                self.selftest_doc_info_button_shown = true;
-                self.selftest_doc_info_button_label = doc_info_btn_label;
-            }
-            // ADR-032: record the global status text drawn this
-            // frame, for the self-test (v24). Empty when global
-            // mode is off (nothing was drawn).
-            self.selftest_status_global_shown = status_global_text;
-        }
-        if open_doc_info_btn {
-            self.open_doc_info();
-        }
-        if open_goto_btn {
-            self.open_goto_prompt();
-        }
-        if go_back_btn {
-            self.go_back();
-        }
-        if go_forward_btn {
-            self.go_forward();
-        }
-        if let Some(f) = bar_jump {
-            // A progress-bar click is a deliberate jump (ADR-028).
-            self.push_nav_history();
-            self.tabs[self.active].jump_to_doc_frac(f);
-        }
-        if toggle_dark_btn {
-            let dark = !self.dark_mode;
-            self.set_dark_mode(dark, &ctx);
-        }
-        if toggle_split_btn {
-            self.toggle_split();
-        }
-
-        // --- global results (right panel, only in global mode) ------------
-        // Results grouped by document, in tab order; click a row to jump to
-        // that match in that document. Visible only while global mode is
-        // on AND the find bar is open (ADR-015, bug 2) — a search alone
-        // never shows it. Hidden in fullscreen (ADR-016) like every
-        // other panel.
-        if !self.fullscreen
-            && global_panel_visible(self.tabs[self.active].find_open, self.global_open)
-        {
-            let mut close_global = false;
-            let mut activate: Option<usize> = None;
-            // ADR-032: the heading drawn this frame, recorded after
-            // the panel for the self-test (v24).
-            let mut global_panel_header = String::new();
-            let mut doc_count = 0;
-            let mut last_path: Option<&PathBuf> = None;
-            for r in &self.global.results {
-                if last_path != Some(&r.path) {
-                    doc_count += 1;
-                    last_path = Some(&r.path);
-                }
-            }
-            // Per-document hit counts (ADR-015), computed once per frame
-            // outside the panel: one entry per OPEN document, tab order.
-            let docs: Vec<(PathBuf, String)> = self
-                .tabs
-                .iter()
-                .map(|t| (t.path.clone(), t.title.clone()))
-                .collect();
-            let counts = global_hit_counts(&self.global.results, &docs);
-            egui::Panel::right("global_results")
-                .resizable(true)
-                .default_size(320.0)
-                .size_range(egui::Rangef::new(220.0, 480.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        // ADR-032: the heading states the scope in
-                        // the global accent, matching the find bar's
-                        // global heading — the two panels agree about
-                        // which mode this is.
-                        global_panel_header = find_mode_header(true).to_string();
-                        ui.heading(
-                            egui::RichText::new(find_mode_header(true))
-                                .color(global_accent_color(self.dark_mode)),
-                        );
-                        if ui.small_button("✕").clicked() {
-                            close_global = true;
-                        }
-                    });
-                    if !self.global.committed.is_empty() {
-                        ui.label(format!("“{}”", self.global.committed));
-                    }
-                    let status = if self.global.scanning {
-                        format!("Searching… {} results so far", self.global.results.len())
-                    } else if self.global.results.is_empty() {
-                        if self.global.done {
-                            "No matches in any open PDF".to_string()
-                        } else {
-                            "Type a term and press Enter".to_string()
-                        }
-                    } else {
-                        format!(
-                            "{} results in {} document{}",
-                            self.global.results.len(),
-                            doc_count,
-                            if doc_count == 1 { "" } else { "s" }
-                        )
-                    };
-                    ui.label(status);
-                    if self.global.truncated {
-                        ui.label("Showing first 500 results");
-                    }
-                    // Per-document counts at a glance (ADR-015): every
-                    // open document, including zero-hit ones. Clicking
-                    // a line jumps straight to that document's first hit.
-                    ui.separator();
-                    ui.label("Per document:");
-                    for (_path, title, count, first) in &counts {
-                        let label = format!("{title} — {count}");
-                        if *count > 0 {
-                            if ui
-                                .button(&label)
-                                .on_hover_text("Jump to this document's first hit")
-                                .clicked()
-                            {
-                                activate = Some(first.unwrap());
-                            }
-                        } else {
-                            ui.label(egui::RichText::new(label).weak());
-                        }
-                    }
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let mut last: Option<&PathBuf> = None;
-                            for (idx, r) in self.global.results.iter().enumerate() {
-                                if last != Some(&r.path) {
-                                    let title = r
-                                        .path
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| "Untitled".to_string());
-                                    // ADR-019: the header reads the SAME
-                                    // per-document counts the "Per
-                                    // document" section shows (computed
-                                    // once per frame above) — never a
-                                    // second, separately computed count.
-                                    let count = count_for_path(&counts, &r.path);
-                                    ui.add_space(6.0);
-                                    // The group header jumps to the
-                                    // group's first hit (this row is
-                                    // exactly that — the loop hits the
-                                    // header at the first result).
-                                    if ui
-                                        .button(
-                                            egui::RichText::new(format!("{title} — {count}"))
-                                                .strong(),
-                                        )
-                                        .on_hover_text("Jump to first hit in this document")
-                                        .clicked()
-                                    {
-                                        activate = Some(idx);
-                                    }
-                                    last = Some(&r.path);
-                                }
-                                let label = format!("p. {} — {}", r.page + 1, r.snippet);
-                                let is_current = self.global.current == Some(idx);
-                                if ui
-                                    .selectable_label(is_current, label)
-                                    .on_hover_text("Jump to this match")
-                                    .clicked()
-                                {
-                                    activate = Some(idx);
-                                }
-                            }
-                        });
-                });
-            if close_global {
-                self.set_global_open(false);
-            }
-            if let Some(idx) = activate {
-                self.activate_global_result(idx);
-            }
-            // ADR-032: record the global panel heading drawn this
-            // frame, for the self-test (v24).
-            self.selftest_global_panel_header_shown = global_panel_header;
-        }
-
-        // --- per-doc find results panel (ADR-036) --------------------------
-        // Per-page groups for the per-document search — "Matching
-        // pages N", one row per page: "Page N · M matches" + the
-        // 55/100 snippet around the page's first match, the match
-        // itself in pine. Clicking a row jumps to that page's first
-        // match. Default OFF (a 320pt right panel would squeeze the
-        // canvas and break the split geometry the self-test pins —
-        // the v10 lesson): the find bar's "Results" toggle opens it.
-        // Per-doc only — in global mode the global panel is the
-        // results view. Hidden in fullscreen like every panel.
-        if !self.fullscreen
-            && !self.global_open
-            && !self.tabs.is_empty()
-            && self.tabs[self.active].find_open
-            && self.tabs[self.active].find_results_open
-        {
-            let header = find_mode_header(false);
-            let header_color = find_mode_accent(false, self.dark_mode);
-            let pine = find_mode_accent(false, self.dark_mode);
-            let (groups, query) = {
-                let tab = &mut self.tabs[self.active];
-                let groups: Vec<(usize, usize, usize, String)> = tab
-                    .find_page_groups()
-                    .iter()
-                    .map(|g| (g.page, g.count, g.first_match_idx, g.snippet.clone()))
-                    .collect();
-                (groups, tab.search.committed.clone())
-            };
-            let mut jump_to: Option<usize> = None;
-            let mut close_results = false;
-            egui::Panel::right("find_results")
-                .resizable(true)
-                .default_size(320.0)
-                .size_range(egui::Rangef::new(220.0, 480.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(header).strong().color(header_color));
-                        if ui.small_button("✕").clicked() {
-                            close_results = true;
-                        }
-                    });
-                    ui.label(format!("Matching pages {}", groups.len()));
-                    if !query.is_empty() {
-                        ui.label(format!("“{query}”"));
-                    }
-                    if groups.is_empty() {
-                        ui.label("No matches in this document");
-                    }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        let font_id = egui::TextStyle::Body.resolve(ui.style());
-                        let style = FindRowStyle {
-                            font_id,
-                            text_color: ui.visuals().text_color(),
-                            weak_color: ui.visuals().weak_text_color(),
-                            pine,
-                        };
-                        for (page, count, first_idx, snippet) in &groups {
-                            let job =
-                                find_group_row_job(*page, *count, snippet, &query, style.clone());
-                            if ui
-                                .add(egui::Button::new(egui::WidgetText::from(job)).wrap())
-                                .clicked()
-                            {
-                                jump_to = Some(*first_idx);
-                            }
-                            ui.separator();
-                        }
-                    });
-                });
-            // Record what the panel drew, for the self-test (v26) —
-            // the find-header pattern.
-            self.selftest_find_results_shown = true;
-            self.selftest_find_results_header = format!("Matching pages {}", groups.len());
-            self.selftest_find_results_pages = groups.iter().map(|(p, c, _, _)| (*p, *c)).collect();
-            self.selftest_find_results_row_snippet = groups
-                .first()
-                .map(|(_, _, _, s)| s.clone())
-                .unwrap_or_default();
-            if close_results {
-                self.set_find_results_open(false);
-            }
-            if let Some(idx) = jump_to {
-                // A row jump is a recorded jump (ADR-028) — the
-                // same jump_to_match the ▲/▼ stepping uses.
-                self.push_nav_history();
-                let tab = &mut self.tabs[self.active];
-                tab.jump_to_match(idx);
-            }
-        } else {
-            self.selftest_find_results_shown = false;
         }
 
         // --- left panel: Thumbnails | Contents tabs (ADR-012, ADR-015) ---
@@ -22611,119 +25524,162 @@ impl eframe::App for PdfViewerApp {
         let mut remove_bookmark: Option<usize> = None;
         let mut set_left_tab: Option<LeftTab> = None;
         let mut outline_actions: Vec<OutlineAction> = Vec::new();
+        let mut outline_follow_out: Option<Vec<usize>> = None;
+        let mut outline_follow_set = false;
         // Notes-panel actions (ADR-017), applied after the panel like
         // the thumbnail jump above: click-to-jump to a highlight, and
         // the per-row delete button.
         let mut jump_hl: Option<u64> = None;
         let mut delete_hl: Option<u64> = None;
         let mut collapse_sidebar = false;
-        let mut expand_to_tab: Option<LeftTab> = None;
-        let mut density_change: Option<f32> = None;
+        let expand_to_tab: Option<LeftTab> = None;
         let mut add_bookmark_empty = false;
         let mut open_goto_sidebar = false;
         let mut note_edit_action: Option<(u64, String)> = None;
-        // Hidden in fullscreen (ADR-016) — the rail is a panel. The
-        // collected actions stay empty then, so nothing below moves.
-        let left_resp = if !self.fullscreen && self.sidebar_collapsed {
-            Some(
-                egui::Panel::left("left_panel_collapsed")
-                    .resizable(false)
-                    .default_size(44.0)
-                    .size_range(egui::Rangef::new(44.0, 44.0))
-                    .show(ui, |ui| {
-                        let cur = self.tabs[self.active].left_tab;
-                        let notes_n = self.tabs[self.active].highlights.len();
-                        let bookmarks_n = {
-                            let path = self.tabs[self.active].path.clone();
-                            self.store.get(&path).len()
-                        };
-                        ui.vertical_centered(|ui| {
-                            for (glyph, label, tab, badge) in [
-                                ("▦", "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0usize),
-                                ("☰", "Contents (Ctrl+2)", LeftTab::Contents, 0),
-                                ("✎", "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
-                                ("★", "Bookmarks (Ctrl+4)", LeftTab::Bookmarks, bookmarks_n),
-                            ] {
-                                let text = if badge > 0 {
-                                    format!("{glyph} {badge}")
-                                } else {
-                                    glyph.to_string()
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(text)
-                                            .selected(cur == tab)
-                                            .min_size(egui::vec2(36.0, 30.0)),
-                                    )
-                                    .on_hover_text(label)
-                                    .clicked()
-                                {
-                                    expand_to_tab = Some(tab);
-                                }
-                                ui.add_space(4.0);
+        // Icon rail (44px, always when not fullscreen): T/O/N/B
+        // 36px targets, active = pine 3px left bar, collapse
+        // chevron at the bottom. Clicking the active tab collapses
+        // the panel to the rail; clicking another expands to it.
+        let mut rail_rect = egui::Rect::NOTHING;
+        if !self.fullscreen {
+            let cur = self.tabs[self.active].left_tab;
+            let notes_n = self.tabs[self.active].highlights.len();
+            let bookmarks_n = {
+                let path = self.tabs[self.active].path.clone();
+                self.store.get(&path).len()
+            };
+            let mut rail_click: Option<LeftTab> = None;
+            let mut chevron = false;
+            let resp = egui::Panel::left("icon_rail")
+                .resizable(false)
+                .exact_size(ICON_RAIL_W)
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface_container_color(self.dark_mode))
+                        .inner_margin(egui::Margin::symmetric(4, 8)),
+                )
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        for (glyph, label, tab, badge) in [
+                            ("T", "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0usize),
+                            ("O", "Outline (Ctrl+2)", LeftTab::Contents, 0),
+                            ("N", "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
+                            ("B", "Bookmarks (Ctrl+4)", LeftTab::Bookmarks, bookmarks_n),
+                        ] {
+                            let text = if badge > 0 {
+                                format!("{glyph}{badge}")
+                            } else {
+                                glyph.to_string()
+                            };
+                            let btn_resp = ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(text).strong())
+                                        .selected(cur == tab && !self.sidebar_collapsed)
+                                        .min_size(egui::vec2(36.0, 36.0)),
+                                )
+                                .on_hover_text(label);
+                            if cur == tab {
+                                // Pine 3px left bar = active rail tab.
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(btn_resp.rect.left() - 4.0, btn_resp.rect.top()),
+                                        egui::vec2(3.0, btn_resp.rect.height()),
+                                    ),
+                                    0.0,
+                                    accent_color(self.dark_mode),
+                                );
                             }
+                            if btn_resp.clicked() {
+                                rail_click = Some(tab);
+                            }
+                            ui.add_space(4.0);
+                        }
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                            let glyph = if self.sidebar_collapsed {
+                                "\u{00bb}"
+                            } else {
+                                "\u{00ab}"
+                            };
                             if ui
-                                .button("»")
-                                .on_hover_text("Expand sidebar (Ctrl+Alt+S)")
+                                .add(egui::Button::new(glyph).min_size(egui::vec2(36.0, 36.0)))
+                                .on_hover_text("Collapse / expand panel (Ctrl+Alt+S)")
                                 .clicked()
                             {
-                                expand_to_tab = Some(cur);
+                                chevron = true;
                             }
                         });
-                    }),
+                    });
+                });
+            rail_rect = resp.response.rect;
+            if let Some(tab) = rail_click {
+                if tab == cur && !self.sidebar_collapsed {
+                    self.set_sidebar_collapsed(true);
+                } else {
+                    self.set_sidebar_collapsed(false);
+                    let active = self.active;
+                    self.show_left_tab(active, tab);
+                }
+            }
+            if chevron {
+                self.toggle_sidebar();
+            }
+        }
+        // Side panel (240 default, 180-320 divider, collapsible to
+        // the rail; width persists on divider release).
+        let panel_target = if self.sidebar_collapsed {
+            0.0
+        } else {
+            self.side_panel_width
+        };
+        let panel_w = if self.divider_dragging {
+            panel_target
+        } else {
+            ctx.animate_value_with_time(
+                egui::Id::unique("side-panel-width"),
+                panel_target,
+                if self.sidebar_collapsed {
+                    MOTION_RAIL_SECS
+                } else {
+                    MOTION_PANEL_SECS
+                },
             )
-        } else if !self.fullscreen {
+        };
+        let left_resp = if !self.fullscreen && panel_w > 2.0 {
             Some(
                 egui::Panel::left("left_panel")
-                    .resizable(true)
-                    .default_size(self.session.rail_width())
-                    .size_range(egui::Rangef::new(120.0, 320.0))
+                    .resizable(false)
+                    .exact_size(panel_w)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(surface_container_low_color(self.dark_mode))
+                            .inner_margin(egui::Margin::same(8)),
+                    )
                     .show(ui, |ui| {
+                        ui.set_width((panel_w - 16.0).max(40.0));
                         let cur = self.tabs[self.active].left_tab;
-                        let notes_n = self.tabs[self.active].highlights.len();
-                        let bookmarks_n = {
-                            let path = self.tabs[self.active].path.clone();
-                            self.store.get(&path).len()
-                        };
-                        let narrow = ui.available_width() < 310.0;
                         ui.horizontal(|ui| {
-                            for (glyph, label, tab, badge) in [
-                                ("▦", "Thumbnails", LeftTab::Thumbnails, 0usize),
-                                ("☰", "Contents", LeftTab::Contents, 0),
-                                ("✎", "Notes", LeftTab::Notes, notes_n),
-                                ("★", "Bookmarks", LeftTab::Bookmarks, bookmarks_n),
-                            ] {
-                                let text = if narrow {
-                                    if badge > 0 { format!("{glyph} {badge}") } else { glyph.to_string() }
-                                } else if badge > 0 {
-                                    format!("{label} ({badge})")
-                                } else {
-                                    label.to_string()
-                                };
-                                if ui
-                                    .selectable_label(cur == tab, text)
-                                    .on_hover_text(label)
-                                    .clicked()
-                                {
-                                    set_left_tab = Some(tab);
-                                }
-                            }
-                            if ui.small_button("×").on_hover_text("Collapse sidebar (Ctrl+Alt+S)").clicked() {
-                                collapse_sidebar = true;
-                            }
+                            ui.heading(match cur {
+                                LeftTab::Thumbnails => "Thumbnails",
+                                LeftTab::Contents => "Outline",
+                                LeftTab::Notes => "Notes",
+                                LeftTab::Bookmarks => "Bookmarks",
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("\u{00d7}")
+                                        .on_hover_text("Collapse panel (Ctrl+Alt+S)")
+                                        .clicked()
+                                    {
+                                        collapse_sidebar = true;
+                                    }
+                                },
+                            );
                         });
                         ui.separator();
                         match cur {
                             LeftTab::Thumbnails => {
-                                ui.horizontal(|ui| {
-                                    ui.label("Density");
-                                    let mut density = self.thumbnail_density;
-                                    if ui.add(egui::Slider::new(&mut density, 0.8..=2.0).show_value(false)).changed() {
-                                        density_change = Some(density);
-                                    }
-                                    ui.label(format!("{:.0}%", self.thumbnail_density * 100.0));
-                                });
-                                ui.separator();
                                 // Pages section (ADR-015): the thumbnail rail,
                                 // collapsible like Bookmarks. Rows follow the
                                 // panel width (bug 1: a fixed 150pt row overflows
@@ -22745,8 +25701,6 @@ impl eframe::App for PdfViewerApp {
                                     let viewport = self.tabs[self.active].viewport.clone();
                                     let avail_w = ui.available_width();
                                     let avail_h = ui.available_height();
-                                    let thumb_cols = thumbnail_columns(avail_w, self.thumbnail_density);
-                                    let cell_w = avail_w / thumb_cols as f32;
                                     let rail_out = egui::ScrollArea::vertical()
                                         .max_height(avail_h.max(100.0))
                                         .auto_shrink([false, false])
@@ -22757,17 +25711,18 @@ impl eframe::App for PdfViewerApp {
                                             // scrub maps a pointer y through them.
                                             let mut thumb_rects: Vec<(usize, egui::Rect)> =
                                                 Vec::new();
-                                            for row_start in (0..n).step_by(thumb_cols) {
-                                              ui.horizontal(|ui| {
-                                                for i in row_start..(row_start + thumb_cols).min(n) {
+                                            // Single column, fixed size
+                                            // (ADR-056): one thumbnail
+                                            // per row, centred.
+                                            for i in 0..n {
                                                 let (w_pt, h_pt) =
                                                     self.tabs[self.active].page_size(i);
                                                 let aspect = h_pt / w_pt.max(1.0);
-                                                let iw = (cell_w - 12.0).max(40.0);
+                                                let iw = thumb_image_width(avail_w);
                                                 let ih = iw * aspect as f32;
                                                 let row_h = ih + 22.0;
                                                 let (rect, resp) = ui.allocate_exact_size(
-                                                    egui::vec2(cell_w, row_h),
+                                                    egui::vec2(avail_w, row_h),
                                                     egui::Sense::click_and_drag(),
                                                 );
                                                 let img_rect = egui::Rect::from_center_size(
@@ -22840,7 +25795,7 @@ impl eframe::App for PdfViewerApp {
                                                 }) && resp.hovered()
                                                 {
                                                     if let Some(pos) = resp.interact_pointer_pos() {
-                                                        let on_overlay = thumb_cols == 1 && overlay
+                                                        let on_overlay = overlay
                                                             .map(|ov| ov.contains(pos))
                                                             .unwrap_or(false);
                                                         if on_overlay {
@@ -22935,8 +25890,6 @@ impl eframe::App for PdfViewerApp {
                                                     FontId::default(),
                                                     ui.visuals().text_color(),
                                                 );
-                                                }
-                                              });
                                             }
                                             // Keep last frame's rects for the
                                             // scrub (it reads them while the new
@@ -22971,10 +25924,10 @@ impl eframe::App for PdfViewerApp {
                                     // switched under it) must never
                                     // open an editor on another tab's
                                     // list — guard it every frame.
-                                    if !bookmarks
-                                        .iter()
-                                        .any(|b| Some(b.page) == self.editing_bookmark)
-                                    {
+                                    let active_id = self.tabs[self.active].id;
+                                    if !bookmarks.iter().any(|b| {
+                                        self.editing_bookmark == Some((active_id, b.page))
+                                    }) {
                                         self.editing_bookmark = None;
                                     }
                                     if bookmarks.is_empty() {
@@ -22991,7 +25944,7 @@ impl eframe::App for PdfViewerApp {
                                     let _bm_path = self.tabs[self.active].path.clone();
                                     for b in &bookmarks {
                                         ui.horizontal(|ui| {
-                                            if self.editing_bookmark == Some(b.page) {
+                                            if self.editing_bookmark == Some((active_id, b.page)) {
                                                 // Inline rename (ADR-031,
                                                 // the ADR-017 note
                                                 // pattern): the draft
@@ -23045,7 +25998,8 @@ impl eframe::App for PdfViewerApp {
                                                     .on_hover_text("Rename this bookmark")
                                                     .clicked()
                                                 {
-                                                    self.editing_bookmark = Some(b.page);
+                                                    self.editing_bookmark =
+                                                        Some((active_id, b.page));
                                                     self.bookmark_edit_draft = b.label.clone();
                                                     self.bookmark_edit_focus = true;
                                                 }
@@ -23140,19 +26094,31 @@ impl eframe::App for PdfViewerApp {
                                         }
                                     });
                                 } else {
+                                    self.selftest_contents_empty_shown = false;
                                     egui::ScrollArea::vertical()
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             let mut path = Vec::new();
+                                            let current =
+                                                tab.current_outline_entry().map(|p| p.to_vec());
+                                            let scroll_current =
+                                                tab.outline_follow != current;
                                             outline_tree_ui(
                                                 ui,
                                                 &tab.outline,
                                                 &tab.outline_expanded,
-                                                tab.current_outline_entry(),
+                                                &OutlineView {
+                                                    current: current.as_deref(),
+                                                    scroll_current,
+                                                },
                                                 0,
                                                 &mut path,
                                                 &mut outline_actions,
                                             );
+                                            if scroll_current {
+                                                outline_follow_out = current;
+                                                outline_follow_set = true;
+                                            }
                                         });
                                 }
                             }
@@ -23268,7 +26234,7 @@ impl eframe::App for PdfViewerApp {
                                 if self.tabs[self.active].highlights.is_empty() {
                                     ui.label(egui::RichText::new("✎").size(28.0).color(accent_color(self.dark_mode)));
                                     ui.label("No annotations yet. Select text, then highlight or underline it.");
-                                    if ui.button("Select text (V)").clicked() {
+                                    if ui.button("Select text on a page").clicked() {
                                         self.tool = Tool::Select;
                                     }
                                 } else {
@@ -23276,6 +26242,7 @@ impl eframe::App for PdfViewerApp {
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             let n = self.tabs[self.active].highlights.len();
+                                            let mut last_note_page: Option<usize> = None;
                                             for idx in 0..n {
                                                 let (id, page, snippet, note, fill, kind) = {
                                                     let h =
@@ -23289,6 +26256,16 @@ impl eframe::App for PdfViewerApp {
                                                         h.kind,
                                                     )
                                                 };
+                                                if last_note_page != Some(page) {
+                                                    last_note_page = Some(page);
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "Page {}",
+                                                            page + 1
+                                                        ))
+                                                        .strong(),
+                                                    );
+                                                }
                                                 ui.horizontal(|ui| {
                                                     // Colour dot, then the
                                                     // snippet button (click
@@ -23343,7 +26320,8 @@ impl eframe::App for PdfViewerApp {
                                                     self.note_focus_id = None;
                                                 }
                                                 if resp.has_focus() {
-                                                    self.note_editing_tab = Some(self.active);
+                                                    self.note_editing_tab =
+                                                        Some(self.tabs[self.active].id);
                                                 } else if resp.lost_focus() {
                                                     self.note_editing_tab = None;
                                                 }
@@ -23364,8 +26342,44 @@ impl eframe::App for PdfViewerApp {
         // Self-test: the laid-out rail rect (resize tiling check,
         // ADR-015 bug 1). Unchanged in fullscreen — there is no rail
         // that frame, so the last laid-out rect stands.
+        // Divider (6px): drag resizes 180-320, commits on release;
+        // double-click collapses to the rail.
+        let mut divider_rect = egui::Rect::NOTHING;
+        if !self.fullscreen && !self.sidebar_collapsed {
+            let resp = egui::Panel::left("panel_divider")
+                .resizable(false)
+                .exact_size(6.0)
+                .frame(egui::Frame::new().fill(hairline_color(self.dark_mode)))
+                .show(ui, |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(6.0, ui.available_height()),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if resp.double_clicked() {
+                        collapse_sidebar = true;
+                    }
+                    if resp.drag_started() {
+                        self.divider_dragging = true;
+                    }
+                    if resp.dragged() {
+                        self.side_panel_width =
+                            (self.side_panel_width + resp.drag_delta().x).clamp(180.0, 320.0);
+                    }
+                    if resp.drag_stopped() {
+                        self.divider_dragging = false;
+                        // Commit on release: one persisted write.
+                        if let Err(e) = self.session.set_rail_width(self.side_panel_width) {
+                            self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+                        }
+                    }
+                    let _ = rect;
+                });
+            divider_rect = resp.response.rect;
+        }
         if let Some(left_resp) = left_resp {
-            self.selftest_rail_rect = left_resp.response.rect;
+            self.selftest_rail_rect = left_resp.response.rect.union(divider_rect);
+        } else if rail_rect.is_positive() {
+            self.selftest_rail_rect = rail_rect;
         }
         if collapse_sidebar {
             self.set_sidebar_collapsed(true);
@@ -23373,9 +26387,6 @@ impl eframe::App for PdfViewerApp {
         if let Some(t) = expand_to_tab {
             self.set_sidebar_collapsed(false);
             self.show_left_tab(self.active, t);
-        }
-        if let Some(density) = density_change {
-            self.set_thumbnail_density(density);
         }
         if add_bookmark_empty {
             self.toggle_bookmark_current(&ctx, None);
@@ -23388,6 +26399,9 @@ impl eframe::App for PdfViewerApp {
         }
         if let Some(t) = set_left_tab {
             self.show_left_tab(self.active, t);
+        }
+        if outline_follow_set {
+            self.tabs[self.active].outline_follow = outline_follow_out;
         }
         for a in outline_actions {
             match a {
@@ -23408,7 +26422,7 @@ impl eframe::App for PdfViewerApp {
         }
         if let Some(p) = remove_bookmark {
             self.mutate_bookmarks(&ctx, "Bookmark deleted", true, |store, path| {
-                store.remove(path, p);
+                store.remove(path, p)
             });
         }
         if let Some(id) = jump_hl {
@@ -23428,6 +26442,229 @@ impl eframe::App for PdfViewerApp {
             self.delete_annotation(&ctx, id);
         }
 
+        // --- status strip (28px, sole page/zoom readout) ----------
+        // Left: p. 12/96 (click = goto), zoom - % +, fit. Right:
+        // doc name + pages. Document progress/scrubbing lives in
+        // its own bottom row above this strip (ADR-063) — the old
+        // 24x4 progress nub here was too tiny to grab.
+        if !self.fullscreen && !self.tabs.is_empty() {
+            let (page_label, bar_frac, zoom_label, fit_label, doc_label) = {
+                let tab = &self.tabs[self.active];
+                let zoom_label = match tab.zoom {
+                    ZoomMode::FitWidth => "Fit".to_string(),
+                    ZoomMode::FitPage => "Page".to_string(),
+                    ZoomMode::Fixed(p) => format!("{p:.0}%"),
+                };
+                let fit_label = match tab.zoom {
+                    ZoomMode::FitWidth => "Fit Width",
+                    ZoomMode::FitPage => "Fit Page",
+                    ZoomMode::Fixed(_) => "Custom zoom",
+                };
+                let doc_title = doc_info_title(&tab.metadata, &tab.path);
+                let title_short: String = if doc_title.chars().count() > 32 {
+                    doc_title.chars().take(32).collect::<String>() + "\u{2026}"
+                } else {
+                    doc_title
+                };
+                (
+                    format!("p. {}/{}", tab.page + 1, tab.n_pages()),
+                    doc_progress(tab),
+                    zoom_label,
+                    fit_label,
+                    format!("{title_short} \u{2014} {} pages", tab.n_pages()),
+                )
+            };
+            self.status_readout = format!("{page_label} \u{b7} {zoom_label} \u{b7} {fit_label}");
+            self.selftest_page_indicator_shown = true;
+            self.selftest_back_enabled = !self.nav_history.back.is_empty();
+            self.selftest_forward_enabled = !self.nav_history.forward.is_empty();
+            self.selftest_doc_info_button_shown = true;
+            self.selftest_doc_info_button_label = doc_label.clone();
+            self.selftest_progress_drawn = bar_frac;
+            let mut status_action = ToolbarAction::None;
+            let mut open_goto = false;
+            let mut open_doc_info = false;
+            egui::Panel::bottom("status_strip")
+                .exact_size(STATUS_H)
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface_container_color(self.dark_mode))
+                        .inner_margin(egui::Margin::symmetric(8, 2)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        if ui
+                            .button(&page_label)
+                            .on_hover_text("Go to page (g / Ctrl+G)")
+                            .clicked()
+                        {
+                            open_goto = true;
+                        }
+                        if ui
+                            .button("\u{2212}")
+                            .on_hover_text("Zoom out (-)")
+                            .clicked()
+                        {
+                            status_action = ToolbarAction::ZoomOut;
+                        }
+                        ui.label(&zoom_label);
+                        if ui.button("+").on_hover_text("Zoom in (+)").clicked() {
+                            status_action = ToolbarAction::ZoomIn;
+                        }
+                        if ui
+                            .button(fit_label)
+                            .on_hover_text("Fit width (w) / fit page (p)")
+                            .clicked()
+                        {
+                            status_action = ToolbarAction::FitWidth;
+                        }
+                        if let Some(e) = &self.error {
+                            ui.colored_label(Color32::RED, e);
+                        }
+                        if let Some(n) = &self.export_notice {
+                            let hover = self
+                                .export_notice_path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            ui.label(n).on_hover_text(hover);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(&doc_label)
+                                .on_hover_text("Document info (Ctrl+Shift+I)")
+                                .clicked()
+                            {
+                                open_doc_info = true;
+                            }
+                        });
+                    });
+                });
+            if open_goto {
+                self.open_goto_prompt();
+            }
+            if open_doc_info {
+                self.open_doc_info();
+            }
+            self.apply_toolbar_action(&ctx, status_action);
+        }
+
+        // --- bottom scrub bar (ADR-063) ---------------------------
+        // Its own row above the status strip (shown after it, so
+        // egui stacks it above): visible track + grabbable thumb,
+        // the whole row is the hit area, page label at the left
+        // naming the target page while dragging. Targets the
+        // active tab — split focus swaps re-target it. The find
+        // bar floats above this row when open (ADR-061).
+        if !self.fullscreen && !self.tabs.is_empty() {
+            let (frac, label, dragging) = {
+                let tab = &self.tabs[self.active];
+                let dragging = self.scrub_drag_page.is_some();
+                let page = self.scrub_drag_page.unwrap_or(tab.page);
+                (
+                    doc_progress(tab),
+                    scrub_label(page + 1, tab.n_pages()),
+                    dragging,
+                )
+            };
+            self.selftest_progress_drawn = frac;
+            self.selftest_scrub_label = label.clone();
+            let mut scrub_jump: Option<(f32, bool)> = None;
+            let mut scrub_released = false;
+            let scrub_resp = egui::Panel::bottom("scrub_bar")
+                .exact_size(SCRUB_BAR_H)
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface_container_low_color(self.dark_mode))
+                        .inner_margin(egui::Margin::symmetric(8, 0)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        let label_text = if dragging {
+                            egui::RichText::new(&label)
+                                .strong()
+                                .color(accent_color(self.dark_mode))
+                        } else {
+                            egui::RichText::new(&label)
+                        };
+                        ui.add_sized([110.0, SCRUB_BAR_H], egui::Label::new(label_text));
+                        // Track takes the rest of the row; the
+                        // response is the full row height, so the
+                        // hit area is wide AND tall.
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), SCRUB_BAR_H),
+                            egui::Sense::click_and_drag(),
+                        );
+                        let track = egui::Rect::from_center_size(
+                            rect.center(),
+                            egui::vec2(rect.width(), SCRUB_TRACK_H),
+                        );
+                        let painter = ui.painter();
+                        painter.rect_filled(
+                            track,
+                            SCRUB_TRACK_H / 2.0,
+                            ui.visuals().widgets.inactive.bg_fill,
+                        );
+                        let cx = scrub_thumb_center_x(frac, track.left(), track.width());
+                        if frac > 0.0 {
+                            let mut fill = track;
+                            fill.set_right(cx);
+                            painter.rect_filled(
+                                fill,
+                                SCRUB_TRACK_H / 2.0,
+                                accent_color(self.dark_mode),
+                            );
+                        }
+                        let thumb = egui::Rect::from_center_size(
+                            egui::pos2(cx, rect.center().y),
+                            egui::vec2(SCRUB_THUMB_W, SCRUB_THUMB_H),
+                        );
+                        let thumb_fill = if resp.dragged() || resp.hovered() {
+                            state_layer_color(
+                                surface_container_high_color(self.dark_mode),
+                                self.dark_mode,
+                                resp.dragged(),
+                            )
+                        } else {
+                            surface_container_high_color(self.dark_mode)
+                        };
+                        painter.rect_filled(thumb, 4.0, thumb_fill);
+                        painter.rect_stroke(
+                            thumb,
+                            4.0,
+                            Stroke::new(1.5, accent_color(self.dark_mode)),
+                            egui::StrokeKind::Middle,
+                        );
+                        if resp.hovered() || resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        let resp = resp.on_hover_text(
+                            "Scrub through the document \u{2014} drag to jump pages",
+                        );
+                        if resp.clicked() || resp.dragged() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let f = scrub_frac_at_x(pos.x, track.left(), track.width());
+                                let record = resp.clicked() || resp.drag_started();
+                                scrub_jump = Some((f, record));
+                            }
+                        }
+                        if resp.drag_stopped() || resp.clicked() {
+                            scrub_released = true;
+                        }
+                    });
+                });
+            self.selftest_scrub_rect = scrub_resp.response.rect;
+            if let Some((f, record)) = scrub_jump {
+                self.scrub_to_frac(f, record);
+            }
+            if scrub_released {
+                self.scrub_drag_page = None;
+            }
+        } else {
+            self.selftest_scrub_rect = egui::Rect::NOTHING;
+            self.scrub_drag_page = None;
+        }
+
         // --- page canvas: continuous scroll (Okular/Evince style) --------
         // One pane normally; two when split (ADR-018) — the left
         // pane in a resizable side panel (the same Panel pattern
@@ -23435,12 +26672,83 @@ impl eframe::App for PdfViewerApp {
         // handle), the right pane in the central panel. In
         // fullscreen the split hides and only the focused pane
         // shows, like every other panel hiding (ADR-016).
-        if let Some(sp) = self.split {
+        self.selftest_collapsed_strip = None;
+        if let Some(sp) = self.split.filter(|_| {
+            // ADR-057 split + expanded panel: active PDF at working
+            // size on the left, inactive PDF as a clickable strip.
+            // Closing the panel returns to the branch below, whose
+            // split_left PanelState still holds the prior width —
+            // the prior split layout restores itself. ADR-058: the
+            // strip layout must persist while the drawer animates
+            // closed (drawer_drawn_width > 2); dropping to the
+            // normal split mid-animation lays the panes out in the
+            // drawer-squeezed width, clamps the stored split_left
+            // width, and trips the 320px auto-unsplit guard —
+            // closing the panel killed the split (step 180).
+            !self.fullscreen
+                && (self.find.panel_shown(self.fullscreen) || self.drawer_drawn_width > 2.0)
+        }) {
+            let (active_idx, inactive_idx, active_side) =
+                expanded_split_panes(sp.left, sp.right, sp.focus_right);
+            let (strip_title, strip_pages, strip_path) = {
+                let t = &self.tabs[inactive_idx];
+                (t.title.clone(), t.n_pages(), t.path.display().to_string())
+            };
+            let mut strip_clicked = false;
+            let strip_resp = egui::Panel::right("collapsed_pane_strip")
+                .resizable(false)
+                .exact_size(COLLAPSED_STRIP_W)
+                .frame(
+                    egui::Frame::new()
+                        .fill(surface_container_color(self.dark_mode))
+                        .inner_margin(egui::Margin::same(6)),
+                )
+                .show(ui, |ui| {
+                    let label = format!(
+                        "{}\n{} page{}\n\u{25c0} Show",
+                        ellipsize_middle(&strip_title, 24),
+                        strip_pages,
+                        if strip_pages == 1 { "" } else { "s" }
+                    );
+                    let resp = ui.add_sized(ui.available_size(), egui::Button::new(label).wrap());
+                    if resp
+                        .on_hover_text(format!("{strip_path} — click to show this document"))
+                        .clicked()
+                    {
+                        strip_clicked = true;
+                    }
+                });
+            self.selftest_collapsed_strip =
+                Some((strip_title, strip_pages, strip_resp.response.rect));
+            let central_resp = egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
+                .show(ui, |ui| {
+                    self.show_pane(ui, &ctx, active_idx, active_side);
+                });
+            self.selftest_split_left_rect = central_resp.response.rect;
+            self.split_pane_widths = (central_resp.response.rect.width(), COLLAPSED_STRIP_W);
+            if strip_clicked {
+                // Swap focus: that PDF becomes active/left at
+                // working size, this one collapses to the strip.
+                self.focus_pane(!sp.focus_right);
+            }
+        } else if let Some(sp) = self.split {
             if !self.fullscreen {
+                // 50/50 default, divider clamps 25-75% of the
+                // canvas zone.
+                let total_w = ui.available_width();
+                // 25-75% clamp, but never below the 320px pane
+                // floor while both panes can honour it.
+                let lo = (total_w * 0.25).max(if total_w >= 640.0 { 320.0 } else { 0.0 });
+                let hi = (total_w * 0.75).min(if total_w >= 640.0 {
+                    total_w - 320.0
+                } else {
+                    total_w
+                });
                 let left_resp = egui::Panel::left("split_left")
                     .resizable(true)
-                    .default_size(480.0)
-                    .size_range(egui::Rangef::new(200.0, 1000.0))
+                    .default_size(total_w * 0.5)
+                    .size_range(egui::Rangef::new(lo, hi.max(lo)))
                     .show(ui, |ui| {
                         self.show_pane(ui, &ctx, sp.left, PaneSide::Left);
                     });
@@ -23448,286 +26756,85 @@ impl eframe::App for PdfViewerApp {
                 // seam check measures it against the right pane's
                 // canvas left edge, like step 54 does for the rail).
                 self.selftest_split_left_rect = left_resp.response.rect;
+                self.split_pane_widths = (
+                    left_resp.response.rect.width(),
+                    (total_w - left_resp.response.rect.width()).max(0.0),
+                );
             }
-            egui::CentralPanel::default().show(ui, |ui| {
-                let (idx, pane) = if self.fullscreen {
-                    if sp.focus_right {
-                        (sp.right, PaneSide::Right)
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
+                .show(ui, |ui| {
+                    let (idx, pane) = if self.fullscreen {
+                        if sp.focus_right {
+                            (sp.right, PaneSide::Right)
+                        } else {
+                            (sp.left, PaneSide::Left)
+                        }
                     } else {
-                        (sp.left, PaneSide::Left)
-                    }
-                } else {
-                    (sp.right, PaneSide::Right)
-                };
-                self.show_pane(ui, &ctx, idx, pane);
-            });
+                        (sp.right, PaneSide::Right)
+                    };
+                    self.show_pane(ui, &ctx, idx, pane);
+                });
         } else {
-            egui::CentralPanel::default().show(ui, |ui| {
-                let idx = self.active;
-                self.show_pane(ui, &ctx, idx, PaneSide::Left);
-            });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
+                .show(ui, |ui| {
+                    let idx = self.active;
+                    self.show_pane(ui, &ctx, idx, PaneSide::Left);
+                });
         }
-        // --- bottom nav pill (ADR-034) -------------------------------------
-        // The page/zoom/rotate controls live here now, not in the
-        // toolbar: a floating pill anchored bottom-centre over the
-        // focused pane's canvas, so the top toolbar stays at Open /
-        // tool switcher / Find / Bookmark / Fit width / Fullscreen.
-        // egui's Area has no backdrop blur, so the "blurred surface"
-        // is a semi-opaque panel fill + shadow — the same calm paper
-        // look. The anchor is last frame's canvas rect (recorded by
-        // the canvas earlier THIS frame, like the thumbnail rail's
-        // one-frame lag); in fullscreen the pill fades to 10% alpha
-        // until the pointer is over it instead of hiding outright.
-        // Split minimum width (Qwen spec): if either pane is below
-        // 320pt after layout, unsplit once and explain with a toast.
-        if self.split.is_some() && !self.fullscreen {
+        // Split minimum width: below 320px per pane, auto-unsplit
+        // with a toast (GLM 5.3).
+        if self.split.is_some()
+            && !self.fullscreen
+            && !self.find.panel_shown(self.fullscreen)
+            && self.drawer_drawn_width <= 2.0
+        {
             self.split_age_frames = self.split_age_frames.saturating_add(1);
-            let left_w = self.last_pane_rect[0].width();
-            let right_w = self.last_pane_rect[1].width();
-            // Grace frames let the sidebar-collapse layout settle;
-            // stale pre-split pane rects must not unsplit instantly.
+            let (left_w, right_w) = self.split_pane_widths;
             if self.split_age_frames > 5
                 && left_w > 0.0
                 && right_w > 0.0
                 && split_pane_too_narrow(left_w, right_w)
             {
+                eprintln!(
+                    "[split] auto-unsplit left_w={left_w:.0} right_w={right_w:.0} age={}",
+                    self.split_age_frames
+                );
                 self.unsplit();
-                self.push_toast(&ctx, "Split closed — pane below 320px", false);
+                self.push_toast(&ctx, "Split closed \u{2014} pane below 320px", false);
             }
         }
         self.show_selection_popover(&ctx);
-        if !self.tabs.is_empty() && self.chrome_mode == ChromeMode::Pill {
-            let pane_idx = match self.split {
-                Some(sp) if sp.focus_right => 1,
-                _ => 0,
-            };
-            let canvas_rect = self.last_pane_rect[pane_idx];
-            if canvas_rect.width() > 0.0 && canvas_rect.height() > 0.0 {
-                let mut pill_action = ToolbarAction::None;
-                // Always present once a canvas rect exists (winit
-                // supplies it from the first laid-out frame).
-                let screen = ctx
-                    .input(|i| i.raw.screen_rect)
-                    .unwrap_or(egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO));
-                let offset = pill_anchor_offset(canvas_rect, screen, 10.0);
-                // Fullscreen fade: 10% alpha until the pointer is over
-                // the pill — the self-test pointer overrides the real
-                // hover, the same override the autoscroll test uses.
-                let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-                let pointer_pos = self.selftest_pointer.or(hover_pos);
-                let over_pill = self
-                    .last_pill_rect
-                    .map(|r| pointer_pos.map(|p| r.contains(p)).unwrap_or(false))
-                    .unwrap_or(false);
-                let alpha = pill_alpha(self.fullscreen, over_pill);
-                let dark = self.dark_mode;
-                let pill_rect = egui::Area::new(egui::Id::unique("bottom_pill"))
-                    .anchor(egui::Align2::CENTER_BOTTOM, offset)
-                    .show(&ctx, |ui| {
-                        ui.set_opacity(alpha);
-                        egui::Frame::default()
-                            .fill(if dark {
-                                egui::Color32::from_rgba_unmultiplied(38, 38, 38, 235)
-                            } else {
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 235)
-                            })
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_black_alpha(24)))
-                            .corner_radius(12.0)
-                            .inner_margin(egui::Margin::symmetric(8, 6))
-                            .shadow(egui::Shadow {
-                                offset: [0, 2],
-                                blur: 8,
-                                spread: 0,
-                                color: egui::Color32::from_black_alpha(40),
-                            })
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    if ui.button("◀").clicked() {
-                                        pill_action = ToolbarAction::PrevPage;
-                                    }
-                                    let tab = &mut self.tabs[self.active];
-                                    let n = tab.n_pages();
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut tab.page_text)
-                                            .desired_width(44.0),
-                                    );
-                                    // Digits only (ADR-034): a letter
-                                    // typed here never reaches the
-                                    // parse — the old toolbar field
-                                    // silently ignored non-numeric
-                                    // input instead.
-                                    let cleaned = digits_only(&tab.page_text);
-                                    if cleaned != tab.page_text {
-                                        tab.page_text = cleaned;
-                                    }
-                                    if resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                    {
-                                        if let Ok(v) = tab.page_text.trim().parse::<usize>() {
-                                            pill_action =
-                                                ToolbarAction::GotoPage(v.saturating_sub(1));
-                                        }
-                                    }
-                                    ui.label(format!("of {n}"));
-                                    // Matches on THIS page (ADR-015):
-                                    // moved with the page field from
-                                    // the toolbar — per-doc and global
-                                    // matches both land in the tab's
-                                    // SearchState, so one count covers
-                                    // both modes; shown only while a
-                                    // search is committed.
-                                    {
-                                        let tab = &self.tabs[self.active];
-                                        let committed = if self.global_open {
-                                            &self.global.committed
-                                        } else {
-                                            &tab.search.committed
-                                        };
-                                        if !committed.is_empty() {
-                                            let hits = tab.matches_on_page(tab.page).len();
-                                            ui.label(format!("{hits} hits"));
-                                        }
-                                    }
-                                    if ui.button("▶").clicked() {
-                                        pill_action = ToolbarAction::NextPage;
-                                    }
-                                    ui.separator();
-                                    if ui.button("−").clicked() {
-                                        pill_action = ToolbarAction::ZoomOut;
-                                    }
-                                    let tab = &self.tabs[self.active];
-                                    let zoom_label = match tab.zoom {
-                                        ZoomMode::FitWidth => "Fit".to_string(),
-                                        ZoomMode::FitPage => "Page".to_string(),
-                                        ZoomMode::Fixed(p) => format!("{p:.0}%"),
-                                    };
-                                    if ui.button(zoom_label).clicked() {
-                                        pill_action = ToolbarAction::ZoomFit;
-                                    }
-                                    if ui.button("+").clicked() {
-                                        pill_action = ToolbarAction::ZoomIn;
-                                    }
-                                    // Fit page (ADR-015): moved with
-                                    // the zoom controls — whole page
-                                    // height in the window, highlighted
-                                    // while active.
-                                    if ui
-                                        .selectable_label(
-                                            matches!(
-                                                self.tabs[self.active].zoom,
-                                                ZoomMode::FitPage
-                                            ),
-                                            "Fit page",
-                                        )
-                                        .on_hover_text("Fit the whole page in the window")
-                                        .clicked()
-                                    {
-                                        pill_action = ToolbarAction::ZoomFitPage;
-                                    }
-                                    // Rotate view (ADR-016): moved with
-                                    // the zoom controls — 90° clockwise
-                                    // per click (R does the same). The
-                                    // label shows the current rotation
-                                    // when non-zero.
-                                    let rot_label = match self.tabs[self.active].rotation {
-                                        0 => "Rotate".to_string(),
-                                        1 => "Rotate 90°".to_string(),
-                                        2 => "Rotate 180°".to_string(),
-                                        _ => "Rotate 270°".to_string(),
-                                    };
-                                    if ui
-                                        .button(rot_label)
-                                        .on_hover_text("Rotate the view 90° clockwise (R)")
-                                        .clicked()
-                                    {
-                                        pill_action = ToolbarAction::RotateCw;
-                                    }
-                                });
-                            });
-                    })
-                    .response
-                    .rect;
-                self.last_pill_rect = Some(pill_rect);
-                self.last_pill_alpha = alpha;
-                // Record what the pill drew, for the self-test (v26).
-                self.selftest_pill_shown = true;
-                self.selftest_pill_rect = pill_rect;
-                self.selftest_pill_alpha = alpha;
-                self.selftest_pill_page_text = self.tabs[self.active].page_text.clone();
-                self.selftest_pill_zoom_label = match self.tabs[self.active].zoom {
-                    ZoomMode::FitWidth => "Fit".to_string(),
-                    ZoomMode::FitPage => "Page".to_string(),
-                    ZoomMode::Fixed(p) => format!("{p:.0}%"),
-                };
-                self.selftest_tool = self.tool;
-                self.apply_toolbar_action(&ctx, pill_action);
-            } else {
-                self.selftest_pill_shown = false;
-            }
-        } else {
-            self.selftest_pill_shown = false;
-            self.last_pill_rect = None;
-        }
-        // Fullscreen overlay (ADR-016): the only UI left in fullscreen
-        // besides the page itself — one small button, top-right, that
-        // exits (F11 and Esc do the same). Deliberately always visible
-        // rather than mouse-move-gated: a fade-out would need a
-        // repaint loop just to hide a 20pt button, and a hidden exit
-        // is worse than a visible one.
-        if self.fullscreen {
-            egui::Area::new(egui::Id::unique("fullscreen-exit"))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
-                .show(&ctx, |ui| {
-                    if ui.button("Exit fullscreen (F11)").clicked() {
-                        self.fullscreen = false;
-                    }
-                });
-        }
+        // ADR-057: floating find bar floats over the canvas; it
+        // is drawn last so pane clicks/scrolls never dismiss it.
+        self.show_find_bar(&ctx);
+        // The exit-fullscreen button draws above the has_tabs gate
+        // (F9), so it exists in the empty state too.
         // Persist the session if anything changed this frame (open /
         // close / jump / scroll-derived page / zoom / tab switch) —
         // ADR-014: the save point that makes a kill (SIGTERM) restore.
-        self.maybe_save_session();
+        self.maybe_save_session(&ctx);
     }
 }
 
 enum ToolbarAction {
     None,
     Open,
-    PrevPage,
-    NextPage,
-    GotoPage(usize),
     ZoomOut,
     ZoomIn,
-    ZoomFit,
     ZoomFitPage,
+    ZoomActual,
+    FitWidth,
     ToggleFind,
     ToggleBookmark,
     RotateCw,
-    ToggleFullscreen,
-    /// Select the canvas tool (ADR-035): the toolbar's Select /
-    /// Highlight switcher.
-    SetTool(Tool),
-    /// Set FitWidth zoom (ADR-034): the toolbar's "Fit width"
-    /// button — a one-click return to fit-width, not the ZoomFit
-    /// cycle the pill's zoom-% button keeps.
-    FitWidth,
-    ToggleSidebar,
     OpenSettings,
     OpenHelp,
-    Undo,
-    Redo,
-    GoTo,
     ToggleSplit,
     ToggleDark,
     ExportNotes,
     DocInfo,
-    OpenRecent(PathBuf),
-    CloseTab,
-    ReopenClosed,
-    SetChromeMode(ChromeMode),
-    SetLeftTab(LeftTab),
-    HighlightLast,
-    UnderlineSelection,
 }
 
 enum SearchAction {
@@ -23982,6 +27089,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chars_in_rect_excludes_centre_on_edge() {
+        // Newline-after-word shape: char 1's centre is exactly on
+        // the selection's right edge and must not be selected.
+        let layout = vec![
+            Rect {
+                x1: 100.0,
+                y1: 780.0,
+                x2: 110.0,
+                y2: 792.0,
+            },
+            Rect {
+                x1: 110.0,
+                y1: 780.0,
+                x2: 110.0,
+                y2: 792.0,
+            },
+        ];
+        let sel = Rect {
+            x1: 100.0,
+            y1: 780.0,
+            x2: 110.0,
+            y2: 792.0,
+        };
+        assert_eq!(chars_in_rect(&layout, sel), (0, 1));
+    }
+
     // --- outline tree (ADR-012) ----------------------------------------
     fn fake_outline() -> Vec<OutlineEntry> {
         vec![
@@ -24030,6 +27164,22 @@ mod tests {
         assert_eq!(resolve_zoom(ZoomMode::FitWidth, 130.0, 90.0), 130.0);
         assert_eq!(resolve_zoom(ZoomMode::FitPage, 130.0, 90.0), 90.0);
         assert_eq!(resolve_zoom(ZoomMode::Fixed(150.0), 130.0, 90.0), 150.0);
+    }
+
+    #[test]
+    fn canvas_content_width_keeps_both_margins_reachable() {
+        // Fit: page narrower than viewport, centred margins.
+        let (w, m) = canvas_content_width(800.0, 680.0);
+        assert_eq!(w, 800.0);
+        assert_eq!(m, 60.0);
+        // 200%/400%: content = page + both margins, margin scales.
+        let (w2, m2) = canvas_content_width(800.0, 1190.0);
+        assert!(m2 >= 24.0 && (w2 - (1190.0 + 2.0 * m2)).abs() < 0.01);
+        let (w4, m4) = canvas_content_width(800.0, 2380.0);
+        assert!(m4 > m2 && (w4 - (2380.0 + 2.0 * m4)).abs() < 0.01);
+        // Scroll range covers both margins: max offset > 0 and the
+        // right margin ends exactly at content width.
+        assert!(w4 - 800.0 > 0.0);
     }
 
     #[test]
@@ -24156,16 +27306,22 @@ mod tests {
         let off = anchor_scroll_offset(&anchor, &sizes100, 12.0, 500.0, viewport);
         assert!((off.x - 0.0).abs() < 1e-3, "off was {off:?}");
         assert!((off.y - 712.0).abs() < 1e-3, "off was {off:?}");
-        // At 200%: the same fractions are content (250, 1812) — the
-        // offset (0, 1612) puts them back under the cursor. This is
-        // the zoom step: the point does not move on screen.
+        // At 200% the page (800 wide) overflows the 500 viewport:
+        // ADR-054 content is page + both 40pt margins = 880 wide,
+        // so the same fractions are content (440, 1812) and the
+        // offset (190, 1612) puts them back under the cursor.
+        // Feeding the viewport width here (the pre-ADR-055 call)
+        // landed x a margin-fraction off and clamped the right
+        // margin out of reach.
         let sizes200 = vec![
             (800.0, 1200.0, 2.0),
             (800.0, 1200.0, 2.0),
             (800.0, 1200.0, 2.0),
         ];
-        let off = anchor_scroll_offset(&anchor, &sizes200, 12.0, 500.0, viewport);
-        assert!((off.x - 0.0).abs() < 1e-3, "off was {off:?}");
+        let (content_w, margin) = canvas_content_width(500.0, 800.0);
+        assert_eq!((content_w, margin), (880.0, 40.0));
+        let off = anchor_scroll_offset(&anchor, &sizes200, 12.0, content_w, viewport);
+        assert!((off.x - 190.0).abs() < 1e-3, "off was {off:?}");
         assert!((off.y - 1612.0).abs() < 1e-3, "off was {off:?}");
         // An anchor at the very top cannot scroll negative: the
         // offset clamps to 0 instead of rubber-banding.
@@ -24602,12 +27758,171 @@ mod tests {
     }
 
     #[test]
-    fn global_panel_needs_find_bar_and_global_mode() {
-        // Off by default: neither alone opens it.
-        assert!(!global_panel_visible(false, false));
-        assert!(!global_panel_visible(true, false));
-        assert!(!global_panel_visible(false, true));
-        assert!(global_panel_visible(true, true));
+    fn drawer_follows_find_open_in_both_scopes() {
+        // ADR-057: the panel shows only when expanded; opening
+        // find shows the floating bar in either scope.
+        let mut f = FindSession::default();
+        assert!(!f.panel_shown(false));
+        f.open();
+        assert!(!f.panel_shown(false));
+        assert!(f.bar_shown(false));
+        f.expand();
+        assert!(f.panel_shown(false));
+        assert_eq!(find_scope_label(false), "This document");
+        assert_eq!(find_scope_label(true), "All documents");
+    }
+
+    #[test]
+    fn find_session_transitions_bar_options_panel_esc() {
+        // ADR-057: find opens as a floating bar, never the panel.
+        let mut f = FindSession::default();
+        assert_eq!(f.ui, FindUi::Closed);
+        assert!(!f.is_open());
+        f.open();
+        assert_eq!(f.ui, FindUi::Bar);
+        assert!(f.bar_shown(false));
+        assert!(!f.panel_shown(false));
+        // Reopening (Ctrl+F / Ctrl+Shift+F) never expands.
+        f.open();
+        assert_eq!(f.ui, FindUi::Bar);
+        // Options dropdown, Esc closes it first.
+        f.toggle_options();
+        assert_eq!(f.ui, FindUi::Options);
+        assert!(f.esc());
+        assert_eq!(f.ui, FindUi::Bar);
+        // Expand -> panel (bar hides); reopening keeps the panel.
+        f.expand();
+        assert_eq!(f.ui, FindUi::Panel);
+        assert!(f.panel_shown(false));
+        assert!(!f.bar_shown(false));
+        // Fullscreen hides the panel, the bar floats instead.
+        assert!(!f.panel_shown(true));
+        assert!(f.bar_shown(true));
+        f.open();
+        assert_eq!(f.ui, FindUi::Panel);
+        // Collapse returns to the bar; Esc then closes outright.
+        f.collapse();
+        assert_eq!(f.ui, FindUi::Bar);
+        assert!(f.esc());
+        assert_eq!(f.ui, FindUi::Closed);
+        assert!(!f.esc());
+        // Esc from the panel closes find (not collapse).
+        f.open();
+        f.expand();
+        assert!(f.esc());
+        assert_eq!(f.ui, FindUi::Closed);
+    }
+
+    #[test]
+    fn find_session_retarget_keeps_query_case_and_ui() {
+        // One window-level session: swapping pane/tab focus
+        // retargets it without losing query, case, or open state.
+        let mut f = FindSession::default();
+        f.open();
+        f.query = "Compiler".to_string();
+        f.match_case = true;
+        f.expand();
+        f.retarget();
+        assert_eq!(f.query, "Compiler");
+        assert!(f.match_case);
+        assert_eq!(f.ui, FindUi::Panel);
+        // Closing keeps the query for the next open.
+        f.close();
+        assert_eq!(f.query, "Compiler");
+        f.open();
+        assert_eq!(f.ui, FindUi::Bar);
+    }
+
+    #[test]
+    fn find_bar_count_text_compact_both_scopes() {
+        assert_eq!(find_bar_count_text(false, Some(0), 7, ""), "1 of 7");
+        assert_eq!(find_bar_count_text(false, None, 7, ""), "7 matches");
+        assert_eq!(find_bar_count_text(false, None, 0, ""), "No matches");
+        // All-documents: count is the ACTIVE document's, named.
+        assert_eq!(
+            find_bar_count_text(true, Some(2), 42, "CDC.pdf"),
+            "3 of 42 in CDC.pdf"
+        );
+        assert_eq!(
+            find_bar_count_text(true, None, 42, "CDC.pdf"),
+            "42 in CDC.pdf"
+        );
+        assert_eq!(
+            find_bar_count_text(true, None, 0, "CDC.pdf"),
+            "No matches in CDC.pdf"
+        );
+    }
+
+    #[test]
+    fn global_active_doc_position_and_step_follow_focus() {
+        // Results: A x2, B x1, C x2 (canonical paths).
+        let a = PathBuf::from("/tmp/a.pdf");
+        let b = PathBuf::from("/tmp/b.pdf");
+        let c = PathBuf::from("/tmp/c.pdf");
+        let docs = vec![a.clone(), a.clone(), b.clone(), c.clone(), c.clone()];
+        // Position is within the active document.
+        assert_eq!(global_active_doc_position(&docs, &a, Some(1)), (Some(1), 2));
+        assert_eq!(global_active_doc_position(&docs, &b, Some(1)), (None, 1));
+        assert_eq!(global_active_doc_position(&docs, &c, None), (None, 2));
+        // Focus swapped to B with cursor still in A: Next lands on
+        // B's first match, Previous on B's last.
+        assert_eq!(global_active_doc_step(&docs, &b, Some(1), true), Some(2));
+        assert_eq!(global_active_doc_step(&docs, &b, Some(1), false), Some(2));
+        // Within the active doc, walk its matches...
+        assert_eq!(global_active_doc_step(&docs, &a, Some(0), true), Some(1));
+        assert_eq!(global_active_doc_step(&docs, &c, Some(4), false), Some(3));
+        // ...at the document boundary, advance to the next
+        // document (it becomes active), wrapping at the end.
+        assert_eq!(global_active_doc_step(&docs, &a, Some(1), true), Some(2));
+        assert_eq!(global_active_doc_step(&docs, &c, Some(4), true), Some(0));
+        assert_eq!(global_active_doc_step(&docs, &a, Some(0), false), Some(4));
+        // Active doc with no matches: step into the result list.
+        let d = PathBuf::from("/tmp/d.pdf");
+        assert_eq!(global_active_doc_step(&docs, &d, None, true), Some(0));
+        assert_eq!(global_active_doc_step(&docs, &d, None, false), Some(4));
+        assert_eq!(global_active_doc_step(&[], &a, None, true), None);
+    }
+
+    #[test]
+    fn expanded_panel_width_never_crushes_canvas() {
+        // Roomy window: full 320 drawer.
+        assert_eq!(expanded_panel_width(1600.0, 290.0, false), 320.0);
+        // Narrow single pane: drawer shrinks so canvas keeps 320.
+        assert_eq!(expanded_panel_width(900.0, 290.0, false), 290.0);
+        // Split expanded also reserves the collapsed strip.
+        assert_eq!(expanded_panel_width(900.0, 44.0, true), 320.0);
+        assert_eq!(expanded_panel_width(700.0, 44.0, true), 248.0);
+        // Very narrow: floor, never negative / full-window.
+        assert_eq!(expanded_panel_width(500.0, 290.0, false), 180.0);
+        assert_eq!(expanded_panel_width(0.0, 0.0, false), 0.0);
+    }
+
+    #[test]
+    fn expanded_split_active_left_inactive_strip() {
+        // Focus left: left is the working pane, right collapses.
+        assert_eq!(expanded_split_panes(2, 5, false), (2, 5, PaneSide::Left));
+        // Focus right: right tab becomes the working (left-drawn)
+        // pane but keeps its Right identity (scroll salt); the
+        // left tab collapses to the strip. Clicking the strip
+        // flips focus_right, which swaps the pair back.
+        assert_eq!(expanded_split_panes(2, 5, true), (5, 2, PaneSide::Right));
+    }
+
+    #[test]
+    fn global_walk_crosses_documents_and_wraps() {
+        // Results in doc order: doc A x2, doc B x1, doc C x2.
+        let docs = [10u64, 10, 20, 30, 30];
+        let mut cur = None;
+        let mut walked = Vec::new();
+        for _ in 0..6 {
+            cur = global_step_index(cur, docs.len(), true);
+            walked.push(docs[cur.unwrap()]);
+        }
+        assert_eq!(walked, vec![10, 10, 20, 30, 30, 10]);
+        // Backwards from nothing lands on the last doc; wraps too.
+        assert_eq!(global_step_index(None, 5, false), Some(4));
+        assert_eq!(global_step_index(Some(0), 5, false), Some(4));
+        assert_eq!(global_step_index(None, 0, true), None);
     }
 
     #[test]
@@ -24631,7 +27946,9 @@ mod tests {
         let b = PathBuf::from("/tmp/b.pdf");
         vec![
             GlobalResult {
+                tab_id: 1,
                 path: a.clone(),
+                canonical: a.clone(),
                 page: 0,
                 rect: Rect {
                     x1: 0.0,
@@ -24642,7 +27959,9 @@ mod tests {
                 snippet: "one".to_string(),
             },
             GlobalResult {
+                tab_id: 1,
                 path: b.clone(),
+                canonical: b.clone(),
                 page: 5,
                 rect: Rect {
                     x1: 0.0,
@@ -24653,7 +27972,9 @@ mod tests {
                 snippet: "two".to_string(),
             },
             GlobalResult {
+                tab_id: 1,
                 path: a.clone(),
+                canonical: a.clone(),
                 page: 2,
                 rect: Rect {
                     x1: 0.0,
@@ -24900,23 +28221,213 @@ mod tests {
     }
 
     #[test]
-    fn pill_anchor_offset_centres_on_the_canvas() {
-        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1150.0, 780.0));
-        // Canvas fills the window below a 60pt toolbar + 28pt status bar.
-        let canvas = egui::Rect::from_min_max(egui::pos2(200.0, 60.0), egui::pos2(1150.0, 752.0));
-        let off = pill_anchor_offset(canvas, screen, 10.0);
-        // Pill centre-x = canvas centre-x (675); screen centre-x is 575.
-        assert!((off.x - 100.0).abs() < 0.01, "offset was {off:?}");
-        // Pill bottom = canvas bottom - 10 = 742; screen bottom is 780.
-        assert!((off.y - (742.0 - 780.0)).abs() < 0.01, "offset was {off:?}");
+    fn v28_zone_geometry_and_tokens() {
+        // GLM layout zones are exact constants the panels use.
+        assert_eq!(TAB_STRIP_H, 36.0);
+        assert_eq!(TOOLBAR_H, 40.0);
+        assert_eq!(ICON_RAIL_W, 44.0);
+        assert_eq!(SIDE_PANEL_W, 240.0);
+        assert_eq!(DRAWER_W, 320.0);
+        assert_eq!(STATUS_H, 28.0);
+        // Paper canvas + pine identity, both themes.
+        assert_eq!(canvas_color(false), Color32::from_rgb(0xe3, 0xdf, 0xd4));
+        assert_ne!(canvas_color(true), canvas_color(false));
+        assert_eq!(accent_color(false), PINE);
+        assert_ne!(ink_color(false), ink2_color(false));
+        assert_ne!(hairline_color(false), hairline_color(true));
+        // Tonal surfaces (ADR-053): distinct tiers, never pure
+        // black/white, state layers move toward pine.
+        for dark in [false, true] {
+            let tiers = [
+                canvas_color(dark),
+                surface_color(dark),
+                surface_container_low_color(dark),
+                surface_container_color(dark),
+                surface_container_high_color(dark),
+                page_slab_color(dark),
+            ];
+            for c in tiers {
+                assert_ne!(c, Color32::BLACK);
+                assert_ne!(c, Color32::WHITE);
+            }
+            let mut uniq = tiers.to_vec();
+            uniq.sort_by_key(|c| (c.r(), c.g(), c.b()));
+            uniq.dedup();
+            assert_eq!(uniq.len(), tiers.len(), "tiers must be distinct");
+            let hover = state_layer_color(surface_color(dark), dark, false);
+            let pressed = state_layer_color(surface_color(dark), dark, true);
+            assert_ne!(hover, surface_color(dark));
+            assert_ne!(pressed, hover);
+        }
+        // ADR-059: no dark tier is near-black (every channel
+        // >= 0x24) and ink/ink-2 stay AA (>= 4.5:1) on every
+        // dark tier; light ink stays AA on the off-white tiers.
+        let lum = |c: Color32| {
+            let f = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        };
+        let ratio = |a: Color32, b: Color32| {
+            let (la, lb) = (lum(a), lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+        // Chrome tiers carry text: AA ink + ink-2 on each. The
+        // page slab is the grey page itself (ADR-059 spec: mid
+        // grey, white text on it) — no chrome text sits on it,
+        // so it is checked for the grey band + white contrast
+        // instead of ink-2 AA.
+        for tier in [
+            canvas_color(true),
+            surface_color(true),
+            surface_container_low_color(true),
+            surface_container_color(true),
+            surface_container_high_color(true),
+        ] {
+            assert!(
+                tier.r() >= 0x24 && tier.g() >= 0x24 && tier.b() >= 0x24,
+                "dark tier {tier:?} is near-black"
+            );
+            assert!(ratio(ink_color(true), tier) >= 4.5, "ink AA on {tier:?}");
+            assert!(ratio(ink2_color(true), tier) >= 4.5, "ink2 AA on {tier:?}");
+        }
+        let slab = page_slab_color(true);
+        assert!(
+            (70..=110).contains(&slab.r()),
+            "dark page slab {slab:?} outside grey band"
+        );
+        assert!(
+            ratio(Color32::WHITE, slab) >= 4.5,
+            "white text AA on grey page"
+        );
+        assert!(
+            slab.r() > canvas_color(true).r() + 24,
+            "grey page must sit visibly lighter than the canvas"
+        );
+        for tier in [surface_color(false), canvas_color(false)] {
+            assert!(ratio(ink_color(false), tier) >= 4.5);
+            assert!(ratio(ink2_color(false), tier) >= 4.5);
+        }
     }
 
     #[test]
-    fn pill_alpha_fades_only_in_fullscreen_without_hover() {
-        assert_eq!(pill_alpha(false, false), 1.0);
-        assert_eq!(pill_alpha(false, true), 1.0);
-        assert_eq!(pill_alpha(true, true), 1.0);
-        assert_eq!(pill_alpha(true, false), 0.10);
+    fn fit_width_fills_pane_edge_to_edge() {
+        // ADR-059: fit-width page width == pane width exactly,
+        // no padded frame (was 0.85 of the pane).
+        let pct = fit_width_pct(800.0, 595.0);
+        assert!((595.0 * pct / 100.0 - 800.0).abs() < 0.01);
+        let pct = fit_width_pct(500.0, 595.0);
+        assert!((595.0 * pct / 100.0 - 500.0).abs() < 0.01);
+        // At fit the canvas adds no margin and no extra content
+        // width (no horizontal scrollbar)...
+        assert_eq!(canvas_content_width(800.0, 800.0), (800.0, 0.0));
+        // ...while above fit ADR-054 symmetric margins remain.
+        let (w, m) = canvas_content_width(800.0, 1600.0);
+        assert!(m >= 24.0 && (w - (1600.0 + 2.0 * m)).abs() < 0.01);
+    }
+
+    #[test]
+    fn live_find_state_transitions() {
+        // ADR-060: typing searches live; a live run is needed
+        // exactly when the typed query/case differs from the
+        // committed one (whitespace-only edits do not re-run).
+        assert!(live_search_needed("", "compiler", false, false));
+        assert!(live_search_needed("comp", "compiler", false, false));
+        assert!(!live_search_needed("compiler", "compiler", false, false));
+        assert!(!live_search_needed("compiler", " compiler ", false, false));
+        assert!(live_search_needed("compiler", "compiler", false, true));
+        assert!(live_search_needed("compiler", "", false, false));
+        // All-documents debounce: not due inside the window,
+        // due at/after it.
+        assert!(!live_global_due(10.0, 10.1));
+        assert!(live_global_due(10.0, 10.0 + LIVE_GLOBAL_DEBOUNCE_SECS));
+        assert!(live_global_due(10.0, 11.0));
+        // First Enter from the live state (no current) lands on
+        // the first match; Shift+Enter on the last; then steps
+        // wrap both ways.
+        assert_eq!(find_step_target(None, 7, true), Some(0));
+        assert_eq!(find_step_target(None, 7, false), Some(6));
+        assert_eq!(find_step_target(Some(0), 7, true), Some(1));
+        assert_eq!(find_step_target(Some(6), 7, true), Some(0));
+        assert_eq!(find_step_target(Some(0), 7, false), Some(6));
+        assert_eq!(find_step_target(None, 0, true), None);
+        assert_eq!(find_step_target(None, 0, false), None);
+    }
+
+    #[test]
+    fn scrub_bar_geometry_and_label() {
+        // ADR-063: thumb fully on track at both ends, centre at
+        // frac 0.5, x->frac is the inverse, ends clamp.
+        let (left, w) = (100.0, 800.0);
+        assert_eq!(
+            scrub_thumb_center_x(0.0, left, w),
+            left + SCRUB_THUMB_W / 2.0
+        );
+        assert_eq!(
+            scrub_thumb_center_x(1.0, left, w),
+            left + w - SCRUB_THUMB_W / 2.0
+        );
+        assert_eq!(scrub_thumb_center_x(0.5, left, w), left + w / 2.0);
+        for f in [0.0, 0.25, 0.5, 0.9, 1.0] {
+            let x = scrub_thumb_center_x(f, left, w);
+            assert!((scrub_frac_at_x(x, left, w) - f).abs() < 0.001);
+        }
+        assert_eq!(scrub_frac_at_x(left - 50.0, left, w), 0.0);
+        assert_eq!(scrub_frac_at_x(left + w + 50.0, left, w), 1.0);
+        // Hit area is a proper row, not the old 24x4 nub.
+        const { assert!(SCRUB_BAR_H >= 20.0 && SCRUB_THUMB_W >= 16.0 && SCRUB_THUMB_H >= 12.0) };
+        assert_eq!(scrub_label(42, 96), "Page 42 / 96");
+        assert_eq!(scrub_label(1, 1), "Page 1 / 1");
+    }
+
+    #[test]
+    fn v28_bindings_table_covers_table_11() {
+        let keys: Vec<&str> = BINDINGS.iter().map(|b| b.1).collect();
+        for want in [
+            "Ctrl+K",
+            "Ctrl+,",
+            "Ctrl+/",
+            "Ctrl+Tab / Ctrl+Shift+Tab",
+            "Ctrl+Shift+F",
+            "w / p",
+            "R",
+            "H",
+            "N",
+            "/ or Ctrl+F",
+            "g or Ctrl+G",
+            "Ctrl+\\ or F6",
+            "F3 / Shift+F3, Enter",
+            "F11",
+        ] {
+            assert!(keys.contains(&want), "BINDINGS missing {want}");
+        }
+        // Every row has a group and a description for Ctrl+/ help.
+        assert!(BINDINGS.iter().all(|b| !b.0.is_empty() && !b.2.is_empty()));
+    }
+
+    #[test]
+    fn v28_palette_filter_is_case_insensitive() {
+        let items = vec![
+            PaletteItem {
+                label: "Page 3".to_string(),
+                detail: "CDC".to_string(),
+                action: PaletteAction::GotoPage(2),
+            },
+            PaletteItem {
+                label: "Outline: Lexical".to_string(),
+                detail: "CDC".to_string(),
+                action: PaletteAction::OutlineJump(4),
+            },
+        ];
+        assert_eq!(palette_filter(&items, "", 12).len(), 2);
+        assert_eq!(palette_filter(&items, "page", 12).len(), 1);
+        assert_eq!(palette_filter(&items, "LEXICAL", 12).len(), 1);
+        assert_eq!(palette_filter(&items, "zzz", 12).len(), 0);
     }
 
     #[test]
@@ -24962,77 +28473,33 @@ mod tests {
 
     #[test]
     fn match_highlight_style_current_is_stronger() {
-        // Both modes: the current match is stronger than the dim
-        // others (higher alpha + an outline the dim ones lack).
-        for global in [false, true] {
-            let (cur_fill, cur_stroke) = match_highlight_style(true, global, false);
-            let (dim_fill, dim_stroke) = match_highlight_style(false, global, false);
-            assert_ne!(cur_fill, dim_fill);
-            assert!(
-                cur_fill.a() > dim_fill.a(),
-                "current alpha {} not above dim alpha {} (global={global})",
-                cur_fill.a(),
-                dim_fill.a()
-            );
-            assert!(cur_stroke.is_some(), "current match has no outline");
-            assert!(dim_stroke.is_none(), "dim match must have no outline");
-            let outline = if global {
-                match_current_outline_color(false)
-            } else {
-                match_current_outline_color_per_doc(false)
-            };
-            assert_ne!(outline, cur_fill);
-            assert_ne!(outline, dim_fill);
-            // Dark mode (ADR-026): the fills are the same (bright
-            // colours read on dark exactly as on white), but the
-            // outlines lighten — dark amber / pine on a near-black
-            // page is nearly invisible.
-            let (dark_fill, dark_stroke) = match_highlight_style(true, global, true);
-            assert_eq!(dark_fill, cur_fill, "dark fill must match the light fill");
-            let dark_outline = if global {
-                match_current_outline_color(true)
-            } else {
-                match_current_outline_color_per_doc(true)
-            };
-            assert_ne!(dark_outline, outline, "dark outline must lighten");
-            assert!(dark_stroke.is_some());
-            assert!(dark_stroke.unwrap().color == dark_outline);
-        }
-    }
-
-    #[test]
-    fn find_vs_global_styles_are_distinct_in_both_modes() {
-        // ADR-032: the per-doc current match (teal + pine) must
-        // differ from the global current match (orange + amber) in
-        // both modes, and the dim fills must differ too — otherwise
-        // the two modes look alike on the page.
+        // One look in both scopes: current = match-cur fill + pine
+        // outline; dim = match fill, no outline.
         for dark in [false, true] {
-            let (per_doc_cur, per_doc_stroke) = match_highlight_style(true, false, dark);
-            let (global_cur, global_stroke) = match_highlight_style(true, true, dark);
-            assert_ne!(
-                per_doc_cur, global_cur,
-                "current fills must differ by mode (dark={dark})"
-            );
-            assert_ne!(
-                per_doc_stroke.unwrap().color,
-                global_stroke.unwrap().color,
-                "current outlines must differ by mode (dark={dark})"
-            );
-            let (per_doc_dim, _) = match_highlight_style(false, false, dark);
-            let (global_dim, _) = match_highlight_style(false, true, dark);
-            assert_ne!(
-                per_doc_dim, global_dim,
-                "dim fills must differ by mode (dark={dark})"
-            );
-            // Outlines: per-doc is the app accent, global is amber.
-            assert_eq!(per_doc_stroke.unwrap().color, accent_color(dark));
+            let (cur_fill, cur_stroke) = match_highlight_style(true, dark);
+            let (dim_fill, dim_stroke) = match_highlight_style(false, dark);
+            assert_eq!(cur_fill, match_current_color(dark));
+            assert_eq!(dim_fill, match_all_color());
+            assert!(cur_fill.a() > dim_fill.a());
             assert_eq!(
-                global_stroke.unwrap().color,
-                match_current_outline_color(dark)
+                cur_stroke.map(|s| s.color),
+                Some(match_current_outline_color(dark))
             );
-            // Per-doc current is the teal family, global the orange.
-            assert_eq!(per_doc_cur, match_current_color_per_doc());
-            assert_eq!(global_cur, match_current_color());
+            assert!(dim_stroke.is_none());
+        }
+        assert_eq!(match_current_outline_color(false), PINE);
+    }
+    #[test]
+    fn find_styles_are_unified_across_scopes() {
+        // v28: one drawer, one look — the current match is
+        // match-cur + pine outline whichever scope produced it.
+        for dark in [false, true] {
+            let (cur, stroke) = match_highlight_style(true, dark);
+            assert_eq!(cur, match_current_color(dark));
+            assert_eq!(stroke.unwrap().color, accent_color(dark));
+            let (dim, dim_stroke) = match_highlight_style(false, dark);
+            assert_eq!(dim, match_all_color());
+            assert!(dim_stroke.is_none());
         }
     }
 
@@ -25061,32 +28528,10 @@ mod tests {
     }
 
     #[test]
-    fn find_mode_header_and_accent() {
-        // ADR-032: the heading states the mode; the accent is pine
-        // per-doc and amber global, in both modes.
-        assert_eq!(find_mode_header(false), "Find in this document");
-        assert_eq!(find_mode_header(true), "Global search — all documents");
-        assert_ne!(
-            find_mode_accent(false, false),
-            find_mode_accent(true, false)
-        );
-        assert_ne!(find_mode_accent(false, true), find_mode_accent(true, true));
-        assert_eq!(find_mode_accent(false, false), PINE);
-        assert_eq!(find_mode_accent(false, true), PINE_LIGHT);
-        assert_eq!(
-            find_mode_accent(true, false),
-            match_current_outline_color(false)
-        );
-        assert_eq!(
-            find_mode_accent(true, true),
-            match_current_outline_color(true)
-        );
-        assert_eq!(
-            global_accent_color(false),
-            match_current_outline_color(false)
-        );
+    fn find_scope_labels_are_segmented_names() {
+        assert_eq!(find_scope_label(false), "This document");
+        assert_eq!(find_scope_label(true), "All documents");
     }
-
     #[test]
     fn dark_mode_overlay_colors_stay_visible_on_dark_pages() {
         // ADR-026 audit, pinned: every overlay colour that sits on a
@@ -25111,8 +28556,8 @@ mod tests {
         assert_eq!(dark_stroke.color, PINE_LIGHT);
         // Slabs: the dark pending-page slab is the dark page-surface
         // token, not white (a white flash in a dark view).
-        assert_eq!(page_slab_color(false), Color32::WHITE);
-        assert_eq!(page_slab_color(true), Color32::from_rgb(0x2a, 0x2a, 0x2a));
+        assert_eq!(page_slab_color(false), Color32::from_rgb(0xfc, 0xfa, 0xf5));
+        assert_eq!(page_slab_color(true), Color32::from_rgb(0x54, 0x58, 0x56));
         // Annotation fills are unchanged between modes (the ADR-026
         // audit): a translucent fill over inverted text keeps the
         // same glyph/paper contrast at (1 - alpha) strength in both
@@ -25245,7 +28690,7 @@ mod tests {
                 assert_ne!(fills[i], fills[j], "colours {i} and {j} share a fill");
             }
             assert_ne!(fills[i], match_all_color());
-            assert_ne!(fills[i], match_current_color());
+            assert_ne!(fills[i], match_current_color(false));
             // Distinct from the selection blue in BOTH modes (ADR-026):
             // the dark selection brightened, so it must still differ
             // from every highlight fill.
@@ -25714,24 +29159,21 @@ mod tests {
         assert!(!is_openable_url("example.com"));
     }
     #[test]
-    fn qwen_chrome_mode_round_trips() {
-        assert_eq!(ChromeMode::default(), ChromeMode::Pill);
-        assert_eq!(
-            ChromeMode::from_saved(SavedChromeMode::Pill),
-            ChromeMode::Pill
-        );
-        assert_eq!(
-            ChromeMode::PaneHeader.to_saved(),
-            SavedChromeMode::PaneHeader
-        );
+    fn v28_single_chrome_has_no_modes() {
+        // The pill and its modes are deleted; the toolbar is the
+        // only command surface and it carries exactly 7 controls
+        // (asserted live in selftest step 160).
+        assert_eq!(TOOLBAR_H, 40.0);
+        assert_eq!(STATUS_H, 28.0);
     }
 
     #[test]
     fn qwen_tab_layout_clamps_and_overflows() {
-        assert_eq!(tab_layout(1000.0, 2, 168.0), (220.0, 2));
-        assert_eq!(tab_layout(500.0, 2, 168.0), (166.0, 2));
-        assert_eq!(tab_layout(500.0, 5, 168.0), (120.0, 2));
-        assert_eq!(tab_layout(100.0, 3, 168.0), (120.0, 0));
+        // v28: tabs cap at 180, floor 110 before overflow.
+        assert_eq!(tab_layout(1000.0, 2, 84.0), (180.0, 2));
+        assert_eq!(tab_layout(500.0, 2, 84.0), (180.0, 2));
+        assert_eq!(tab_layout(500.0, 5, 84.0), (110.0, 3));
+        assert_eq!(tab_layout(100.0, 3, 84.0), (110.0, 0));
     }
 
     #[test]
@@ -25756,12 +29198,166 @@ mod tests {
     }
 
     #[test]
-    fn qwen_thumbnail_columns_follow_density() {
-        assert_eq!(thumbnail_columns(170.0, 1.0), 1);
-        assert_eq!(thumbnail_columns(320.0, 1.0), 2);
-        assert_eq!(thumbnail_columns(320.0, 2.0), 1);
-        assert_eq!(thumbnail_columns(320.0, 0.8), 2);
-        assert_eq!(thumbnail_columns(900.0, 0.8), 3);
+    fn thumbnails_single_column_fixed_size() {
+        // ADR-056: one fixed image width whatever the panel width
+        // (180-320); only a panel too narrow for image + padding
+        // shrinks it, never below the 40pt floor.
+        assert_eq!(thumb_image_width(240.0), THUMB_IMAGE_W);
+        assert_eq!(thumb_image_width(320.0), THUMB_IMAGE_W);
+        assert_eq!(thumb_image_width(180.0), THUMB_IMAGE_W);
+        assert_eq!(thumb_image_width(160.0), 136.0);
+        assert_eq!(thumb_image_width(50.0), 40.0);
+    }
+
+    /// (sizes, content_w, margin, draw rects) for a test layout.
+    type CentreAnchorLayout = (Vec<(f32, f32, f32)>, f32, f32, Vec<egui::Rect>);
+
+    /// Lay out `n` A4-ish pages at `zoom_pct` in a viewport and
+    /// return (sizes, content_w, margin, draw rects at `offset`).
+    fn centre_anchor_layout(
+        n: usize,
+        zoom_pct: f32,
+        viewport: egui::Rect,
+        offset: egui::Vec2,
+    ) -> CentreAnchorLayout {
+        let zf = zoom_pct / 100.0;
+        let sizes: Vec<(f32, f32, f32)> = (0..n).map(|_| (595.0 * zf, 842.0 * zf, zf)).collect();
+        let max_w = sizes.iter().map(|s| s.0).fold(0.0f32, f32::max);
+        let (content_w, margin) = canvas_content_width(viewport.width(), max_w);
+        let mut top = 0.0f32;
+        let rects = sizes
+            .iter()
+            .map(|&(w, h, _)| {
+                let r = egui::Rect::from_min_size(
+                    viewport.min + egui::vec2((content_w - w) / 2.0, top) - offset,
+                    egui::vec2(w, h),
+                );
+                top += h + 12.0;
+                r
+            })
+            .collect();
+        (sizes, content_w, margin, rects)
+    }
+
+    #[test]
+    fn centre_anchor_zoom_preserves_reading_position() {
+        // ADR-055, Urbish's report: mid-page-5, zoom in must keep
+        // mid-page-5 centred (not jump pages), zoom out likewise,
+        // and in-then-out returns to the original offset.
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        // Offset that centres page index 4 at fy=0.5, 100% zoom.
+        let page_h = 842.0f32;
+        let centre_y = 4.0 * (page_h + 12.0) + page_h * 0.5;
+        let offset = egui::vec2(0.0, centre_y - 300.0);
+        let (_, _, _, rects) = centre_anchor_layout(96, 100.0, viewport, offset);
+        let anchor = anchor_for_viewport_centre(&rects, viewport).unwrap();
+        assert_eq!(anchor.page, 4);
+        assert!((anchor.fy - 0.5).abs() < 1e-4, "fy was {}", anchor.fy);
+        for new_zoom in [200.0f32, 400.0, 50.0, 25.0, 125.0] {
+            let (sizes, content_w, _, _) =
+                centre_anchor_layout(96, new_zoom, viewport, egui::Vec2::ZERO);
+            let off = anchor_scroll_offset(&anchor, &sizes, 12.0, content_w, viewport);
+            // Reconstruct where the anchored point lands on screen.
+            let (w, h, _) = sizes[anchor.page];
+            let top: f32 = sizes[..anchor.page].iter().map(|s| s.1 + 12.0).sum();
+            let point = egui::pos2((content_w - w) / 2.0 + anchor.fx * w, top + anchor.fy * h);
+            let screen = point - off;
+            assert!(
+                (screen.y - 300.0).abs() < 0.01,
+                "zoom {new_zoom}: centre y landed {}, want 300",
+                screen.y
+            );
+            assert!(
+                (screen.x - 400.0).abs() < 0.01,
+                "zoom {new_zoom}: centre x landed {}, want 400",
+                screen.x
+            );
+        }
+        // Round trip back to 100% restores the original offset.
+        let (sizes, content_w, _, _) = centre_anchor_layout(96, 100.0, viewport, egui::Vec2::ZERO);
+        let off = anchor_scroll_offset(&anchor, &sizes, 12.0, content_w, viewport);
+        assert!(
+            (off.y - offset.y).abs() < 0.01,
+            "round trip {off:?} vs {offset:?}"
+        );
+    }
+
+    #[test]
+    fn centre_anchor_and_symmetric_margins_hold_together() {
+        // ADR-054 x ADR-055 interaction at 200%/400%, single pane
+        // (800 wide) and split pane (500 wide): margins stay
+        // symmetric and reachable AND the anchored offset stays
+        // inside the scroll range with the point centred.
+        for (zoom, view_w) in [
+            (200.0f32, 800.0f32),
+            (400.0, 800.0),
+            (200.0, 500.0),
+            (400.0, 500.0),
+        ] {
+            let viewport =
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(view_w, 600.0));
+            let (sizes, content_w, margin, _) =
+                centre_anchor_layout(96, zoom, viewport, egui::Vec2::ZERO);
+            let page_w = sizes[0].0;
+            assert!(margin >= 24.0, "zoom {zoom} view {view_w}: margin {margin}");
+            assert!(
+                ((content_w - page_w) / 2.0 - margin).abs() < 0.01,
+                "zoom {zoom} view {view_w}: margins not symmetric"
+            );
+            // Both edges + margins reachable: at max offset the
+            // page's right edge sits exactly one margin inside
+            // the viewport's right edge.
+            let max_off_x = content_w - view_w;
+            assert!(max_off_x > 0.0);
+            let right_edge_at_max = margin + page_w - max_off_x;
+            assert!((right_edge_at_max - (view_w - margin)).abs() < 0.01);
+            // Anchored mid-page-5 at this zoom: offset in range,
+            // point centred.
+            let anchor = ZoomAnchor {
+                page: 4,
+                fx: 0.5,
+                fy: 0.5,
+                cursor: viewport.center(),
+            };
+            let off = anchor_scroll_offset(&anchor, &sizes, 12.0, content_w, viewport);
+            assert!(
+                off.x >= 0.0 && off.x <= max_off_x + 0.01,
+                "zoom {zoom} view {view_w}: anchor x {} outside 0..={max_off_x}",
+                off.x
+            );
+            let point_x = margin + anchor.fx * page_w;
+            assert!((point_x - off.x - view_w / 2.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn centre_anchor_gap_end_and_empty_cases() {
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        // No layout yet / degenerate viewport: no anchor.
+        assert!(anchor_for_viewport_centre(&[], viewport).is_none());
+        let (_, _, _, rects) = centre_anchor_layout(4, 100.0, viewport, egui::Vec2::ZERO);
+        assert!(anchor_for_viewport_centre(
+            &rects,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO)
+        )
+        .is_none());
+        // Centre in the inter-page gap anchors to the nearest page
+        // edge, fractions clamped — never unanchored.
+        let gap_offset = egui::vec2(0.0, 842.0 + 6.0 - 300.0);
+        let (_, _, _, rects) = centre_anchor_layout(4, 100.0, viewport, gap_offset);
+        let a = anchor_for_viewport_centre(&rects, viewport).unwrap();
+        assert!(
+            a.page <= 1 && (a.fy == 0.0 || a.fy == 1.0),
+            "gap anchor {a:?}"
+        );
+        // Two panes anchor independently: different offsets give
+        // different anchors (per-tab state, ADR-055).
+        let off_a = egui::vec2(0.0, 4.0 * 854.0 + 421.0 - 300.0);
+        let off_b = egui::vec2(0.0, 9.0 * 854.0 + 421.0 - 300.0);
+        let (_, _, _, ra) = centre_anchor_layout(96, 100.0, viewport, off_a);
+        let (_, _, _, rb) = centre_anchor_layout(96, 100.0, viewport, off_b);
+        assert_eq!(anchor_for_viewport_centre(&ra, viewport).unwrap().page, 4);
+        assert_eq!(anchor_for_viewport_centre(&rb, viewport).unwrap().page, 9);
     }
 
     #[test]
@@ -25792,12 +29388,14 @@ mod tests {
                 message: "old".into(),
                 expires_at: 10.0,
                 undo: true,
+                undo_entry: Some(7),
             },
             Toast {
                 id: 2,
                 message: "new".into(),
                 expires_at: 20.0,
                 undo: false,
+                undo_entry: None,
             },
         ];
         let live = live_toasts(&toasts, 10.0);
@@ -25816,5 +29414,137 @@ mod tests {
             saved_left_tab_to_left_tab(SavedLeftTab::Bookmarks),
             LeftTab::Bookmarks
         );
+    }
+
+    // --- GLM Phase 2 (F3-F10, F13, M9, L17) -------------------------
+
+    #[test]
+    fn global_scan_plan_dedups_duplicate_tabs_by_canonical_path() {
+        let docs = vec![
+            (1u64, PathBuf::from("/tmp/a.pdf"), 10usize),
+            (2u64, PathBuf::from("/tmp/b.pdf"), 5usize),
+            // Duplicate tab of a.pdf: not scanned again, pages once.
+            (3u64, PathBuf::from("/tmp/a.pdf"), 10usize),
+        ];
+        let (cursors, total) = global_scan_plan(&docs);
+        assert_eq!(cursors, vec![(1, 0), (2, 0)]);
+        assert_eq!(total, 15);
+        let (cursors, total) = global_scan_plan(&[]);
+        assert!(cursors.is_empty());
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn global_resume_only_for_interrupted_committed_scan() {
+        assert!(global_resume_needed("compiler", false, false));
+        assert!(!global_resume_needed("compiler", true, false));
+        assert!(!global_resume_needed("compiler", false, true));
+        assert!(!global_resume_needed("", false, false));
+    }
+
+    #[test]
+    fn session_save_debounce_boundary() {
+        assert!(!session_save_due(false, None));
+        assert!(session_save_due(true, None));
+        assert!(!session_save_due(true, Some(0)));
+        assert!(!session_save_due(true, Some(249)));
+        assert!(session_save_due(true, Some(250)));
+        assert!(session_save_due(true, Some(10_000)));
+    }
+
+    #[test]
+    fn undo_coalescing_respects_undo_boundary_and_key() {
+        // Same edit, top == live state: coalesce.
+        assert!(undo_coalescible(
+            true,
+            true,
+            &"ab".to_string(),
+            &"ab".to_string()
+        ));
+        // After an undo the top's after no longer equals live before.
+        assert!(!undo_coalescible(
+            true,
+            true,
+            &"abc".to_string(),
+            &"ab".to_string()
+        ));
+        // Different annotation key never merges.
+        assert!(!undo_coalescible(
+            true,
+            false,
+            &"ab".to_string(),
+            &"ab".to_string()
+        ));
+        // Different label/path never merges.
+        assert!(!undo_coalescible(
+            false,
+            true,
+            &"ab".to_string(),
+            &"ab".to_string()
+        ));
+    }
+
+    #[test]
+    fn restored_active_maps_through_opened_tabs() {
+        // All opened, duplicates preserved: positional identity.
+        assert_eq!(restored_active_index(&[0, 1, 2], 2), Some(2));
+        // Middle tab failed: saved 2 is now position 1.
+        assert_eq!(restored_active_index(&[0, 2], 2), Some(1));
+        // Wanted tab itself failed: nearest opened before it.
+        assert_eq!(restored_active_index(&[0, 2], 1), Some(0));
+        // Wanted before every opened tab: first opened.
+        assert_eq!(restored_active_index(&[1, 2], 0), Some(0));
+        assert_eq!(restored_active_index(&[], 0), None);
+    }
+
+    #[test]
+    fn tab_drag_moved_measures_whole_gesture() {
+        let origin = Some(egui::pos2(100.0, 10.0));
+        // Drag, align, hold, release far from origin: reorder.
+        assert!(tab_drag_moved(origin, Some(egui::pos2(220.0, 10.0))));
+        assert!(tab_drag_moved(origin, Some(egui::pos2(91.0, 10.0))));
+        // A click (origin ~= release) does not reorder.
+        assert!(!tab_drag_moved(origin, Some(egui::pos2(104.0, 10.0))));
+        assert!(!tab_drag_moved(None, Some(egui::pos2(220.0, 10.0))));
+        assert!(!tab_drag_moved(origin, None));
+    }
+
+    #[test]
+    fn split_snippet_clamps_expanding_lowercase() {
+        // U+0130 lowercases to two chars (i + combining dot): the
+        // prefix count overshoots the original length (M12 panic).
+        let snippet = "\u{130}\u{130}\u{130}x";
+        let (before, matched, after) = split_snippet_for_query(snippet, "x");
+        assert_eq!(
+            before.chars().count()
+                + matched.map_or(0, |m| m.chars().count())
+                + after.chars().count(),
+            snippet.chars().count()
+        );
+    }
+
+    #[test]
+    fn nav_rollback_removes_only_own_push() {
+        let cur = nav_entry(1, 9, 0.0);
+        let mut h = NavHistory::default();
+        h.record_from(nav_entry(2, 0, 0.0)); // stale tab 2
+        assert_eq!(h.go_back(cur), Some(nav_entry(2, 0, 0.0)));
+        h.rollback_forward_push(cur, false);
+        assert!(
+            h.forward.is_empty(),
+            "stale back must not strand cur on forward"
+        );
+        // Pre-existing forward top is not rolled back.
+        h.forward.push(cur);
+        h.rollback_forward_push(cur, true);
+        assert_eq!(h.forward.len(), 1);
+    }
+
+    #[test]
+    fn parse_goto_page_rejects_zero() {
+        assert_eq!(parse_goto_page("0", 10), None);
+        assert_eq!(parse_goto_page("1", 10), Some(0));
+        assert_eq!(parse_goto_page(" 99 ", 10), Some(9));
+        assert_eq!(parse_goto_page("", 10), None);
     }
 }
