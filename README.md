@@ -46,9 +46,10 @@ at once.
   a `Page N / M` label naming the target while you drag; in
   split view it targets the focused pane.
 - **Reading comfort** — fit-width fills the pane edge-to-edge;
-  the dark theme is lifted off-black greys and dark-mode pages
-  are simply reversed with grey — mid-grey page, white text,
-  figures keep their hue without glowing. Zoom anchors at your reading
+  the dark theme matches a sampled reference palette (canvas
+  `#161617`, chrome `#1d1d1d`, controls `#2a2a2a`) and
+  dark-mode pages remap white to `#262626` and black text to
+  `#b4bbc6`, figures keeping their hue without glowing. Zoom anchors at your reading
   position
   (toolbar, keyboard, and fit changes keep the same content
   centred; Ctrl+wheel zooms at the cursor), continuous scrolling
@@ -83,7 +84,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
   (env-gated: `PDFVIEWER_SELFTEST=1`). It injects real keystrokes
   and drags and asserts steps 0-187 across search, split view,
   annotations, the floating find bar, zoom anchoring, the
-  scrub bar, and more — see `scripts/gui-test-v31-dell.sh`
+  scrub bar, and more — see `scripts/gui-test-v31-1-dell.sh`
   and `TEST_PLAN.md`.
   `PDFVIEWER_SELFTEST_DELAY_MS=500` paces the steps so a human
   can watch the run.
@@ -92,7 +93,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 Design and decision history live in the repo: `PRD.md`,
 `ARCHITECTURE.md`, `DESIGN.md`, `PRODUCT.md`, `DECISIONS.md`
-(57 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
+(64 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
 
 ## Status
 

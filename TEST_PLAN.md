@@ -2870,3 +2870,17 @@ ring instead of pane header), 110 (fit content == viewport).
 Unit: fit-width fills pane, live-find transitions + debounce
 + step targets, scrub geometry/label, theme no-near-black +
 AA contrast, dark-PDF band/monotonic/hue.
+
+## v31.1 colour-match round (ADR-064)
+Dark palette sampled from Urbish's Folio reference screenshot.
+Step 186 now asserts exact sampled tiers (canvas `#161617`,
+surface/low `#1d1d1d`, container `#1c1c1c`, high `#272729`,
+slab `#262626`), rendered `dark_bg=38`, `dark_text=198` with
+>= 100 px exactly `#b4bbc6`; step 115 inverted mean band
+32..75. Unit: exact dark tokens + derived hover `#303030` /
+pressed `#363636`, light tokens pinned unchanged, ink/ink-2
+AA on every dark tier, `#b4bbc6` on `#262626` >= 7:1, remap
+endpoints exact + monotonic + near-grey tint fade + hue.
+Suite: `scripts/gui-test-v31-1-dell.sh` (steps 0-187,
+annotations backup/restore isolation,
+`PDFVIEWER_SELFTEST_DELAY_MS` honoured).

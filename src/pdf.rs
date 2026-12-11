@@ -1297,18 +1297,35 @@ pub struct RenderedImage {
     pub rgba: Vec<u8>,
 }
 
-/// Dark-PDF lightness band (ADR-059, corrected by Urbish
-/// 2026-12-12 04:35 — his exact spec): simply reversed with
-/// grey. Page white maps to a mid grey (L 0.33 = 84, clearly
-/// grey and visibly lighter than the off-black chrome/canvas
-/// around it, NOT near-black), black text maps to white
-/// (L 1.0 = 255), mid-tones interpolate linearly, saturated
-/// figures lose a little saturation so they stop glowing.
-/// White on the grey page is ~7.8:1 contrast — comfortable
-/// for long reading, well past AA.
-pub const DARK_PDF_L_MIN: f32 = 0.33;
-pub const DARK_PDF_L_MAX: f32 = 1.0;
+/// Dark-PDF remap endpoints (ADR-064, sampled 2026-12-12 from
+/// Urbish's Folio dark-theme reference; supersedes the
+/// ADR-059 grey-84 / white-255 endpoints): page white maps to
+/// the sampled page background #262626, black text maps to the
+/// sampled page heading text #b4bbc6, mid-tones interpolate
+/// linearly between the endpoints, saturated figures keep hue
+/// at 0.85 saturation so they stop glowing. #b4bbc6 on
+/// #262626 is ~7.8:1 contrast — comfortable for long reading,
+/// well past AA (unit-tested in app.rs token test).
+pub const DARK_PDF_PAGE_BG: [u8; 3] = [0x26, 0x26, 0x26];
+pub const DARK_PDF_TEXT: [u8; 3] = [0xb4, 0xbb, 0xc6];
+/// Lightness band of the endpoints: 38/255 ..= 189/255 (the
+/// HSL lightness of #b4bbc6 is (180+198)/2 = 189).
+pub const DARK_PDF_L_MIN: f32 = 38.0 / 255.0;
+pub const DARK_PDF_L_MAX: f32 = 189.0 / 255.0;
 const DARK_PDF_SATURATION: f32 = 0.85;
+
+/// Endpoint interpolation for a grey/tinted pixel: `t` is the
+/// inverted lightness (0 = original white -> page background,
+/// 1 = original black -> text colour). Pure.
+fn dark_pdf_endpoint_lerp(t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |bg: u8, fg: u8| (bg as f32 + (fg as f32 - bg as f32) * t).round() as u8;
+    (
+        mix(DARK_PDF_PAGE_BG[0], DARK_PDF_TEXT[0]),
+        mix(DARK_PDF_PAGE_BG[1], DARK_PDF_TEXT[1]),
+        mix(DARK_PDF_PAGE_BG[2], DARK_PDF_TEXT[2]),
+    )
+}
 
 /// Map an inverted lightness into the soft dark band. Pure.
 pub fn dark_pdf_lightness(inverted_l: f32) -> f32 {
@@ -1316,36 +1333,46 @@ pub fn dark_pdf_lightness(inverted_l: f32) -> f32 {
 }
 
 /// Invert a rendered page's luminance only, preserving hue
-/// (ADR-026, grey-reversed by ADR-059): black text on white
-/// becomes white text on a mid-grey page, and a red diagram
-/// stays reddish
-/// instead of turning cyan (the naive per-channel `255 - v`
-/// invert flips the hue — red becomes cyan — which is exactly
-/// what "radioactive figures" means).
+/// (ADR-026, endpoints re-sampled by ADR-064): black text on
+/// white becomes #b4bbc6 text on a #262626 page, and a red
+/// diagram stays reddish instead of turning cyan (the naive
+/// per-channel `255 - v` invert flips the hue — red becomes
+/// cyan — which is exactly what "radioactive figures" means).
 ///
-/// Per pixel: RGB -> HSL, `L' = dark_pdf_lightness(1 - L)`,
-/// saturation scaled by 0.85, back to RGB. Hue is preserved.
-/// Grey pixels (`r == g == b`, the overwhelming majority of a
-/// text page) take a fast path through the same band mapping.
-/// Alpha is untouched. The buffer length must be a multiple of
-/// 4 (RGBA). Note the compression means double inversion no
+/// Per pixel: grey pixels (`r == g == b`, the overwhelming
+/// majority of a text page) interpolate directly between the
+/// endpoint colours. Coloured pixels go RGB -> HSL,
+/// `L' = dark_pdf_lightness(1 - L)`, saturation scaled by
+/// 0.85, back to RGB, then blend toward the endpoint
+/// interpolation by chroma: HSL saturation is normalised, so
+/// a near-white tint (tiny chroma, saturation ~1) would
+/// otherwise land as a strongly saturated dark colour and
+/// fight the endpoints. Chroma >= 0.5 keeps the full HSL
+/// result; near-grey tints fade to the endpoint ramp. Alpha
+/// is untouched. The buffer length must be a multiple of 4
+/// (RGBA). Note the compression means double inversion no
 /// longer returns the original — it is a one-way softening.
 pub fn invert_luminance_rgba(rgba: &mut [u8]) {
     debug_assert_eq!(rgba.len() % 4, 0);
     for px in rgba.as_chunks_mut::<4>().0 {
         let (r, g, b) = (px[0], px[1], px[2]);
         if r == g && g == b {
-            // Grey fast path: same band mapping, no HSL round-trip.
-            let v = (dark_pdf_lightness(1.0 - r as f32 / 255.0) * 255.0).round() as u8;
-            px[0] = v;
-            px[1] = v;
-            px[2] = v;
-        } else {
-            let (h, s, l) = rgb_to_hsl(r, g, b);
-            let (r2, g2, b2) = hsl_to_rgb(h, s * DARK_PDF_SATURATION, dark_pdf_lightness(1.0 - l));
+            // Grey fast path: endpoint interpolation, exact at
+            // white -> #262626 and black -> #b4bbc6.
+            let (r2, g2, b2) = dark_pdf_endpoint_lerp(1.0 - r as f32 / 255.0);
             px[0] = r2;
             px[1] = g2;
             px[2] = b2;
+        } else {
+            let (h, s, l) = rgb_to_hsl(r, g, b);
+            let (hr, hg, hb) = hsl_to_rgb(h, s * DARK_PDF_SATURATION, dark_pdf_lightness(1.0 - l));
+            let chroma = (r.max(g).max(b) - r.min(g).min(b)) as f32 / 255.0;
+            let w = (chroma * 2.0).min(1.0);
+            let (er, eg, eb) = dark_pdf_endpoint_lerp(1.0 - l);
+            let blend = |e: u8, c: u8| (e as f32 * (1.0 - w) + c as f32 * w).round() as u8;
+            px[0] = blend(er, hr);
+            px[1] = blend(eg, hg);
+            px[2] = blend(eb, hb);
         }
         // Alpha untouched.
     }
@@ -2011,40 +2038,49 @@ mod tests {
         assert!(!page.text().is_empty(), "protected doc page 1 has no text");
     }
 
-    /// Grey-reversed dark inversion (ADR-026/059, Urbish's
-    /// spec): black text -> white (255), white page -> mid
-    /// grey (84, clearly grey, not near-black); alpha
-    /// untouched; order flips monotonically.
+    /// Sampled-endpoint dark inversion (ADR-026/064): black
+    /// text -> #b4bbc6 exactly, white page -> #262626 exactly;
+    /// alpha untouched; order flips monotonically; near-grey
+    /// tints fade to the endpoint ramp instead of saturating.
     #[test]
     fn invert_luminance_flips_grey_and_keeps_alpha() {
         let mut px = vec![
-            0u8, 0, 0, 255, // black text -> white
-            255, 255, 255, 255, // white page -> mid grey
-            200, 200, 200, 128, // light grey -> mid-dark, alpha kept
-            0, 0, 0, 0, // transparent black -> transparent soft white
+            0u8, 0, 0, 255, // black text -> #b4bbc6
+            255, 255, 255, 255, // white page -> #262626
+            200, 200, 200, 128, // light grey -> interpolated, alpha kept
+            0, 0, 0, 0, // transparent black -> transparent text colour
+            255, 255, 254, 255, // near-white tint -> stays near page bg
+            1, 0, 0, 255, // near-black tint -> stays near text colour
         ];
         invert_luminance_rgba(&mut px);
-        let hi = (DARK_PDF_L_MAX * 255.0).round() as u8;
-        let lo = (DARK_PDF_L_MIN * 255.0).round() as u8;
-        assert_eq!(&px[0..4], &[hi, hi, hi, 255]);
-        assert_eq!(&px[4..8], &[lo, lo, lo, 255]);
-        assert!(px[8] > lo && px[8] < hi && px[8] == px[9] && px[9] == px[10]);
+        assert_eq!(&px[0..4], &[180, 187, 198, 255]);
+        assert_eq!(&px[4..8], &[38, 38, 38, 255]);
+        assert!(px[8] > 38 && px[8] < 180 && px[8] < px[9] && px[9] < px[10]);
         assert_eq!(px[11], 128, "alpha kept");
-        assert_eq!(&px[12..16], &[hi, hi, hi, 0]);
-        // Page grey is unmistakably grey (not near-black, not
-        // white); text is white.
-        assert!((70..=110).contains(&lo), "page grey {lo} outside grey band");
-        assert!(hi >= 250, "text {hi} is not white");
-        // Monotonic: a grey ramp inverts to a descending ramp.
+        assert_eq!(&px[12..16], &[180, 187, 198, 0]);
+        assert!(
+            px[16..19].iter().all(|&v| (36..=44).contains(&v)),
+            "near-white tint must stay near #262626, got {:?}",
+            &px[16..19]
+        );
+        assert!(
+            (170..=190).contains(&px[20]) && (178..=196).contains(&px[21]),
+            "near-black tint must stay near #b4bbc6, got {:?}",
+            &px[20..23]
+        );
+        // Monotonic: a grey ramp inverts to a descending ramp
+        // in every channel, endpoint to endpoint.
         let mut ramp: Vec<u8> = (0..=255u8).flat_map(|v| [v, v, v, 255]).collect();
         invert_luminance_rgba(&mut ramp);
-        let greys: Vec<u8> = ramp.iter().step_by(4).copied().collect();
-        assert!(greys.windows(2).all(|w| w[0] >= w[1]));
-        assert_eq!(greys[0], hi);
-        assert_eq!(greys[255], lo);
+        for ch in 0..3 {
+            let vals: Vec<u8> = ramp.iter().skip(ch).step_by(4).copied().collect();
+            assert!(vals.windows(2).all(|w| w[0] >= w[1]), "channel {ch}");
+            assert_eq!(vals[0], DARK_PDF_TEXT[ch]);
+            assert_eq!(vals[255], DARK_PDF_PAGE_BG[ch]);
+        }
     }
 
-    /// Luminance-only inversion (ADR-026/059): hue preservation
+    /// Luminance-only inversion (ADR-026/064): hue preservation
     /// — the whole point of the feature. A naive per-channel
     /// `255 - v` invert turns red into cyan (and blue into
     /// yellow); the soft invert must keep red reddish, blue
@@ -2092,7 +2128,7 @@ mod tests {
         );
     }
 
-    /// Soft inversion (ADR-059) is one-way: the band compression
+    /// Soft inversion (ADR-064) is one-way: the band compression
     /// means inverting twice does NOT return the original — but
     /// every output stays inside the soft band (lightness
     /// between the band ends, so no near-black/pure-white pixel
@@ -2114,7 +2150,7 @@ mod tests {
         // Band mapping itself: ends + midpoint + clamping.
         assert_eq!(dark_pdf_lightness(0.0), DARK_PDF_L_MIN);
         assert_eq!(dark_pdf_lightness(1.0), DARK_PDF_L_MAX);
-        assert!((dark_pdf_lightness(0.5) - 0.665).abs() < 0.001);
+        assert!((dark_pdf_lightness(0.5) - (38.0 + 189.0) / 510.0).abs() < 0.001);
         assert_eq!(dark_pdf_lightness(-1.0), DARK_PDF_L_MIN);
         assert_eq!(dark_pdf_lightness(2.0), DARK_PDF_L_MAX);
     }

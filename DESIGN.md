@@ -1,8 +1,9 @@
 # PDF Viewer — Design
 
 Synced 2026-12-12 to the GLM redesign (ADR-047..052), v29 fix
-round (ADR-054..056), find rework (ADR-057), and v31 design
-fix round (ADR-059..063). One chrome;
+round (ADR-054..056), find rework (ADR-057), v31 design
+fix round (ADR-059..063), and v31.1 colour match (ADR-064).
+One chrome;
 the pill and chrome modes are deleted.
 
 ## Brief
@@ -74,21 +75,38 @@ the pill and chrome modes are deleted.
   `#0c3b3c` (dark accent `#5fb8a6`), pine-wash, match `#ffd75e`,
   match-cur `#ff9f1c`/`#ffb74d`, select.
 - Tonal surfaces (ADR-053, Urbish): never pure black/white.
-  Material-style tiers adapted to pine — `surface`,
+  Material-style tiers — `surface`,
   `surface-container-low/-container/-high`, `on-surface`, state
-  layers (hover 8-10%, pressed 12-16% pine overlay). Light:
-  off-white `#f7f5f0` with grey tiers `#f1eee7`/`#eae6dc`/
-  `#e2ddd1`, canvas `#e3dfd4`, page paper `#fcfaf5`. Dark
-  (ADR-059, no channel below #24): lifted greys
-  `#2a2e2d`/`#303534`/`#363c3a`/`#414845`, canvas `#242827`,
-  page slab `#545856`. Dark PDF (Urbish's spec): simply
-  reversed with grey — page white -> mid grey 84 (visibly
-  lighter than the canvas), black text -> white, mid-tones
-  interpolated, saturation x0.85 for figures.
+  layers. Light (unchanged): off-white `#f7f5f0` with grey
+  tiers `#f1eee7`/`#eae6dc`/`#e2ddd1`, canvas `#e3dfd4`, page
+  paper `#fcfaf5`, hover/pressed pine overlay 8%/12%.
+  Dark (ADR-064): sampled programmatically from Urbish's
+  Folio dark-theme reference screenshot (1920x1080, "match
+  this colour", 2026-12-12). Pine stays the accent — Folio's
+  orange is their brand, not a surface colour.
+
+  | Sampled zone | Hex | Token / use |
+  |---|---|---|
+  | Canvas surround | `#161617` | canvas |
+  | Tab strip / inactive tab | `#161617`, strip `#1c1c1c` | container `#1c1c1c` (rail/status too) |
+  | App chrome / toolbar | `#1d1d1d` | surface |
+  | Sidebar | `#1d1d1d` (panel areas to `#272729`) | container-low (drawer/scrub too) |
+  | Floating pill / raised | `#272729`, border `#343436` | container-high; hairline `#343436` |
+  | Toolbar control | `#2a2a2a` | control; derived hover `#303030` (+6), pressed `#363636` (+12) |
+  | PDF page / card | `#262626`, card border `#34383e` | page slab + dark-PDF white endpoint |
+  | Page heading text | `#b4bbc6` | dark-PDF black endpoint (~7.8:1 on page, AA+) |
+  | Page body/muted text | `#808a9a` | reference only (mid-tones interpolate to it) |
+  | Chrome primary text | `#ecebe8` | ink |
+  | Chrome muted text | `#a6a39d` | ink-2 |
+
+  Dark PDF: page white -> `#262626`, black text -> `#b4bbc6`,
+  mid-tones interpolated between the endpoints, saturation
+  x0.85 for figures with a chroma fade so near-grey tints land
+  on the endpoint ramp. Supersedes ADR-059's grey-84/white.
   Tab strip/rail/status = container, toolbar = surface, panel/
   drawer = container-low, find bar/popover/toasts/modals =
-  container-high.
-  AA text contrast on every tier.
+  container-high, buttons = control.
+  AA text contrast on every tier (unit-tested).
 - Type: 13 semibold / 12 / 11. Spacing 4/8/12/16.
 - Radii: 4 inputs, 8 panels/popovers/toasts/modals. 12 retired.
 - One elevation level.

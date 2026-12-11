@@ -908,3 +908,17 @@ Urbish live-testing v0.30.1 (04:22 + 04:26 scrub bar).
   24x4 status progress nub (ADR-063)
 - [x] TASK-056: v31 verification — GUI steps 182-187
   (`scripts/gui-test-v31-dell.sh`), unit tests, docs, v0.31.0
+
+## Phase 17: Colour match (2026-12-12, ADR-064)
+Urbish sent a Folio dark-theme screenshot: "match this colour".
+- [x] TASK-057: Dark tokens from sampled palette (canvas
+  `#161617`, chrome/sidebar `#1d1d1d`, tab strip `#1c1c1c`,
+  page `#262626`, raised `#272729`, control `#2a2a2a`,
+  border `#343436`, ink `#ecebe8`, ink-2 `#a6a39d`; derived
+  hover `#303030`, pressed `#363636`); pine accent kept;
+  light theme unchanged
+- [x] TASK-058: Dark-PDF endpoints white -> `#262626`, black
+  -> `#b4bbc6` (supersedes grey-84/white-255), chroma fade
+  for near-grey tints; AA contrast unit-tested (~7.8:1)
+- [x] TASK-059: v31.1 verification — step 186/115 updated,
+  GUI suite `scripts/gui-test-v31-1-dell.sh`, docs, v0.31.1

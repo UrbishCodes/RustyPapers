@@ -1,8 +1,11 @@
 # PDF Viewer — Product notes
 
 Synced 2026-12-12 to the GLM redesign (ADR-047..052), v29 fix
-round (ADR-054..056), find rework (ADR-057), and v31 design
-fix round (ADR-059..063).
+round (ADR-054..056), find rework (ADR-057), v31 design
+fix round (ADR-059..063), and the v31.1 colour-match round
+(ADR-064: dark palette sampled from Urbish's reference
+screenshot — canvas `#161617`, chrome `#1d1d1d`, page
+`#262626`, page text `#b4bbc6`; light theme unchanged).
 
 ## Who
 Urbish, studying for 6th-semester exams (Dec 10–27). Reads PDF notes daily.

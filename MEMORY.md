@@ -1,6 +1,17 @@
 # PDF Viewer — Project Memory
 
 ## Current Status
+2026-12-12 — v31.1 colour match (v0.31.1, ADR-064): dark
+palette sampled from Urbish's Folio reference screenshot —
+canvas #161617, tab strip #1c1c1c, chrome/sidebar #1d1d1d,
+page #262626, raised #272729, control #2a2a2a (derived hover
+#303030, pressed #363636), border #343436, ink #ecebe8,
+ink-2 #a6a39d; pine accent kept (Folio orange = their brand);
+light unchanged. Dark PDF endpoints white->#262626, black->
+#b4bbc6 (~7.8:1, AA unit-tested), chroma fade for tints;
+supersedes grey-84/white-255. Step 186 exact tiers +
+dark_bg=38 + #b4bbc6 px count; step 115 mean band 32..75.
+Suite scripts/gui-test-v31-1-dell.sh.
 2026-12-12 — v31 design fix round (v0.31.0, ADR-059..063) from
 Urbish's live testing: fit-width fills pane edge-to-edge (0.85
 padding box gone, ADR-054 margins above fit kept); live find

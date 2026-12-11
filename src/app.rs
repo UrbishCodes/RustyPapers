@@ -22,29 +22,37 @@ const PINE: Color32 = Color32::from_rgb(0x0c, 0x3b, 0x3c);
 const PINE_LIGHT: Color32 = Color32::from_rgb(0x5f, 0xb8, 0xa6);
 
 // GLM Table 12 colour tokens + Material-style tonal surfaces
-// (ADR-052/053, lifted further by ADR-059, Urbish 2026-12-12:
-// the dark theme read as almost pure black). Never pure black
-// or pure white, and no dark tier below #24 in any channel:
-// light chrome is off-white with grey tonal tiers; dark chrome
-// is clearly lifted grey tiers over a grey canvas. Pine stays
-// the one accent in both search scopes; the amber global
-// identity is retired.
+// (ADR-052/053). Dark palette re-matched 2026-12-12 (ADR-064)
+// to Urbish's Folio dark-theme reference screenshot, sampled
+// programmatically: canvas/tab surround #161617, tab strip
+// #1c1c1c, chrome/toolbar + sidebar #1d1d1d, page/card
+// #262626, floating pill/raised #272729, toolbar control
+// #2a2a2a, borders #343436/#34383e, chrome text #ecebe8,
+// chrome muted #a6a39d, page heading text #b4bbc6, page muted
+// #808a9a. Derived only where the sample has no value: dark
+// hover = control +6/channel (#303030), pressed = +12
+// (#363636). Light theme unchanged. Pine stays the one accent
+// in both search scopes (Folio's orange is their brand, not a
+// surface colour); the amber global identity is retired.
 
 /// Base chrome surface (toolbar).
 fn surface_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(0x2a, 0x2e, 0x2d)
+        Color32::from_rgb(0x1d, 0x1d, 0x1d)
     } else {
         Color32::from_rgb(0xf7, 0xf5, 0xf0)
     }
 }
 
-/// Tonal container tiers (Material surface-container family,
-/// pine-tinted neutrals): low = side panel/drawer, container =
-/// tab strip/icon rail/status, high = elevated popover/toast/modal.
+/// Tonal container tiers (Material surface-container family):
+/// low = side panel/drawer (sampled sidebar #1d1d1d, panel
+/// areas up to #272729), container = tab strip/icon rail/status
+/// (sampled tab strip #1c1c1c over #161617 surround), high =
+/// elevated popover/toast/modal (sampled floating pill
+/// #272729).
 fn surface_container_low_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(0x30, 0x35, 0x34)
+        Color32::from_rgb(0x1d, 0x1d, 0x1d)
     } else {
         Color32::from_rgb(0xf1, 0xee, 0xe7)
     }
@@ -52,7 +60,7 @@ fn surface_container_low_color(dark: bool) -> Color32 {
 
 fn surface_container_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(0x36, 0x3c, 0x3a)
+        Color32::from_rgb(0x1c, 0x1c, 0x1c)
     } else {
         Color32::from_rgb(0xea, 0xe6, 0xdc)
     }
@@ -60,22 +68,38 @@ fn surface_container_color(dark: bool) -> Color32 {
 
 fn surface_container_high_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(0x41, 0x48, 0x45)
+        Color32::from_rgb(0x27, 0x27, 0x29)
     } else {
         Color32::from_rgb(0xe2, 0xdd, 0xd1)
     }
 }
 
-/// State layer (Material): pine/ink overlay blended over a surface
-/// for hover (8-10%) and pressed (12-16%) affordances.
+/// Toolbar control surface (ADR-064): sampled #2a2a2a in dark;
+/// light keeps the surface tier (light theme unchanged).
+fn control_color(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(0x2a, 0x2a, 0x2a)
+    } else {
+        surface_color(false)
+    }
+}
+
+/// State layer (Material): light = pine overlay blended over a
+/// surface for hover (8%) and pressed (12%); dark = neutral
+/// derived steps above the sampled control surface, hover
+/// +6/channel (#2a2a2a -> #303030), pressed +12 (-> #363636),
+/// keeping the sampled neutral ramp (ADR-064).
 fn state_layer_color(base: Color32, dark: bool, pressed: bool) -> Color32 {
+    if dark {
+        let step = if pressed { 12 } else { 6 };
+        return Color32::from_rgb(
+            base.r().saturating_add(step),
+            base.g().saturating_add(step),
+            base.b().saturating_add(step),
+        );
+    }
     let overlay = accent_color(dark);
-    let a = match (dark, pressed) {
-        (false, false) => 0.08,
-        (false, true) => 0.12,
-        (true, false) => 0.10,
-        (true, true) => 0.16,
-    };
+    let a = if pressed { 0.12 } else { 0.08 };
     let mix = |b: u8, o: u8| (b as f32 * (1.0 - a) + o as f32 * a).round() as u8;
     Color32::from_rgb(
         mix(base.r(), overlay.r()),
@@ -88,7 +112,7 @@ fn state_layer_color(base: Color32, dark: bool, pressed: bool) -> Color32 {
 /// black/white.
 fn canvas_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(0x24, 0x28, 0x27)
+        Color32::from_rgb(0x16, 0x16, 0x17)
     } else {
         Color32::from_rgb(0xe3, 0xdf, 0xd4)
     }
@@ -97,7 +121,7 @@ fn canvas_color(dark: bool) -> Color32 {
 /// On-surface text (AA on every tier above).
 fn ink_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(0xec, 0xee, 0xec)
+        Color32::from_rgb(0xec, 0xeb, 0xe8)
     } else {
         Color32::from_rgb(0x1d, 0x1f, 0x1e)
     }
@@ -105,7 +129,7 @@ fn ink_color(dark: bool) -> Color32 {
 
 fn ink2_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(0xb8, 0xbe, 0xba)
+        Color32::from_rgb(0xa6, 0xa3, 0x9d)
     } else {
         Color32::from_rgb(0x5c, 0x60, 0x5c)
     }
@@ -113,7 +137,9 @@ fn ink2_color(dark: bool) -> Color32 {
 
 fn hairline_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_white_alpha(26) // white 10%
+        // Sampled floating-pill border #343436 (card border
+        // sampled #34383e; one border token, ADR-064).
+        Color32::from_rgb(0x34, 0x34, 0x36)
     } else {
         Color32::from_black_alpha(20) // black 8%
     }
@@ -163,9 +189,9 @@ fn app_visuals(dark: bool) -> egui::Visuals {
     visuals.faint_bg_color = surface_container_low_color(dark);
     visuals.extreme_bg_color = canvas_color(dark);
     visuals.widgets.noninteractive.bg_fill = surface_container_low_color(dark);
-    visuals.widgets.inactive.bg_fill = surface_color(dark);
-    visuals.widgets.hovered.bg_fill = state_layer_color(surface_color(dark), dark, false);
-    visuals.widgets.active.bg_fill = state_layer_color(surface_color(dark), dark, true);
+    visuals.widgets.inactive.bg_fill = control_color(dark);
+    visuals.widgets.hovered.bg_fill = state_layer_color(control_color(dark), dark, false);
+    visuals.widgets.active.bg_fill = state_layer_color(control_color(dark), dark, true);
     visuals.widgets.open.bg_fill = surface_container_high_color(dark);
     for widget in [
         &mut visuals.widgets.noninteractive,
@@ -228,9 +254,11 @@ fn accent_color(dark: bool) -> Color32 {
 }
 
 fn page_slab_color(dark: bool) -> Color32 {
-    // Near-white paper, never pure #fff; lifted grey in dark.
+    // Near-white paper, never pure #fff; dark = sampled page
+    // background #262626, matching the dark-PDF remap endpoint
+    // (ADR-064) so a pending page never flashes another tone.
     if dark {
-        Color32::from_rgb(0x54, 0x58, 0x56)
+        Color32::from_rgb(0x26, 0x26, 0x26)
     } else {
         Color32::from_rgb(0xfc, 0xfa, 0xf5)
     }
@@ -242,7 +270,7 @@ fn page_slab_color(dark: bool) -> Color32 {
 fn failed_page_colors(dark: bool) -> (Color32, Color32) {
     if dark {
         (
-            Color32::from_rgb(0x33, 0x36, 0x35),
+            Color32::from_rgb(0x26, 0x26, 0x26),
             Color32::from_rgb(255, 120, 120),
         )
     } else {
@@ -17803,11 +17831,12 @@ impl eframe::App for PdfViewerApp {
                         if light_mean < 180.0 {
                             eprintln!("[selftest] step115 FAIL: light page mean {light_mean:.1} < 180 (page is not light?)");
                         }
-                        // ADR-059 grey page: mean sits in the grey
-                        // band — clearly darker than the light
-                        // page, clearly lighter than near-black.
-                        if !(60.0..=130.0).contains(&dark_mean) {
-                            eprintln!("[selftest] step115 FAIL: inverted page mean {dark_mean:.1} outside grey band 60..130");
+                        // ADR-064 sampled page: background is
+                        // #262626 (38) with #b4bbc6 text, so the
+                        // inverted mean sits just above 38 —
+                        // clearly darker than the light page.
+                        if !(32.0..=75.0).contains(&dark_mean) {
+                            eprintln!("[selftest] step115 FAIL: inverted page mean {dark_mean:.1} outside sampled band 32..75");
                         }
                         if (light_mean - dark_mean) < 80.0 {
                             eprintln!(
@@ -23558,8 +23587,8 @@ impl eframe::App for PdfViewerApp {
                         }
                     }
                 },
-                // Step 186: lifted off-black theme + soft dark PDF
-                // band, live in dark mode.
+                // Step 186: ADR-064 sampled dark palette + dark
+                // PDF endpoints, live in dark mode.
                 186 if !self.tabs.is_empty() => {
                     self.set_dark_mode(true, &ctx);
                     let tiers = [
@@ -23572,11 +23601,13 @@ impl eframe::App for PdfViewerApp {
                     ];
                     let mut px = vec![255u8, 255, 255, 255, 0, 0, 0, 255];
                     pdf::invert_luminance_rgba(&mut px);
-                    // Rendered-page proof (ADR-059 spec): light
+                    // Rendered-page proof (ADR-064 spec): light
                     // page background is white; dark page
-                    // background (the modal pixel) is mid grey,
-                    // text pixels reach near-white.
-                    let (light_bg, dark_bg, dark_text) = {
+                    // background (the modal pixel) is #262626
+                    // (38) and black text lands exactly on
+                    // #b4bbc6 (180,187,198) — counted, since a
+                    // coloured figure pixel may exceed it.
+                    let (light_bg, dark_bg, dark_text, dark_text_px) = {
                         let tab = &self.tabs[self.active];
                         match tab.doc.page(0).and_then(|pg| pg.render(1.0, 0).ok()) {
                             Some(img) => {
@@ -23594,36 +23625,48 @@ impl eframe::App for PdfViewerApp {
                                 let light_bg = mode(&img.rgba);
                                 let mut dark_img = img.rgba.clone();
                                 pdf::invert_luminance_rgba(&mut dark_img);
-                                let dark_text = dark_img
+                                let dark_text_px = dark_img
                                     .as_chunks::<4>()
                                     .0
                                     .iter()
-                                    .map(|p| p[0].max(p[1]).max(p[2]))
-                                    .max()
-                                    .unwrap_or(0);
-                                (light_bg, mode(&dark_img), dark_text)
+                                    .filter(|p| p[0] == 180 && p[1] == 187 && p[2] == 198)
+                                    .count();
+                                let dark_text = if dark_text_px > 0 { 198 } else { 0 };
+                                (light_bg, mode(&dark_img), dark_text, dark_text_px)
                             }
-                            None => (0, 0, 0),
+                            None => (0, 0, 0, 0),
                         }
                     };
                     eprintln!(
-                        "[selftest] step186 dark={} canvas={:?} page_bg={} text={} rendered light_bg={light_bg} dark_bg={dark_bg} dark_text={dark_text}",
+                        "[selftest] step186 dark={} canvas={:?} page_bg={} text={} rendered light_bg={light_bg} dark_bg={dark_bg} dark_text={dark_text} dark_text_px={dark_text_px}",
                         self.dark_mode,
                         canvas_color(true),
                         px[0],
                         px[4]
                     );
+                    // Exact sampled tiers (ADR-064): canvas
+                    // #161617, surface/low #1d1d1d, container
+                    // #1c1c1c, high #272729, slab #262626.
+                    let want_tiers = [
+                        Color32::from_rgb(0x16, 0x16, 0x17),
+                        Color32::from_rgb(0x1d, 0x1d, 0x1d),
+                        Color32::from_rgb(0x1d, 0x1d, 0x1d),
+                        Color32::from_rgb(0x1c, 0x1c, 0x1c),
+                        Color32::from_rgb(0x27, 0x27, 0x29),
+                        Color32::from_rgb(0x26, 0x26, 0x26),
+                    ];
                     if !self.dark_mode
-                        || tiers
-                            .iter()
-                            .any(|c| c.r() < 0x24 || c.g() < 0x24 || c.b() < 0x24)
-                        || !(70..=110).contains(&px[0])
-                        || px[4] < 250
+                        || tiers != want_tiers
+                        || px[0..3] != [38, 38, 38]
+                        || px[4..7] != [180, 187, 198]
                         || light_bg < 250
-                        || !(70..=110).contains(&dark_bg)
-                        || dark_text < 250
+                        || dark_bg != 38
+                        || dark_text != 198
+                        || dark_text_px < 100
                     {
-                        eprintln!("[selftest] step186 FAIL: grey page / white text spec wrong");
+                        eprintln!(
+                            "[selftest] step186 FAIL: sampled palette / page endpoints wrong"
+                        );
                     }
                     eprintln!("[selftest] step186 v31 design fixes done");
                     self.selftest_v30_phase = 0;
@@ -28235,8 +28278,11 @@ mod tests {
         assert_eq!(accent_color(false), PINE);
         assert_ne!(ink_color(false), ink2_color(false));
         assert_ne!(hairline_color(false), hairline_color(true));
-        // Tonal surfaces (ADR-053): distinct tiers, never pure
-        // black/white, state layers move toward pine.
+        // Tonal surfaces (ADR-053/064): never pure black/white;
+        // state layers move (light: toward pine; dark: neutral
+        // derived steps). Light tiers are distinct; dark tiers
+        // repeat only where the sampled reference repeats
+        // (surface == container-low == sidebar #1d1d1d).
         for dark in [false, true] {
             let tiers = [
                 canvas_color(dark),
@@ -28250,18 +28296,64 @@ mod tests {
                 assert_ne!(c, Color32::BLACK);
                 assert_ne!(c, Color32::WHITE);
             }
-            let mut uniq = tiers.to_vec();
-            uniq.sort_by_key(|c| (c.r(), c.g(), c.b()));
-            uniq.dedup();
-            assert_eq!(uniq.len(), tiers.len(), "tiers must be distinct");
-            let hover = state_layer_color(surface_color(dark), dark, false);
-            let pressed = state_layer_color(surface_color(dark), dark, true);
-            assert_ne!(hover, surface_color(dark));
+            if !dark {
+                let mut uniq = tiers.to_vec();
+                uniq.sort_by_key(|c| (c.r(), c.g(), c.b()));
+                uniq.dedup();
+                assert_eq!(uniq.len(), tiers.len(), "light tiers must be distinct");
+            }
+            let hover = state_layer_color(control_color(dark), dark, false);
+            let pressed = state_layer_color(control_color(dark), dark, true);
+            assert_ne!(hover, control_color(dark));
             assert_ne!(pressed, hover);
         }
-        // ADR-059: no dark tier is near-black (every channel
-        // >= 0x24) and ink/ink-2 stay AA (>= 4.5:1) on every
-        // dark tier; light ink stays AA on the off-white tiers.
+        // ADR-064 exact sampled dark tokens + derived steps;
+        // light theme unchanged, pinned exactly.
+        assert_eq!(canvas_color(true), Color32::from_rgb(0x16, 0x16, 0x17));
+        assert_eq!(surface_color(true), Color32::from_rgb(0x1d, 0x1d, 0x1d));
+        assert_eq!(
+            surface_container_low_color(true),
+            Color32::from_rgb(0x1d, 0x1d, 0x1d)
+        );
+        assert_eq!(
+            surface_container_color(true),
+            Color32::from_rgb(0x1c, 0x1c, 0x1c)
+        );
+        assert_eq!(
+            surface_container_high_color(true),
+            Color32::from_rgb(0x27, 0x27, 0x29)
+        );
+        assert_eq!(control_color(true), Color32::from_rgb(0x2a, 0x2a, 0x2a));
+        assert_eq!(
+            state_layer_color(control_color(true), true, false),
+            Color32::from_rgb(0x30, 0x30, 0x30)
+        );
+        assert_eq!(
+            state_layer_color(control_color(true), true, true),
+            Color32::from_rgb(0x36, 0x36, 0x36)
+        );
+        assert_eq!(hairline_color(true), Color32::from_rgb(0x34, 0x34, 0x36));
+        assert_eq!(ink_color(true), Color32::from_rgb(0xec, 0xeb, 0xe8));
+        assert_eq!(ink2_color(true), Color32::from_rgb(0xa6, 0xa3, 0x9d));
+        assert_eq!(page_slab_color(true), Color32::from_rgb(0x26, 0x26, 0x26));
+        assert_eq!(surface_color(false), Color32::from_rgb(0xf7, 0xf5, 0xf0));
+        assert_eq!(
+            surface_container_low_color(false),
+            Color32::from_rgb(0xf1, 0xee, 0xe7)
+        );
+        assert_eq!(
+            surface_container_color(false),
+            Color32::from_rgb(0xea, 0xe6, 0xdc)
+        );
+        assert_eq!(
+            surface_container_high_color(false),
+            Color32::from_rgb(0xe2, 0xdd, 0xd1)
+        );
+        assert_eq!(ink_color(false), Color32::from_rgb(0x1d, 0x1f, 0x1e));
+        assert_eq!(ink2_color(false), Color32::from_rgb(0x5c, 0x60, 0x5c));
+        assert_eq!(control_color(false), surface_color(false));
+        // Ink/ink-2 stay AA (>= 4.5:1) on every dark tier;
+        // light ink stays AA on the off-white tiers.
         let lum = |c: Color32| {
             let f = |v: u8| {
                 let v = v as f32 / 255.0;
@@ -28277,37 +28369,34 @@ mod tests {
             let (la, lb) = (lum(a), lum(b));
             (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
         };
-        // Chrome tiers carry text: AA ink + ink-2 on each. The
-        // page slab is the grey page itself (ADR-059 spec: mid
-        // grey, white text on it) — no chrome text sits on it,
-        // so it is checked for the grey band + white contrast
-        // instead of ink-2 AA.
+        // Chrome tiers carry text: AA ink + ink-2 on each,
+        // including the derived hover/pressed control steps.
         for tier in [
             canvas_color(true),
             surface_color(true),
             surface_container_low_color(true),
             surface_container_color(true),
             surface_container_high_color(true),
+            control_color(true),
+            state_layer_color(control_color(true), true, false),
+            state_layer_color(control_color(true), true, true),
         ] {
-            assert!(
-                tier.r() >= 0x24 && tier.g() >= 0x24 && tier.b() >= 0x24,
-                "dark tier {tier:?} is near-black"
-            );
             assert!(ratio(ink_color(true), tier) >= 4.5, "ink AA on {tier:?}");
             assert!(ratio(ink2_color(true), tier) >= 4.5, "ink2 AA on {tier:?}");
         }
+        // Page slab = sampled page #262626; page text #b4bbc6
+        // on it is ~7.8:1 (AA, near AAA) — pinned, no nudge.
         let slab = page_slab_color(true);
+        assert_eq!(slab, Color32::from_rgb(0x26, 0x26, 0x26));
+        let page_text = Color32::from_rgb(0xb4, 0xbb, 0xc6);
         assert!(
-            (70..=110).contains(&slab.r()),
-            "dark page slab {slab:?} outside grey band"
+            ratio(page_text, slab) >= 7.0,
+            "page text contrast {:.2} below 7:1",
+            ratio(page_text, slab)
         );
         assert!(
-            ratio(Color32::WHITE, slab) >= 4.5,
-            "white text AA on grey page"
-        );
-        assert!(
-            slab.r() > canvas_color(true).r() + 24,
-            "grey page must sit visibly lighter than the canvas"
+            slab.r() > canvas_color(true).r(),
+            "page must sit lighter than the canvas surround"
         );
         for tier in [surface_color(false), canvas_color(false)] {
             assert!(ratio(ink_color(false), tier) >= 4.5);
@@ -28557,7 +28646,7 @@ mod tests {
         // Slabs: the dark pending-page slab is the dark page-surface
         // token, not white (a white flash in a dark view).
         assert_eq!(page_slab_color(false), Color32::from_rgb(0xfc, 0xfa, 0xf5));
-        assert_eq!(page_slab_color(true), Color32::from_rgb(0x54, 0x58, 0x56));
+        assert_eq!(page_slab_color(true), Color32::from_rgb(0x26, 0x26, 0x26));
         // Annotation fills are unchanged between modes (the ADR-026
         // audit): a translucent fill over inverted text keeps the
         // same glyph/paper contrast at (1 - alpha) strength in both

@@ -4986,3 +4986,48 @@ asserts the inverted mean in the grey band (60..130); step 186
 asserts rendered-page modal background in 70..110 with text
 pixels >= 250, light background >= 250. Chrome/canvas stays
 off-black grey as before.
+
+## ADR-064: Dark palette matched to reference screenshot (Urbish, 2026-12-12)
+
+- Urbish sent a Folio dark-theme screenshot (1920x1080) and
+  said "match this colour". Values sampled programmatically:
+  canvas surround `#161617`; tab strip/inactive tab `#161617`
+  (strip sample `#1c1c1c`); app chrome/toolbar `#1d1d1d`;
+  sidebar `#1d1d1d` (panel areas up to `#272729`); floating
+  pill/raised `#272729`, its border `#343436`; toolbar control
+  `#2a2a2a`; PDF page/card `#262626`, card border `#34383e`;
+  page heading text `#b4bbc6`; page body/muted `#808a9a`;
+  chrome primary text `#ecebe8`; chrome muted `#a6a39d`.
+- Token mapping keeps the tonal tier relationships:
+  canvas `#161617`, container (tab strip/rail/status)
+  `#1c1c1c`, surface (toolbar) and container-low
+  (sidebar/drawer/scrub) `#1d1d1d`, page slab `#262626`,
+  container-high (find/popover/toast/modal) `#272729`,
+  control (buttons) `#2a2a2a`, hairline `#343436`, ink
+  `#ecebe8`, ink-2 `#a6a39d`. Derived only where the sample
+  has no value: dark hover = control +6/channel `#303030`,
+  pressed = +12 `#363636` (neutral steps, replacing the dark
+  pine-overlay state layer). Light theme unchanged (pinned
+  exactly in the token unit test).
+- Pine accent kept (`#0c3b3c` / dark `#5fb8a6`): Folio's
+  orange is their brand identity, not a surface colour.
+- Dark-PDF remap endpoints supersede ADR-059's grey-84 /
+  white-255: page white -> `#262626`, black text ->
+  `#b4bbc6`, mid-tones interpolate linearly between the
+  endpoint colours, saturation x0.85 for figures. One
+  adjustment where saturation fought the endpoints: HSL
+  saturation is normalised, so near-white/near-black tints
+  (tiny chroma, saturation ~1) landed strongly saturated;
+  coloured pixels now blend toward the endpoint ramp by
+  chroma (full HSL result at chroma >= 0.5), so tints fade
+  to the ramp and endpoints stay exact.
+- Contrast: `#b4bbc6` on `#262626` is ~7.8:1 — passes AA
+  (and AAA for normal text) with no nudge; unit-tested
+  (>= 7:1) alongside ink/ink-2 AA on every dark tier
+  including derived hover/pressed.
+- Self-test: step 186 asserts the exact sampled tiers,
+  rendered modal background `dark_bg=38`, and black-text
+  pixels landing exactly on `#b4bbc6` (counted, >= 100 px);
+  step 115 inverted-mean band updated to 32..75 (page bg 38
+  + `#b4bbc6` text). Version 0.31.1; GUI suite
+  `scripts/gui-test-v31-1-dell.sh` (steps 0-187).
