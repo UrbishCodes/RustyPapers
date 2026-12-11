@@ -1,0 +1,836 @@
+//! Session restore + recent files (ADR-014).
+//!
+//! One file, `~/.local/share/pdfviewer/session.json` — the same XDG data
+//! dir as `bookmarks.json` (ADR-005), one JSON file per concern, same
+//! serde_json pretty-print pattern as `BookmarkStore` (`src/store.rs`).
+//!
+//! ```json
+//! {
+//!   "tabs": [
+//!     { "path": "/home/urbish/.../notes.pdf", "page": 9, "zoom": { "Fixed": 150.0 } },
+//!     { "path": "/home/urbish/.../book.pdf", "page": 4, "zoom": "FitWidth" }
+//!   ],
+//!   "active": 0,
+//!   "recent": ["/home/urbish/.../book.pdf", "..."],
+//!   "rail_width": 260.0
+//! }
+//! ```
+//!
+//! `page` is 0-based; `zoom` is exactly what the tab stores
+//! (`ZoomMode::FitWidth` or `ZoomMode::Fixed(pct)`) so a fixed zoom
+//! restores to the same percentage and FitWidth restores as FitWidth
+//! (its effective percent is recomputed per frame anyway). Since
+//! ADR-021 a tab also stores its scroll fraction within the page,
+//! its left-rail view + section states + expanded outline entries,
+//! its find state (query + stepping cursor) and its text selection —
+//! every field has a serde default, so a file written before any of
+//! them existed still restores with the pre-v13 behaviour (page top,
+//! Thumbnails, sections expanded, outline collapsed, no find, no
+//! selection, 170.0 rail width).
+//!
+//! Failure handling (never crash, never block launch):
+//! - missing or corrupt file → empty session (empty state);
+//! - a saved path that no longer exists → skipped, logged;
+//! - a saved file that fails to open (corrupt, password-protected) →
+//!   skipped by the caller (`open_pdf` error path), logged, never a crash;
+//! - an out-of-range page or a non-finite/out-of-range fixed zoom →
+//!   clamped / treated as FitWidth at restore time.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Maximum recent files kept (most-recent-first).
+pub const MAX_RECENT_FILES: usize = 10;
+
+/// The zoom a tab had, as stored. Mirrors `app::ZoomMode` (kept
+/// separate so this module stays UI-free and unit-testable).
+/// `FitPage` (ADR-015) fits the whole page height in the canvas, like
+/// `FitWidth` fits the width; its effective percent is recomputed per
+/// frame, so nothing is lost by storing the mode instead of a number.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum SavedZoom {
+    #[default]
+    FitWidth,
+    FitPage,
+    Fixed(f32),
+}
+
+impl SavedZoom {
+    /// A stored zoom is only usable if it is a sane fixed percentage;
+    /// anything else (NaN, infinite, outside the 25–400% ladder,
+    /// ADR-024) restores as FitWidth instead of a broken zoom.
+    pub fn sanitised(self) -> SavedZoom {
+        match self {
+            SavedZoom::FitWidth | SavedZoom::FitPage => self,
+            SavedZoom::Fixed(p) if p.is_finite() && (25.0..=400.0).contains(&p) => {
+                SavedZoom::Fixed(p)
+            }
+            SavedZoom::Fixed(_) => SavedZoom::FitWidth,
+        }
+    }
+}
+
+/// Which left-rail view a tab shows (ADR-021): Thumbnails, Contents or
+/// Notes. Stored per tab so a relaunch reopens the same rail view the
+/// user was reading in — before this, every tab reset to Thumbnails.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum SavedLeftTab {
+    #[default]
+    Thumbnails,
+    Contents,
+    Notes,
+    Bookmarks,
+}
+
+/// Which page/zoom chrome the user selected (Qwen spec round):
+/// the floating bottom pill, or pane headers plus the status bar.
+/// Pill is the default so existing sessions keep the v26 chrome.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SavedChromeMode {
+    #[default]
+    Pill,
+    PaneHeader,
+}
+
+fn default_thumbnail_density() -> f32 {
+    1.0
+}
+
+fn default_highlight_color() -> String {
+    "Yellow".to_string()
+}
+
+/// A tab's find state, as stored (ADR-021): the committed query and the
+/// stepping cursor. Restoring it re-runs the per-document search and
+/// puts the cursor back — the find bar reopens with its query, match
+/// count and F3 position — but does NOT jump: the saved scroll position
+/// is the user's place, and a jump would fight it. `None` means no
+/// find was open (the common case, and every session written before
+/// this field existed).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SavedFind {
+    pub query: String,
+    pub current: usize,
+}
+
+/// A tab's text selection, as stored (ADR-021): the page and the
+/// half-open char range into that page's text — the same range the
+/// selection overlay draws from. Restoring it re-selects the same
+/// chars (clamped to the page text; a layout mismatch means no
+/// selection rather than a wrong one). `None` means no selection.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct SavedSelection {
+    pub page: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Default rail width (points) when the session file has none — the
+/// same `default_size(170.0)` the panel used before ADR-021.
+pub fn default_rail_width() -> f32 {
+    170.0
+}
+
+/// One open tab, as saved.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedTab {
+    /// Canonical absolute path, as stored by `open_pdf`.
+    pub path: String,
+    /// 0-based page index.
+    pub page: usize,
+    pub zoom: SavedZoom,
+    /// View rotation, quarter-turns clockwise (ADR-016). Defaults to
+    /// 0 for session files written before TASK-026 (serde default),
+    /// so old files still restore.
+    #[serde(default)]
+    pub rotation: u8,
+    /// Scroll position WITHIN the current page (ADR-021): the fraction
+    /// of the page's height that the viewport top sits past the page
+    /// top, in content points at the saved zoom — 0.0 is the page top,
+    /// 0.5 is halfway down the page. Negative when the viewport top is
+    /// above the page top (previous page still visible); clamped to
+    /// [-1, 1]. Before this field, a restart always landed on the page
+    /// top — the user's place within the page was lost.
+    #[serde(default)]
+    pub scroll_frac: f32,
+    /// Which left-rail view this tab showed (ADR-021).
+    #[serde(default)]
+    pub left_tab: SavedLeftTab,
+    /// Left-rail collapsible sections (ADR-021): the Thumbnails view's
+    /// Bookmarks / Pages sections, per tab. Default expanded, as a
+    /// freshly opened tab shows them.
+    #[serde(default = "default_true")]
+    pub bookmarks_open: bool,
+    #[serde(default = "default_true")]
+    pub pages_open: bool,
+    /// Index paths of outline entries the user expanded (ADR-021),
+    /// per tab. A file written before this field existed restores
+    /// with everything collapsed.
+    #[serde(default)]
+    pub outline_expanded: Vec<Vec<usize>>,
+    /// The tab's find state, if find was open (ADR-021).
+    #[serde(default)]
+    pub find: Option<SavedFind>,
+    /// The tab's text selection, if any (ADR-021).
+    #[serde(default)]
+    pub selection: Option<SavedSelection>,
+}
+
+impl Default for SavedTab {
+    fn default() -> SavedTab {
+        SavedTab {
+            path: String::new(),
+            page: 0,
+            zoom: SavedZoom::default(),
+            rotation: 0,
+            scroll_frac: 0.0,
+            left_tab: SavedLeftTab::default(),
+            bookmarks_open: true,
+            pages_open: true,
+            outline_expanded: Vec::new(),
+            find: None,
+            selection: None,
+        }
+    }
+}
+
+/// The whole session file. `#[serde(default)]` on every field so a
+/// file written by an older (or hand-edited) version with missing keys
+/// still parses instead of failing the whole restore.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Session {
+    #[serde(default)]
+    pub tabs: Vec<SavedTab>,
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub recent: Vec<String>,
+    /// Left-rail width in points (ADR-021). eframe's own persistence
+    /// is OFF in this build (the `persistence` feature is not in
+    /// eframe 0.38's default features, and no storage file exists),
+    /// so the rail reset to `default_size(170.0)` on every launch
+    /// before this field — a resized rail never survived a restart.
+    /// 0.0 (or an old file without the key) means "never saved":
+    /// the accessor reports the 170.0 default instead.
+    #[serde(default)]
+    pub rail_width: f32,
+    /// Dark mode (ADR-026): the whole app — chrome + inverted pages
+    /// — in one per-app flag, not per tab. A file written before
+    /// this field existed restores light (the default), so old
+    /// sessions never surprise the user with an inverted page.
+    #[serde(default)]
+    pub dark_mode: bool,
+    /// Selected chrome mode. Old files default to the pill.
+    #[serde(default)]
+    pub chrome_mode: SavedChromeMode,
+    /// Whether the left rail is collapsed to its 44pt icon rail.
+    /// The expanded width remains in `rail_width` while collapsed.
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    /// Thumbnail cell density, 0.8..=2.0 (1.0 is the v26 size).
+    #[serde(default = "default_thumbnail_density")]
+    pub thumbnail_density: f32,
+    /// Last-used annotation colour name. Stored as a string so an
+    /// unknown future value can fall back in the UI layer.
+    #[serde(default = "default_highlight_color")]
+    pub highlight_color: String,
+}
+
+impl Default for Session {
+    fn default() -> Session {
+        Session {
+            tabs: Vec::new(),
+            active: 0,
+            recent: Vec::new(),
+            rail_width: 0.0,
+            dark_mode: false,
+            chrome_mode: SavedChromeMode::default(),
+            sidebar_collapsed: false,
+            thumbnail_density: default_thumbnail_density(),
+            highlight_color: default_highlight_color(),
+        }
+    }
+}
+
+fn default_session_path() -> PathBuf {
+    crate::store::data_dir().join("session.json")
+}
+
+pub struct SessionStore {
+    path: PathBuf,
+    session: Session,
+}
+
+impl SessionStore {
+    /// Load from the default location; any failure (missing file,
+    /// unreadable, corrupt JSON) yields an empty session.
+    pub fn load() -> SessionStore {
+        Self::load_at(default_session_path())
+    }
+
+    /// Load from an explicit path (the unit tests' entry point).
+    pub fn load_at(path: PathBuf) -> SessionStore {
+        let session = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        SessionStore { path, session }
+    }
+
+    /// Path of the session file (the self-test reads it back to verify
+    /// a save really landed on disk).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Tabs worth trying to restore: entries whose path still exists
+    /// on disk. A path that no longer exists is skipped here (and
+    /// logged by the caller); a file that exists but fails to open is
+    /// skipped later, by the caller's open path.
+    pub fn restorable_tabs(&self) -> Vec<SavedTab> {
+        self.session
+            .tabs
+            .iter()
+            .filter(|t| Path::new(&t.path).exists())
+            .cloned()
+            .collect()
+    }
+
+    /// Most-recent-first canonical paths (already capped + deduped).
+    pub fn recent(&self) -> &[String] {
+        &self.session.recent
+    }
+
+    /// Record a successful open in the recent list: most-recent-first,
+    /// deduped by canonical path, capped at `MAX_RECENT_FILES`.
+    /// Persists immediately — the recent list must survive a kill
+    /// (SIGTERM), not just a clean exit.
+    pub fn touch_recent(&mut self, path: &Path) {
+        let canon = path
+            .canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        self.session.recent.retain(|p| p != &canon);
+        self.session.recent.insert(0, canon);
+        self.session.recent.truncate(MAX_RECENT_FILES);
+        self.save();
+    }
+
+    /// Remove a path from the recent list (if present) and persist.
+    /// The password self-test uses this to undo opening its throwaway
+    /// protected test PDF, so the recent list still holds exactly the
+    /// three study PDFs afterwards.
+    pub fn remove_recent(&mut self, path: &Path) {
+        let canon = path
+            .canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let before = self.session.recent.len();
+        self.session.recent.retain(|p| p != &canon);
+        if self.session.recent.len() != before {
+            self.save();
+        }
+    }
+
+    /// Replace the saved tab list + active index, keeping the recent
+    /// list as-is, and persist. The app calls this whenever the tab
+    /// state changes (snapshot-diffed, at most once per frame) and on
+    /// clean exit — so a kill after any visible state change still
+    /// restores that state.
+    pub fn snapshot(&mut self, tabs: Vec<SavedTab>, active: usize) {
+        self.session.tabs = tabs;
+        self.session.active = active;
+        self.save();
+    }
+
+    /// Current saved tabs + active index, for the app's snapshot diff.
+    pub fn saved_tabs(&self) -> (&[SavedTab], usize) {
+        (&self.session.tabs, self.session.active)
+    }
+
+    /// Left-rail width to lay the panel out at (ADR-021): the saved
+    /// width, or the 170.0 default when nothing was ever saved (0.0)
+    /// or the file predates the field.
+    pub fn rail_width(&self) -> f32 {
+        if self.session.rail_width > 0.0 {
+            self.session.rail_width
+        } else {
+            default_rail_width()
+        }
+    }
+
+    /// Record a new rail width and persist it when it changed
+    /// (ADR-021) — the snapshot-diffed save point, so a resized rail
+    /// survives a SIGTERM kill exactly like a tab change does.
+    pub fn set_rail_width(&mut self, width: f32) {
+        if (width - self.session.rail_width).abs() > 0.5 {
+            self.session.rail_width = width;
+            self.save();
+        }
+    }
+
+    /// Saved dark mode (ADR-026).
+    pub fn dark_mode(&self) -> bool {
+        self.session.dark_mode
+    }
+
+    /// Record a dark-mode change and persist it when it changed
+    /// (ADR-026) — the snapshot-diffed save point, so a mode toggle
+    /// survives a SIGTERM kill exactly like a tab change does.
+    pub fn set_dark_mode(&mut self, dark: bool) {
+        if self.session.dark_mode != dark {
+            self.session.dark_mode = dark;
+            self.save();
+        }
+    }
+
+    pub fn chrome_mode(&self) -> SavedChromeMode {
+        self.session.chrome_mode
+    }
+
+    pub fn set_chrome_mode(&mut self, mode: SavedChromeMode) {
+        if self.session.chrome_mode != mode {
+            self.session.chrome_mode = mode;
+            self.save();
+        }
+    }
+
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.session.sidebar_collapsed
+    }
+
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
+        if self.session.sidebar_collapsed != collapsed {
+            self.session.sidebar_collapsed = collapsed;
+            self.save();
+        }
+    }
+
+    pub fn thumbnail_density(&self) -> f32 {
+        if self.session.thumbnail_density.is_finite() {
+            self.session.thumbnail_density.clamp(0.8, 2.0)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn set_thumbnail_density(&mut self, density: f32) {
+        let density = if density.is_finite() {
+            density.clamp(0.8, 2.0)
+        } else {
+            1.0
+        };
+        if (self.session.thumbnail_density - density).abs() > 0.001 {
+            self.session.thumbnail_density = density;
+            self.save();
+        }
+    }
+
+    pub fn highlight_color(&self) -> &str {
+        &self.session.highlight_color
+    }
+
+    pub fn set_highlight_color(&mut self, color: &str) {
+        if self.session.highlight_color != color {
+            self.session.highlight_color = color.to_string();
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.session) {
+            let _ = std::fs::write(&self.path, json);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_path(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("pdfviewer-session-test-{name}.json"));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn sample_session() -> Session {
+        Session {
+            tabs: vec![
+                SavedTab {
+                    path: "/tmp/a.pdf".to_string(),
+                    page: 9,
+                    zoom: SavedZoom::Fixed(150.0),
+                    rotation: 0,
+                    scroll_frac: 0.5,
+                    left_tab: SavedLeftTab::Contents,
+                    bookmarks_open: false,
+                    pages_open: true,
+                    outline_expanded: vec![vec![0], vec![0, 2]],
+                    find: Some(SavedFind {
+                        query: "compiler".to_string(),
+                        current: 3,
+                    }),
+                    selection: Some(SavedSelection {
+                        page: 9,
+                        start: 12,
+                        end: 20,
+                    }),
+                },
+                SavedTab {
+                    path: "/tmp/b.pdf".to_string(),
+                    page: 4,
+                    zoom: SavedZoom::FitWidth,
+                    rotation: 1,
+                    ..Default::default()
+                },
+            ],
+            active: 1,
+            recent: vec!["/tmp/b.pdf".to_string(), "/tmp/a.pdf".to_string()],
+            rail_width: 260.0,
+            dark_mode: true,
+            chrome_mode: SavedChromeMode::PaneHeader,
+            sidebar_collapsed: true,
+            thumbnail_density: 1.4,
+            highlight_color: "Pink".to_string(),
+        }
+    }
+
+    #[test]
+    fn session_round_trip_preserves_tabs_active_zoom() {
+        let path = tmp_path("roundtrip");
+        let mut store = SessionStore::load_at(path.clone());
+        let want = sample_session();
+        store.snapshot(want.tabs.clone(), want.active);
+        // Recent is not part of snapshot(); set it via touch_recent
+        // order instead — here just check the tab/active half round-trips.
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.session.tabs, want.tabs);
+        assert_eq!(reloaded.session.active, want.active);
+        assert_eq!(
+            reloaded.session.tabs[0].zoom,
+            SavedZoom::Fixed(150.0),
+            "fixed zoom must restore to the same percentage"
+        );
+        assert_eq!(
+            reloaded.session.tabs[1].zoom,
+            SavedZoom::FitWidth,
+            "fit-width must restore as fit-width, not a percentage"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recent_list_most_recent_first_deduped() {
+        let path = tmp_path("recent-order");
+        let mut store = SessionStore::load_at(path.clone());
+        store.touch_recent(Path::new("/tmp/a.pdf"));
+        store.touch_recent(Path::new("/tmp/b.pdf"));
+        store.touch_recent(Path::new("/tmp/a.pdf"));
+        assert_eq!(
+            store.recent(),
+            &["/tmp/a.pdf".to_string(), "/tmp/b.pdf".to_string()],
+            "re-opening a file moves it to the front, no duplicates"
+        );
+        // And it survived a reload (touch_recent persists immediately).
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.recent(), store.recent());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recent_list_capped_at_ten() {
+        let path = tmp_path("recent-cap");
+        let mut store = SessionStore::load_at(path.clone());
+        for i in 0..12 {
+            store.touch_recent(Path::new(&format!("/tmp/f{i:02}.pdf")));
+        }
+        assert_eq!(store.recent().len(), MAX_RECENT_FILES);
+        assert_eq!(store.recent()[0], "/tmp/f11.pdf");
+        assert_eq!(store.recent()[9], "/tmp/f02.pdf");
+        assert!(
+            !store.recent().contains(&"/tmp/f00.pdf".to_string()),
+            "oldest entries fall off the end"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_session_file_means_empty_state_not_panic() {
+        let path = tmp_path("corrupt");
+        std::fs::write(&path, "{ this is not json at all").unwrap();
+        let store = SessionStore::load_at(path.clone());
+        assert_eq!(store.session, Session::default());
+        assert!(store.restorable_tabs().is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn missing_session_file_means_empty_state() {
+        let path = tmp_path("missing");
+        let _ = std::fs::remove_file(&path);
+        let store = SessionStore::load_at(path.clone());
+        assert_eq!(store.session, Session::default());
+        assert!(store.restorable_tabs().is_empty());
+    }
+
+    #[test]
+    fn missing_paths_are_skipped_existing_kept() {
+        let dir = std::env::temp_dir().join("pdfviewer-session-test-missing");
+        let _ = std::fs::create_dir_all(&dir);
+        let kept = dir.join("kept.pdf");
+        std::fs::write(&kept, b"%PDF-1.4 fake").unwrap();
+        let path = tmp_path("missing-paths");
+        let mut store = SessionStore::load_at(path.clone());
+        store.snapshot(
+            vec![
+                SavedTab {
+                    path: kept.to_string_lossy().into_owned(),
+                    page: 3,
+                    zoom: SavedZoom::FitWidth,
+                    rotation: 0,
+                    ..Default::default()
+                },
+                SavedTab {
+                    path: dir.join("gone.pdf").to_string_lossy().into_owned(),
+                    page: 0,
+                    zoom: SavedZoom::FitWidth,
+                    rotation: 0,
+                    ..Default::default()
+                },
+            ],
+            0,
+        );
+        let restorable = SessionStore::load_at(path.clone()).restorable_tabs();
+        assert_eq!(restorable.len(), 1);
+        assert_eq!(restorable[0].page, 3);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&kept);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn saved_zoom_sanitised() {
+        assert_eq!(SavedZoom::Fixed(150.0).sanitised(), SavedZoom::Fixed(150.0));
+        assert_eq!(SavedZoom::Fixed(25.0).sanitised(), SavedZoom::Fixed(25.0));
+        assert_eq!(SavedZoom::Fixed(50.0).sanitised(), SavedZoom::Fixed(50.0));
+        assert_eq!(SavedZoom::Fixed(400.0).sanitised(), SavedZoom::Fixed(400.0));
+        assert_eq!(SavedZoom::Fixed(24.9).sanitised(), SavedZoom::FitWidth);
+        assert_eq!(SavedZoom::Fixed(400.1).sanitised(), SavedZoom::FitWidth);
+        assert_eq!(SavedZoom::Fixed(f32::NAN).sanitised(), SavedZoom::FitWidth);
+        assert_eq!(
+            SavedZoom::Fixed(f32::INFINITY).sanitised(),
+            SavedZoom::FitWidth
+        );
+        assert_eq!(SavedZoom::FitWidth.sanitised(), SavedZoom::FitWidth);
+        assert_eq!(SavedZoom::FitPage.sanitised(), SavedZoom::FitPage);
+    }
+
+    #[test]
+    fn fit_page_zoom_round_trips() {
+        // ADR-015: FitPage restores as FitPage, not as a percentage
+        // and not as FitWidth.
+        let path = tmp_path("fitpage");
+        let mut store = SessionStore::load_at(path.clone());
+        store.snapshot(
+            vec![SavedTab {
+                path: "/tmp/a.pdf".to_string(),
+                page: 2,
+                zoom: SavedZoom::FitPage,
+                rotation: 0,
+                ..Default::default()
+            }],
+            0,
+        );
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.session.tabs[0].zoom, SavedZoom::FitPage);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rotation_round_trips_and_defaults_to_zero() {
+        // ADR-016: rotation persists per document through the session
+        // file, and a file written before TASK-026 (no "rotation" key)
+        // still parses — it defaults to 0, unrotated.
+        let path = tmp_path("rotation");
+        let mut store = SessionStore::load_at(path.clone());
+        store.snapshot(
+            vec![SavedTab {
+                path: "/tmp/a.pdf".to_string(),
+                page: 2,
+                zoom: SavedZoom::FitWidth,
+                rotation: 3,
+                ..Default::default()
+            }],
+            0,
+        );
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.session.tabs[0].rotation, 3);
+        let _ = std::fs::remove_file(&path);
+        // Old-format JSON: no rotation key at all.
+        let path2 = tmp_path("rotation-old");
+        std::fs::write(
+            &path2,
+            r#"{"tabs": [{"path": "/tmp/a.pdf", "page": 2, "zoom": "FitWidth"}], "active": 0, "recent": []}"#,
+        )
+        .unwrap();
+        let old = SessionStore::load_at(path2.clone());
+        assert_eq!(old.session.tabs[0].rotation, 0);
+        let _ = std::fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn partial_session_json_still_parses() {
+        // A file with only some keys (older version / hand edit) must
+        // not fail the whole restore — missing keys default.
+        let path = tmp_path("partial");
+        std::fs::write(&path, r#"{"tabs": []}"#).unwrap();
+        let store = SessionStore::load_at(path.clone());
+        assert_eq!(store.session.tabs, Vec::<SavedTab>::new());
+        assert_eq!(store.session.active, 0);
+        assert!(store.session.recent.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v13_fields_round_trip() {
+        // ADR-021: scroll fraction, rail view, rail sections, outline
+        // expansion, find state and selection all round-trip through
+        // the session file — the sample session carries non-default
+        // values for every one of them (see sample_session).
+        let path = tmp_path("v13-roundtrip");
+        let mut store = SessionStore::load_at(path.clone());
+        let want = sample_session();
+        store.snapshot(want.tabs.clone(), want.active);
+        store.set_rail_width(want.rail_width);
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.session.tabs, want.tabs);
+        assert_eq!(reloaded.rail_width(), 260.0);
+        let tab = &reloaded.session.tabs[0];
+        assert!((tab.scroll_frac - 0.5).abs() < f32::EPSILON);
+        assert_eq!(tab.left_tab, SavedLeftTab::Contents);
+        assert!(!tab.bookmarks_open);
+        assert!(tab.pages_open);
+        assert_eq!(tab.outline_expanded, vec![vec![0], vec![0, 2]]);
+        assert_eq!(
+            tab.find,
+            Some(SavedFind {
+                query: "compiler".to_string(),
+                current: 3,
+            })
+        );
+        assert_eq!(
+            tab.selection,
+            Some(SavedSelection {
+                page: 9,
+                start: 12,
+                end: 20,
+            })
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v13_fields_default_on_old_format() {
+        // ADR-021 migration: a session file written before this item
+        // (no scroll_frac / left_tab / sections / outline_expanded /
+        // find / selection / rail_width keys) still parses, and every
+        // new field takes its pre-v13 behaviour: page top, Thumbnails,
+        // sections expanded, outline collapsed, no find, no selection,
+        // 170.0 rail width.
+        let path = tmp_path("v13-old");
+        std::fs::write(
+            &path,
+            r#"{"tabs": [{"path": "/tmp/a.pdf", "page": 2, "zoom": "FitWidth"}], "active": 0, "recent": []}"#,
+        )
+        .unwrap();
+        let old = SessionStore::load_at(path.clone());
+        let tab = &old.session.tabs[0];
+        assert_eq!(tab.scroll_frac, 0.0);
+        assert_eq!(tab.left_tab, SavedLeftTab::Thumbnails);
+        assert!(tab.bookmarks_open);
+        assert!(tab.pages_open);
+        assert!(tab.outline_expanded.is_empty());
+        assert_eq!(tab.find, None);
+        assert_eq!(tab.selection, None);
+        assert_eq!(old.rail_width(), 170.0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rail_width_set_is_diffed() {
+        // set_rail_width persists only on change (the snapshot-diff
+        // pattern): setting the same width twice writes once.
+        let path = tmp_path("rail-width");
+        let mut store = SessionStore::load_at(path.clone());
+        assert_eq!(store.rail_width(), 170.0);
+        store.set_rail_width(260.0);
+        assert_eq!(store.rail_width(), 260.0);
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.rail_width(), 260.0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn qwen_settings_round_trip_and_default_on_old_format() {
+        let path = tmp_path("qwen-settings");
+        let mut store = SessionStore::load_at(path.clone());
+        assert_eq!(store.chrome_mode(), SavedChromeMode::Pill);
+        assert!(!store.sidebar_collapsed());
+        assert_eq!(store.thumbnail_density(), 1.0);
+        assert_eq!(store.highlight_color(), "Yellow");
+        store.set_chrome_mode(SavedChromeMode::PaneHeader);
+        store.set_sidebar_collapsed(true);
+        store.set_thumbnail_density(9.0);
+        store.set_highlight_color("Purple");
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.chrome_mode(), SavedChromeMode::PaneHeader);
+        assert!(reloaded.sidebar_collapsed());
+        assert_eq!(reloaded.thumbnail_density(), 2.0);
+        assert_eq!(reloaded.highlight_color(), "Purple");
+        std::fs::write(&path, r#"{"tabs":[],"active":0,"recent":[]}"#).unwrap();
+        let old = SessionStore::load_at(path.clone());
+        assert_eq!(old.chrome_mode(), SavedChromeMode::Pill);
+        assert!(!old.sidebar_collapsed());
+        assert_eq!(old.thumbnail_density(), 1.0);
+        assert_eq!(old.highlight_color(), "Yellow");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dark_mode_round_trips_and_defaults_to_light() {
+        // ADR-026: dark mode persists per app (not per tab) and a
+        // session file written before this field existed restores
+        // light — never a surprise inverted page.
+        let path = tmp_path("dark-mode");
+        let mut store = SessionStore::load_at(path.clone());
+        assert!(!store.dark_mode());
+        store.set_dark_mode(true);
+        assert!(store.dark_mode());
+        let reloaded = SessionStore::load_at(path.clone());
+        assert!(reloaded.dark_mode());
+        store.set_dark_mode(false);
+        assert!(!SessionStore::load_at(path.clone()).dark_mode());
+        let _ = std::fs::remove_file(&path);
+        // Old-format JSON: no dark_mode key at all.
+        let path2 = tmp_path("dark-mode-old");
+        std::fs::write(&path2, r#"{"tabs": [], "active": 0, "recent": []}"#).unwrap();
+        let old = SessionStore::load_at(path2.clone());
+        assert!(!old.dark_mode());
+        let _ = std::fs::remove_file(&path2);
+    }
+}

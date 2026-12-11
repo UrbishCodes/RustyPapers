@@ -1,0 +1,163 @@
+<!doctype html><html><head><meta charset="utf-8">
+<title>PDF Viewer 2.0 — UI Spec Sheet</title>
+<style>
+:root{--ink:#0f172a;--mut:#64748b;--line:#e2e8f0;--acc:#2563eb;--bg:#f6f7f9;--card:#fff;--hl:#ffe066}
+*{box-sizing:border-box}body{font:12px/1.45 -apple-system,"SF Pro Text",Inter,"Segoe UI",sans-serif;color:var(--ink);margin:0;background:var(--bg)}
+.s{width:277mm;min-height:190mm;margin:6mm auto;padding:9mm 11mm;background:var(--card);border:1px solid var(--line);border-radius:10px;page-break-after:always;position:relative}
+@page{size:A4 landscape;margin:0}
+@media print{body{background:#fff}.s{margin:0;border:0;border-radius:0;width:auto;min-height:auto}}
+h1{font-size:21px;margin:0 0 1mm}h2{font-size:14px;margin:4mm 0 2mm}b,.b{font-weight:700}
+.meta{position:absolute;top:9mm;right:11mm;font-size:10px;color:var(--mut);font-weight:700}
+.p{margin:0 0 2.2mm}.mut{color:var(--mut)}.cols{display:grid;grid-template-columns:1fr 1fr;gap:6mm}
+.card{border:1px solid var(--line);border-radius:8px;padding:3mm 4mm}
+.chip{display:inline-block;background:var(--acc);color:#fff;border-radius:99px;font-weight:700;font-size:10px;padding:0 6px;margin-right:5px}
+table{border-collapse:collapse;width:100%;font-size:10.5px}td,th{border:1px solid var(--line);padding:1.4mm 2mm;text-align:left;vertical-align:top}th{background:var(--bg);font-weight:700}
+kbd{background:var(--bg);border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;font:10px ui-monospace,Menlo,monospace}
+.sw{display:inline-block;width:4mm;height:4mm;border-radius:2px;border:1px solid rgba(0,0,0,.18);vertical-align:-1px;margin-right:1.5mm}
+.wf{display:grid;grid-template-columns:60mm 1fr 1fr;grid-template-rows:9mm 8mm 10mm 1fr 8mm;grid-template-areas:"t t t" "tb tb tb" "tl tl tl" "sd pa pb" "st st st";height:118mm;border:1.5px solid #94a3b8;border-radius:6px;overflow:hidden;background:#fff}
+.wf>div{border:.5px solid #cbd5e1;display:flex;align-items:center;padding:0 2.5mm;font-size:9.5px;color:#334155;position:relative;gap:2mm}
+.t{grid-area:t;background:#e2e8f0}.tb{grid-area:tb;background:#f1f5f9}.tl{grid-area:tl;background:#fbfcfd}
+.sd{grid-area:sd;background:#f8fafc;flex-direction:column;align-items:stretch;padding:2mm;border-right:1.5px dashed #64748b}
+.pa{grid-area:pa;flex-direction:column;align-items:stretch;padding:0}.pb{grid-area:pb;flex-direction:column;align-items:stretch;padding:0}
+.st{grid-area:st;background:#f1f5f9}
+.ph{display:flex;align-items:center;justify-content:space-between;height:6mm;border-bottom:.5px solid #cbd5e1;padding:0 2mm;font-size:9px;background:#f8fafc}
+.pg{background:#fff;border:1px solid #cbd5e1;box-shadow:0 1px 3px rgba(0,0,0,.12);margin:auto;width:66%;height:82%;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:9px}
+.num{position:absolute;top:.8mm;right:1.2mm;background:var(--acc);color:#fff;width:4.2mm;height:4.2mm;border-radius:50%;font-size:8.5px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.th{flex:1;border:1px solid #cbd5e1;border-radius:3px;background:#fff;min-height:14mm;margin-bottom:1.5mm}
+.th.on{border:2px solid var(--acc)}
+</style></head><body>
+
+<section class="s"><span class="meta">SHEET 1/8 · v2.0 · DEC 11 2026</span>
+<h1><b>PDF Viewer 2.0 — UI Specification Sheet</b></h1>
+<p class="p mut"><b>Scope</b> 1) full chrome rebuild of v1 viewer 2) <b>zero AI surfaces</b> — no palettes, no summarizers, no generators 3) every v1 audit fault closed 4) print-ready A4 landscape 5) macOS-native conventions only.</p>
+<h2><b>Pain → Fix Map (v1 audit → v2 spec)</b></h2>
+<table>
+<tr><th>#</th><th>v1 fault</th><th>v2 fix</th><th>Ref</th></tr>
+<tr><td>1</td><td>Left pane clipped at global 100% (headings cut)</td><td>Per-pane fit-mode, default Fit Width; auto-refit on every layout change</td><td>S5</td></tr>
+<tr><td>2</td><td>Floating pager/zoom cluster occludes page text</td><td>Cluster deleted; zoom lives in 6mm pane header; single 8mm status bar</td><td>S3/S5</td></tr>
+<tr><td>3</td><td>Sidebar cannot be closed</td><td>× in header + <kbd>⌘⌥S</kbd> + View menu; collapses to 44px icon rail; state persisted</td><td>S4</td></tr>
+<tr><td>4</td><td>Sidebar not resizable</td><td>4px col-resize divider; double-click = auto-width</td><td>S4</td></tr>
+<tr><td>5</td><td>Duplicate page/zoom readouts (float bar + status bar)</td><td>Single source: status bar mirrors focused pane only</td><td>S3/S5</td></tr>
+<tr><td>6</td><td>Mixed Ctrl/⌘ shortcuts, C:/ paths, right-side window buttons</td><td>Full ⌘ set (S7), POSIX paths, traffic lights left</td><td>S3/S7</td></tr>
+<tr><td>7</td><td>Split pane shows unlabeled second document</td><td>Per-pane filename chip + focus ring; tab click targets focused pane</td><td>S5</td></tr>
+<tr><td>8</td><td>Disabled buttons unexplained (Reopen, Forward, Bookmark)</td><td>Mandatory reason-tooltip on every disabled state</td><td>S8</td></tr>
+<tr><td>9</td><td>Flat "boring" chrome, no hierarchy</td><td>2-tone chrome, grouped toolbar, accent actions, 8px radii, soft depth, dark theme</td><td>S8</td></tr>
+<tr><td>10</td><td>Tab titles squeeze +/Reopen</td><td>120–220px tabs, ellipsis, overflow menu, <kbd>⌘⇧T</kbd> reopen</td><td>S3</td></tr>
+</table>
+<h2><b>Architecture at a glance</b></h2>
+<p class="p"><b>5 horizontal zones</b> 1) title 38px 2) tabs 36px 3) toolbar 44px 4) workspace (sidebar + N panes) 5) status 32px — <b>nothing floats over page content, ever.</b> <b>3 vertical actors</b> 1) sidebar (closable/resizable) 2) pane A 3) pane B — each owns its doc, zoom, scroll. <b>1 rule</b> every readout exists in exactly one place.</p>
+</section>
+
+<section class="s"><span class="meta">SHEET 2/8 · MASTER WIREFRAME</span>
+<h1><b>Annotated Master Wireframe</b></h1>
+<div class="wf">
+ <div class="t"><span>● ● ●</span><b>CDC-complete notes.pdf — Edited</b><span style="margin-left:auto">[Split ⌘\] [Focus] [Dark] [Share ▾]</span><i class="num">1</i></div>
+ <div class="tb"><span>[CDC-complete notes ×][Compiler Design – Ex… ×][CSC365 Complete… ×][CSC365_Study… ×][▾][+]</span><i class="num">3</i></div>
+ <div class="tl"><span>[⇤][Open][Export▾] │ [Hand][Select][Highlight▾][Note] │ [Find][Bookmark][Go] │ [−][100%▾][+][Fit▾][⟳][⛶]</span><i class="num">4</i></div>
+ <div class="sd"><div style="display:flex;justify-content:space-between;font-size:9px"><b>[Thumbs][Outline][Notes][Marks]</b><b>×</b></div><i class="num" style="top:6mm">5</i>
+   <div class="th on">p.1</div><div class="th">p.2</div><div class="th">p.3</div>
+   <div style="font-size:8.5px;color:#64748b">density ──●── 100%<i class="num" style="top:auto;bottom:1mm">6</i></div></div>
+ <div class="pa"><div class="ph"><b>CDC-complete notes.pdf · L</b><span>[− 100% + | Fit Width ▾]</span><i class="num">8</i></div><div class="pg">auto-fit page · overlay scrollbars<i class="num" style="top:auto;bottom:1mm">10</i></div></div>
+ <div class="pb"><div class="ph"><b>Exam Strategy & Predictions.pdf · R</b><span>[− 100% + | Fit Page ▾]</span><i class="num">9</i></div><div class="pg">independent doc · zoom · scroll</div></div>
+ <div class="st"><span>[←][→]</span><span style="margin-left:auto;margin-right:auto"><b>L · CDC-complete notes.pdf · p 1/96 · 100% · Fit Width</b></span><span>[Split 2 · focus L][Dark][?]</span><i class="num">11</i></div>
+</div>
+<h2><b>Legend</b></h2>
+<p class="p"><span class="chip">1</span>traffic lights left + centered doc name + dirty dot <span class="chip">2</span>divider 4px, col-resize, dbl-click auto <span class="chip">3</span>tab strip: ellipsis tabs, overflow ▾, + new <span class="chip">4</span>grouped toolbar, 1px dividers, 32px hits <span class="chip">5</span>sidebar header: 4 segmented tabs + × close <span class="chip">6</span>thumb grid + density slider + accent ring on current <span class="chip">7</span>pane min-width 320px else auto-unsplit + toast <span class="chip">8</span>pane header: filename chip + focus ring (left) <span class="chip">9</span>pane header right: per-pane zoom cluster + fit menu <span class="chip">10</span>page canvas: auto-fit, overlay scrollbars both axes <span class="chip">11</span>single status bar: history, focused-pane readout, split chip, dark, help <span class="chip">12</span>v1 floating cluster = deleted; readouts exist once only.</p>
+</section>
+
+<section class="s"><span class="meta">SHEET 3/8 · CHROME SPEC</span>
+<h1><b>Chrome Spec — Title / Tabs / Toolbar / Status</b></h1>
+<div class="cols"><div>
+<p class="p"><b>Title bar · 38px</b> 1) traffic lights left, 8mm inset 2) center: doc name + " — Edited" dirty dot 3) right icon buttons: Split <kbd>⌘\</kbd>, Focus <kbd>⌘.</kbd>, Dark <kbd>⌘⇧D</kbd>, Share ▾ (Export PDF/PNG, Print, Copy path) 4) share/disabled states carry reason tooltips (S8).</p>
+<p class="p"><b>Tab strip · 36px</b> 1) tab width min 120 / max 220, end-ellipsis 2) glyph = file-type icon 3) × on hover, middle-click closes 4) active tab = raised card + 2px accent top line 5) overflow chevron when sum > strip: menu lists all, check on active 6) + = new <kbd>⌘T</kbd> 7) Reopen <kbd>⌘⇧T</kbd>, disabled tooltip "No recently closed tab" 8) drag-reorder 9) unsaved-annotation dirty dot.</p>
+<p class="p"><b>Status bar · 32px · single instance</b> 1) left: Back/Forward history arrows (disabled tooltips) 2) center: <b>focused-pane readout only</b> — "L · file · p n/N · zoom · fit-mode", live 3) right: split chip "Split 2 · focus L (⌘\)", Dark toggle, Help <kbd>⌘/</kbd> 4) no zoom slider here (lives in pane header) 5) fixed height, content never scrolls beneath it.</p>
+</div><div>
+<p class="p"><b>Toolbar · 44px · 5 groups · 1px dividers</b> <b>G1 File</b> Sidebar-toggle <kbd>⌘⌥S</kbd>, Open <kbd>⌘O</kbd>, Export ▾ · <b>G2 Tools</b> Hand <kbd>H</kbd>, Select <kbd>V</kbd> (default), Highlight ▾ <kbd>⌘⇧H</kbd>, Note <kbd>⌘⇧N</kbd> · <b>G3 Navigate</b> Find <kbd>⌘F</kbd>, Bookmark <kbd>⌘D</kbd>, Go-to <kbd>⌘G</kbd> · <b>G4 Zoom</b> − <kbd>⌘−</kbd>, % label (click = preset popover), + <kbd>⌘+</kbd>, Fit ▾ (Width <kbd>⌘1</kbd> / Page <kbd>⌘2</kbd> / Actual <kbd>⌘3</kbd>) · <b>G5 View</b> Rotate ⟳, Fullscreen <kbd>⌃⌘F</kbd>.</p>
+<p class="p"><b>Toolbar rules</b> 1) icons 16px inside 32px hit areas 2) tooltip = name + shortcut, 500ms delay 3) disabled = 40% ink + reason tooltip 4) Highlight ▾ popover = 6 swatches, remembers last-used 5) Zoom/Fit act on <b>focused pane only</b> 6) active tool = accent fill + inset ring.</p>
+</div></div>
+</section>
+
+<section class="s"><span class="meta">SHEET 4/8 · SIDEBAR SPEC</span>
+<h1><b>Sidebar — Closable, Resizable, Four Tabs</b></h1>
+<div class="cols"><div>
+<p class="p"><b>Shell</b> 1) default 240px, min 180, max 420, rail 44 2) close: header ×, <kbd>⌘⌥S</kbd>, View menu — open via same three 3) collapsed = 44px icon rail (4 vertical icons + tooltips); icon click expands to last width 4) divider 4px hit, cursor col-resize, double-click = auto-width (fits thumb cols) 5) open/state/width persisted per window 6) surface dark-aware.</p>
+<p class="p"><b>Header · 32px</b> 1) segmented: Thumbnails / Outline / Notes / Bookmarks 2) icon + label when width ≥280px, icon-only below 3) × at right end, always visible 4) count badges on Notes(n) / Bookmarks(n).</p>
+<p class="p"><b>Thumbnails</b> 1) grid 1-col (<300px) / 2-col (≥300px) 2) density slider 80–200% in footer 3) current page = accent ring + auto-scroll into view on every page change 4) virtualized beyond 200 pages 5) click = jump; drag thumb onto other pane = load doc there (drop highlight) 6) skeleton shimmer while rasterizing.</p>
+</div><div>
+<p class="p"><b>Outline</b> 1) tree from embedded PDF TOC 2) auto-sync highlight with current page, toggleable 3) TOC-missing empty state → button "Jump to page <kbd>⌘G</kbd>".</p>
+<p class="p"><b>Notes</b> 1) cards: page chip, color dot, quote snippet 2-line ellipsis 2) click = jump + 1s flash-wash on target 3) hover × deletes → undo toast 5s.</p>
+<p class="p"><b>Bookmarks</b> 1) rows: color tag, label (selection text else "Page n"), page chip 2) add <kbd>⌘D</kbd> or toolbar 3) dbl-click = inline rename 4) row menu: copy list as Markdown.</p>
+<p class="p"><b>Empty-state pattern (all tabs)</b> 1) 48px line icon 2) one 13px sentence 3) one accent button with shortcut in label — replaces v1 dead text "None yet — Ctrl+D to add."</p>
+</div></div>
+</section>
+
+<section class="s"><span class="meta">SHEET 5/8 · PANES · ZOOM · SCROLL</span>
+<h1><b>Pane, Split, Zoom & Scroll Behavior</b></h1>
+<div class="cols"><div>
+<p class="p"><b>Split</b> 1) <kbd>⌘\</kbd> toggles 2 panes; each pane owns doc + fit-mode + zoom + scroll 2) pane header 6mm: left = filename chip (ellipsis + dirty dot), right = zoom cluster 3) focus via click or <kbd>⌘⇧[</kbd> / <kbd>⌘⇧]</kbd>; focus ring = 2px accent inset on header + bold chip 4) min pane width 320px; breach → auto-unsplit + toast "Split closed — pane below 320px" 5) center divider 6px drag 6) <kbd>⌥</kbd>-click tab = load into non-focused pane.</p>
+<p class="p"><b>Zoom / fit</b> 1) per-pane modes: Fit Width (default), Fit Page, Actual, Custom 25–400% 2) <b>auto-refit triggers</b>: window resize, split on/off, sidebar open/close/resize, mode change — kills v1 clipping permanently 3) cluster: −, % label (popover = presets + typed input), +, mode ▾ 4) zoom anchors at scroll center 5) <kbd>⌘+</kbd>/<kbd>⌘−</kbd>/<kbd>⌘1</kbd>/<kbd>⌘2</kbd>/<kbd>⌘3</kbd> target focused pane 6) ⟳ rotates focused pane 90°.</p>
+</div><div>
+<p class="p"><b>Scroll & page nav</b> 1) overlay scrollbars both axes, appear on scroll, fade after 600ms, 10px hit width 2) continuous scroll default 3) <kbd>[</kbd> <kbd>]</kbd> = page ±1 on focused pane 4) Go-to <kbd>⌘G</kbd> = centered popover input with live validate "1–96" 5) pinch-zoom + two-finger pan native; first-run gesture hint overlay, shown once, dismiss any input.</p>
+<p class="p"><b>Identity rules (v1 confusion killer)</b> 1) pane chip always shows that pane's real filename — never inherited from active tab 2) status bar mirrors focused pane only 3) hover chip = full path tooltip (POSIX) 4) dragging a tab onto a pane header moves doc there.</p>
+</div></div>
+</section>
+
+<section class="s"><span class="meta">SHEET 6/8 · TOOLS · ANNOTATE · FIND</span>
+<h1><b>Tool Modes, Annotation & Find</b></h1>
+<div class="cols"><div>
+<p class="p"><b>Modes</b> 1) Hand <kbd>H</kbd> (pan) / Select <kbd>V</kbd> (text, default) 2) Spacebar = temporary hand in Select mode 3) cursor swaps: grab ↔ I-beam.</p>
+<p class="p"><b>Selection popover (contextual, non-AI)</b> 1) anchors 4px above selection; flips below near top edge 2) buttons: Copy <kbd>⌘C</kbd>, Highlight ▾, Underline, Add Note, Bookmark <kbd>⌘D</kbd> 3) Esc / click-away dismiss 4) 28px tall, never covers selected glyphs.</p>
+<p class="p"><b>Highlight</b> 1) swatches <span class="sw" style="background:#ffe066"></span>yellow default <span class="sw" style="background:#86efac"></span>green <span class="sw" style="background:#93c5fd"></span>blue <span class="sw" style="background:#f9a8d4"></span>pink <span class="sw" style="background:#fdba74"></span>orange <span class="sw" style="background:#d8b4fe"></span>purple 2) 45% alpha over glyphs 3) persisted per doc, listed in Notes tab.</p>
+<p class="p"><b>Note</b> 1) anchor icon in margin gutter — never over text 2) 240px card popover, autosave on blur 3) color inherits last highlight.</p>
+</div><div>
+<p class="p"><b>Bookmark</b> 1) <kbd>⌘D</kbd> or toolbar 2) label = current selection else "Page n" 3) tag color cycles 4) listed + jumpable in sidebar.</p>
+<p class="p"><b>Find · <kbd>⌘F</kbd></b> 1) 36px bar docked top-right <b>inside focused pane header zone</b>, over margin never text 2) field + count "3/17" + prev/next + case toggle + close 3) matches = yellow wash, current = orange wash 4) Enter next, ⇧Enter prev, Esc closes and restores selection.</p>
+<p class="p"><b>Undo stack</b> 1) highlight/underline/note/bookmark reversible <kbd>⌘Z</kbd> / <kbd>⌘⇧Z</kbd> 2) destructive deletes also raise 5s undo toast 3) empty stack → disabled + tooltip "Nothing to undo".</p>
+</div></div>
+</section>
+
+<section class="s"><span class="meta">SHEET 7/8 · SHORTCUTS · MENUS</span>
+<h1><b>Shortcut Map (macOS-only conventions) & Menu Tree</b></h1>
+<div class="cols"><div>
+<table>
+<tr><th>Action</th><th>Keys</th><th>Action</th><th>Keys</th></tr>
+<tr><td>Sidebar toggle</td><td><kbd>⌘⌥S</kbd></td><td>Fit Width / Page / Actual</td><td><kbd>⌘1</kbd> <kbd>⌘2</kbd> <kbd>⌘3</kbd></td></tr>
+<tr><td>Split toggle</td><td><kbd>⌘\</kbd></td><td>Zoom in / out</td><td><kbd>⌘+</kbd> <kbd>⌘−</kbd></td></tr>
+<tr><td>Focus pane L / R</td><td><kbd>⌘⇧[</kbd> <kbd>⌘⇧]</kbd></td><td>Page prev / next</td><td><kbd>[</kbd> <kbd>]</kbd></td></tr>
+<tr><td>Find / Go-to</td><td><kbd>⌘F</kbd> <kbd>⌘G</kbd></td><td>New tab / Reopen closed</td><td><kbd>⌘T</kbd> <kbd>⌘⇧T</kbd></td></tr>
+<tr><td>Bookmark</td><td><kbd>⌘D</kbd></td><td>Close tab</td><td><kbd>⌘W</kbd></td></tr>
+<tr><td>Dark toggle</td><td><kbd>⌘⇧D</kbd></td><td>Hand / Select mode</td><td><kbd>H</kbd> <kbd>V</kbd></td></tr>
+<tr><td>Focus mode</td><td><kbd>⌘.</kbd></td><td>Highlight last color / Note</td><td><kbd>⌘⇧H</kbd> <kbd>⌘⇧N</kbd></td></tr>
+<tr><td>Fullscreen</td><td><kbd>⌃⌘F</kbd></td><td>Undo / Redo · Help</td><td><kbd>⌘Z</kbd> <kbd>⌘⇧Z</kbd> · <kbd>⌘/</kbd></td></tr>
+</table>
+</div><div>
+<p class="p"><b>File</b> 1) Open… 2) Open Recent ▾ 3) Export ▾ (PDF with annotations, PNG page, Print) 4) Close Tab.</p>
+<p class="p"><b>View</b> 1) Show/Hide Sidebar 2) Collapse to Rail 3) Split Panes 4) Focus Mode 5) Dark Theme 6) Zoom ▾ 7) Rotate 8) Enter Full Screen.</p>
+<p class="p"><b>Go</b> 1) Page… 2) Previous / Next 3) Bookmarks ▾ (jump list).</p>
+<p class="p"><b>Tools</b> 1) Highlight Color ▾ 2) Add Note 3) Add Bookmark 4) Underline Selection.</p>
+<p class="p"><b>Window</b> 1) tab list with checks 2) Move Tab to New Window. <b>Help</b> 1) Shortcut overlay <kbd>⌘/</kbd> 2) Gestures card.</p>
+</div></div>
+</section>
+
+<section class="s"><span class="meta">SHEET 8/8 · TOKENS · STATES · EDGE</span>
+<h1><b>Design Tokens, Disabled States, Edge Cases</b></h1>
+<div class="cols"><div>
+<p class="p"><b>Light</b> bg <span class="sw" style="background:#f6f7f9"></span> chrome <span class="sw" style="background:#fbfcfd"></span> ink <span class="sw" style="background:#0f172a"></span> line <span class="sw" style="background:#e2e8f0"></span> accent <span class="sw" style="background:#2563eb"></span> hl <span class="sw" style="background:#ffe066"></span> ok <span class="sw" style="background:#16a34a"></span> warn <span class="sw" style="background:#d97706"></span> danger <span class="sw" style="background:#dc2626"></span></p>
+<p class="p"><b>Dark</b> bg <span class="sw" style="background:#0f1115"></span> chrome <span class="sw" style="background:#161a20"></span> ink <span class="sw" style="background:#e6e9ee"></span> line <span class="sw" style="background:#262b33"></span> accent <span class="sw" style="background:#4c8dff"></span></p>
+<p class="p"><b>Geometry & type</b> 1) radii: control 8 / popover 12 / pane 0 2) shadows: 0 1 2 + 0 4 12 rgba(16,24,40,.06/.08) 3) type SF Pro/Inter: 11 caption / 13 body / 15 section / 17 title 4) 4px spacing grid 5) focus ring 2px accent offset 2 6) hit areas ≥32px 7) contrast AA ≥4.5 both themes 8) reduced-motion honored.</p>
+<p class="p"><b>Edge cases</b> 1) 96+ pages virtualized thumbs & outline 2) >4 tabs → overflow menu 3) split <320px → auto-unsplit + toast 4) session restore: tabs, panes, docs, zoom, sidebar, scroll offsets 5) gesture hint once per install 6) this sheet prints A4 landscape.</p>
+</div><div>
+<table>
+<tr><th>Control</th><th>Disabled when</th><th>Tooltip reason</th></tr>
+<tr><td>Reopen tab</td><td>no closed tabs</td><td>"No recently closed tab"</td></tr>
+<tr><td>Forward arrow</td><td>history end</td><td>"No forward pages in history"</td></tr>
+<tr><td>Export ▾</td><td>no doc loaded</td><td>"Open a PDF first"</td></tr>
+<tr><td>Rotate ⟳</td><td>focused pane empty</td><td>"No page in this pane"</td></tr>
+<tr><td>Undo</td><td>stack empty</td><td>"Nothing to undo"</td></tr>
+<tr><td>Highlight ▾</td><td>no text selected</td><td>"Select text to highlight"</td></tr>
+</table>
+<p class="p" style="margin-top:2.5mm"><b>Ship checklist</b> 1) pain-map 10/10 closed 2) zero AI surfaces 3) every readout single-sourced 4) sidebar closable + resizable + persisted 5) clipping structurally impossible via auto-refit 6) mac conventions only, zero Ctrl labels, zero Windows paths.</p>
+</div></div>
+</section>
+
+</body></html>

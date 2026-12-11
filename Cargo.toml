@@ -1,0 +1,28 @@
+[package]
+name = "pdfviewer"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "Minimal single-window tabbed PDF viewer (Poppler + egui)"
+
+[lib]
+name = "pdfviewer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pdfviewer"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.38"
+egui = "0.38"
+cairo-rs = { version = "0.22", features = ["png"] }
+glib = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.18"
+directories = "6"
+
+[profile.release]
+# Slightly faster builds; rendering is dominated by Poppler, not our code.
+opt-level = 2
