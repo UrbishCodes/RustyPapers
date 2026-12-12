@@ -335,7 +335,7 @@ enum Glyph {
     Pages,
     Outline,
     Notes,
-    Marks,
+    BookmarkOn,
     Open,
     Find,
     Bookmark,
@@ -348,6 +348,10 @@ enum Glyph {
     Close,
     Minimise,
     Maximise,
+    Down,
+    Up,
+    More,
+    Trash,
 }
 
 fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Color32) {
@@ -373,13 +377,13 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Col
             p.line_segment([pt(-3.5, -2.5), pt(3.5, -2.5)], s);
             p.line_segment([pt(-3.5, 1.5), pt(3.5, 1.5)], s);
         }
-        Glyph::Marks | Glyph::Bookmark => {
+        Glyph::Bookmark => {
             let ribbon = vec![pt(-4.5, -7.0), pt(4.5, -7.0), pt(4.5, 7.0), pt(0.0, 3.0), pt(-4.5, 7.0)];
-            if g == Glyph::Bookmark && false {
-                p.add(egui::Shape::convex_polygon(ribbon, col, Stroke::NONE));
-            } else {
-                p.add(egui::Shape::closed_line(ribbon, s));
-            }
+            p.add(egui::Shape::closed_line(ribbon, s));
+        }
+        Glyph::BookmarkOn => {
+            let ribbon = vec![pt(-4.5, -7.0), pt(4.5, -7.0), pt(4.5, 7.0), pt(0.0, 3.0), pt(-4.5, 7.0)];
+            p.add(egui::Shape::convex_polygon(ribbon, col, Stroke::NONE));
         }
         Glyph::Open => {
             p.rect_stroke(rect(-8.0, -4.5, 8.0, 6.5), 2.0, s, egui::StrokeKind::Inside);
@@ -430,7 +434,68 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Col
         Glyph::Maximise => {
             p.rect_stroke(rect(-3.0, -3.0, 3.0, 3.0), 0.5, Stroke::new(1.2, col), egui::StrokeKind::Inside);
         }
+        Glyph::Down => {
+            let t = Stroke::new(1.4, col);
+            p.line_segment([pt(-4.0, -1.5), pt(0.0, 2.5)], t);
+            p.line_segment([pt(0.0, 2.5), pt(4.0, -1.5)], t);
+        }
+        Glyph::Up => {
+            let t = Stroke::new(1.4, col);
+            p.line_segment([pt(-4.0, 1.5), pt(0.0, -2.5)], t);
+            p.line_segment([pt(0.0, -2.5), pt(4.0, 1.5)], t);
+        }
+        Glyph::More => {
+            for x in [-4.0, 0.0, 4.0] {
+                p.circle_filled(pt(x, 0.0), 1.3, col);
+            }
+        }
+        Glyph::Trash => {
+            let t = Stroke::new(1.2, col);
+            p.line_segment([pt(-4.5, -3.5), pt(4.5, -3.5)], t);
+            p.line_segment([pt(-1.5, -5.0), pt(1.5, -5.0)], t);
+            p.rect_stroke(rect(-3.5, -2.5, 3.5, 5.0), 1.0, t, egui::StrokeKind::Inside);
+        }
     }
+}
+
+/// Icon-only button (Linux, flat): a visible resting fill and hairline
+/// so it reads as a control, a soft hover, and a pine wash when on.
+/// `enabled == false` paints it dimmed and inert.
+fn icon_button(
+    ui: &mut egui::Ui,
+    g: Glyph,
+    tip: &str,
+    selected: bool,
+    enabled: bool,
+    dark: bool,
+) -> egui::Response {
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), sense);
+    let p = ui.painter();
+    let hot = enabled && resp.hovered();
+    let fill = if selected {
+        pine_wash_color(dark)
+    } else if hot {
+        surface_container_high_color(dark)
+    } else {
+        control_color(dark)
+    };
+    p.rect_filled(rect, 6.0, fill);
+    p.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, hairline_color(dark)),
+        egui::StrokeKind::Inside,
+    );
+    let ink = if !enabled {
+        ink2_color(dark).gamma_multiply(0.45)
+    } else if selected {
+        accent_color(dark)
+    } else {
+        ink_color(dark)
+    };
+    paint_glyph(p, rect.center(), g, ink, fill);
+    resp.on_hover_text(tip)
 }
 
 /// ADR-092: one rail item: a line icon over a small caption, a soft
@@ -592,8 +657,8 @@ fn app_visuals(dark: bool) -> egui::Visuals {
     visuals.menu_corner_radius = egui::CornerRadius::same(8);
     // ADR-092: mac-style controls. Buttons are flat text with a soft
     // rounded hover and no border; only frames keep a hairline.
-    visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    visuals.widgets.inactive.bg_fill = control_color(dark);
+    visuals.widgets.inactive.weak_bg_fill = control_color(dark);
     visuals.widgets.hovered.bg_fill = surface_container_high_color(dark);
     visuals.widgets.hovered.weak_bg_fill = surface_container_high_color(dark);
     visuals.widgets.active.bg_fill = pine_wash_color(dark);
@@ -608,13 +673,14 @@ fn app_visuals(dark: bool) -> egui::Visuals {
         widget.corner_radius = egui::CornerRadius::same(6);
     }
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, hairline_color(dark));
+    // Resting controls keep a hairline so they read as buttons.
     for widget in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.bg_stroke = Stroke::NONE;
+        widget.bg_stroke = Stroke::new(1.0, hairline_color(dark));
     }
     visuals
 }
@@ -1759,7 +1825,6 @@ fn rail_tab_for_digit(digit: u8) -> Option<LeftTab> {
         1 => Some(LeftTab::Thumbnails),
         2 => Some(LeftTab::Contents),
         3 => Some(LeftTab::Notes),
-        4 => Some(LeftTab::Bookmarks),
         _ => None,
     }
 }
@@ -2025,7 +2090,6 @@ fn left_tab_to_saved(tab: LeftTab) -> SavedLeftTab {
         LeftTab::Thumbnails => SavedLeftTab::Thumbnails,
         LeftTab::Contents => SavedLeftTab::Contents,
         LeftTab::Notes => SavedLeftTab::Notes,
-        LeftTab::Bookmarks => SavedLeftTab::Bookmarks,
     }
 }
 
@@ -2036,7 +2100,8 @@ fn saved_left_tab_to_left_tab(tab: SavedLeftTab) -> LeftTab {
         SavedLeftTab::Thumbnails => LeftTab::Thumbnails,
         SavedLeftTab::Contents => LeftTab::Contents,
         SavedLeftTab::Notes => LeftTab::Notes,
-        SavedLeftTab::Bookmarks => LeftTab::Bookmarks,
+        // The Bookmarks view was removed; old sessions open Pages.
+        SavedLeftTab::Bookmarks => LeftTab::Thumbnails,
     }
 }
 
@@ -3452,7 +3517,6 @@ enum LeftTab {
     Thumbnails,
     Contents,
     Notes,
-    Bookmarks,
 }
 
 /// Which side of a split view a pane is (ADR-018). The left pane is
@@ -5057,7 +5121,6 @@ pub struct PdfViewerApp {
     /// on another tab's list.
     editing_bookmark: Option<(u64, usize)>,
     bookmark_edit_draft: String,
-    bookmark_edit_focus: bool,
     /// Session restore + recent files (ADR-014): loaded once at
     /// startup, snapshotted whenever the tab state changes.
     session: SessionStore,
@@ -5191,8 +5254,6 @@ pub struct PdfViewerApp {
     /// ADR-067: rail indicator slide (y of the active rail button).
     rail_slide: Option<Tween>,
     /// ADR-067: (tab id, dark, split) last frame, and the wash start.
-    wash_key: Option<(u64, bool, bool)>,
-    wash_start: Option<f64>,
     next_toast_id: u64,
     /// A toast queued where no ctx was available (password clobber,
     /// failed global reopen, settings save error) — drained at the
@@ -5716,7 +5777,6 @@ impl PdfViewerApp {
             store: BookmarkStore::load(),
             editing_bookmark: None,
             bookmark_edit_draft: String::new(),
-            bookmark_edit_focus: false,
             session,
             handoff_rx,
             error: None,
@@ -5773,8 +5833,6 @@ impl PdfViewerApp {
             pin_crop_armed: false,
             pin_drag: None,
             rail_slide: None,
-            wash_key: None,
-            wash_start: None,
             next_toast_id: 1,
             pending_toast: None,
             next_undo_id: 1,
@@ -7239,16 +7297,24 @@ impl PdfViewerApp {
             self.pin_drag = None;
             return;
         }
+        // The crop dims only the canvas (the pane rects from last
+        // frame), so the panels, rail and bars keep their colour.
         let screen = ctx.content_rect();
+        let canvas = if self.split.is_some() {
+            self.last_pane_rect[0].union(self.last_pane_rect[1])
+        } else {
+            self.last_pane_rect[0]
+        };
+        let canvas = if canvas.is_positive() { canvas } else { screen };
         let mut finished: Option<egui::Rect> = None;
         egui::Area::new(egui::Id::unique("pin-crop-layer"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                let (rect, resp) =
+                let (_rect, resp) =
                     ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
                 let painter = ui.painter();
-                painter.rect_filled(rect, 0.0, Color32::from_black_alpha(70));
+                painter.rect_filled(canvas, 0.0, Color32::from_black_alpha(70));
                 if resp.drag_started() {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         self.pin_drag = Some((pos, pos));
@@ -7383,7 +7449,7 @@ impl PdfViewerApp {
                             }
                             ui.vertical(|ui| {
                                 ui.label(format!("{} \u{00b7} p.{}", rec.source, rec.page + 1));
-                                if ui.button("Delete").clicked() {
+                                if icon_button(ui, Glyph::Trash, "Delete this pin", false, true, self.dark_mode).clicked() {
                                     delete = Some(rec.id);
                                 }
                             });
@@ -9377,16 +9443,6 @@ impl PdfViewerApp {
         }
     }
 
-    fn draw_modal_scrim(ctx: &egui::Context) {
-        if let Some(screen) = ctx.input(|i| i.raw.screen_rect) {
-            ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::unique("modal-scrim"),
-            ))
-            .rect_filled(screen, 0.0, Color32::from_black_alpha(90));
-        }
-    }
-
     fn palette_items(&self) -> Vec<PaletteItem> {
         let mut items = Vec::new();
         if !self.tabs.is_empty() {
@@ -9447,7 +9503,6 @@ impl PdfViewerApp {
         let mut close = false;
         // Dim scrim (modal prompts float; canvas never occluded by
         // panels, only by transient prompts like this).
-        Self::draw_modal_scrim(ctx);
         egui::Window::new("Command palette")
             .collapsible(false)
             .resizable(false)
@@ -9972,11 +10027,7 @@ impl PdfViewerApp {
                 frame.show(ui, |ui| {
                     ui.set_width(bar_w - 16.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .small_button("\u{00d7}")
-                            .on_hover_text("Close find (Esc)")
-                            .clicked()
-                        {
+                        if icon_button(ui, Glyph::Close, "Close find (Esc)", false, true, self.dark_mode).clicked() {
                             action = SearchAction::Close;
                         }
                         ui.label("Find:");
@@ -10029,27 +10080,21 @@ impl PdfViewerApp {
                         if !count.is_empty() {
                             ui.label(&count);
                         }
-                        if ui
-                            .add_enabled(query_nonempty, egui::Button::new(if compact { "\u{2228}" } else { "\u{2228} Next" }))
-                            .on_hover_text("Next match (Enter / F3)")
-                            .clicked()
-                        {
+                        if icon_button(ui, Glyph::Down, "Next match (Enter / F3)", false, query_nonempty, self.dark_mode).clicked() {
                             action = SearchAction::Next;
                         }
-                        if ui
-                            .add_enabled(query_nonempty, egui::Button::new(if compact { "\u{2227}" } else { "\u{2227} Previous" }))
-                            .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
-                            .clicked()
-                        {
+                        if icon_button(ui, Glyph::Up, "Previous match (Shift+Enter / Shift+F3)", false, query_nonempty, self.dark_mode).clicked() {
                             action = SearchAction::Prev;
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(if compact { "\u{22ef}" } else { "Options \u{2228}" })
-                                    .selected(self.find.ui == FindUi::Options),
-                            )
-                            .on_hover_text("All documents, match case, results panel")
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            Glyph::More,
+                            "Options: all documents, match case, results panel",
+                            self.find.ui == FindUi::Options,
+                            true,
+                            self.dark_mode,
+                        )
+                        .clicked()
                         {
                             toggle_options = true;
                         }
@@ -11343,37 +11388,6 @@ impl eframe::App for PdfViewerApp {
                     if ctx.input(|i| i.pointer.primary_pressed()) {
                         ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
                     }
-                }
-            }
-        }
-        // ADR-067: tab switch, theme toggle and split toggle fade
-        // through a canvas-coloured wash (content cut hidden under it).
-        {
-            let now = ctx.input(|i| i.time);
-            if let Some(tab) = self.tabs.get(self.active) {
-                let key = (tab.id, self.dark_mode, self.split.is_some());
-                if self.wash_key.is_some_and(|prev| prev != key) {
-                    self.wash_start = Some(now);
-                }
-                self.wash_key = Some(key);
-            }
-            if let Some(start) = self.wash_start {
-                let p = ((now - start) as f32 / MOTION_SECS).clamp(0.0, 1.0);
-                if p >= 1.0 {
-                    self.wash_start = None;
-                } else {
-                    let a = ((1.0 - (2.0 * p - 1.0).abs()) * 0.9 * 255.0) as u8;
-                    let c = canvas_color(self.dark_mode);
-                    ctx.layer_painter(egui::LayerId::new(
-                        egui::Order::Foreground,
-                        egui::Id::unique("motion-wash"),
-                    ))
-                    .rect_filled(
-                        ctx.content_rect(),
-                        0.0,
-                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a),
-                    );
-                    ctx.request_repaint();
                 }
             }
         }
@@ -25568,7 +25582,6 @@ impl eframe::App for PdfViewerApp {
                     p.error.clone(),
                 )
             };
-            Self::draw_modal_scrim(&ctx);
             egui::Window::new("Password required")
                 .collapsible(false)
                 .resizable(false)
@@ -25633,7 +25646,6 @@ impl eframe::App for PdfViewerApp {
                     self.goto_prompt.as_ref().unwrap().error.clone(),
                 )
             };
-            Self::draw_modal_scrim(&ctx);
             egui::Window::new("Go to page")
                 .collapsible(false)
                 .resizable(false)
@@ -25726,7 +25738,6 @@ impl eframe::App for PdfViewerApp {
                 let tab = &self.tabs[self.active];
                 doc_info_rows(&tab.metadata, &tab.path, tab.n_pages())
             };
-            Self::draw_modal_scrim(&ctx);
             egui::Window::new("Document info")
                 .collapsible(false)
                 .resizable(false)
@@ -26567,7 +26578,6 @@ impl eframe::App for PdfViewerApp {
             self.tabs[self.active].scrub = None;
         }
         let mut jump_to: Option<usize> = None;
-        let mut remove_bookmark: Option<usize> = None;
         let mut set_left_tab: Option<LeftTab> = None;
         let mut outline_actions: Vec<OutlineAction> = Vec::new();
         let mut outline_follow_out: Option<Vec<usize>> = None;
@@ -26579,7 +26589,6 @@ impl eframe::App for PdfViewerApp {
         let mut delete_hl: Option<u64> = None;
         let mut collapse_sidebar = false;
         let expand_to_tab: Option<LeftTab> = None;
-        let mut add_bookmark_empty = false;
         let mut open_goto_sidebar = false;
         let mut note_edit_action: Option<(u64, String)> = None;
         // Icon rail (44px, always when not fullscreen): T/O/N/B
@@ -26590,10 +26599,6 @@ impl eframe::App for PdfViewerApp {
         if !self.fullscreen {
             let cur = self.tabs[self.active].left_tab;
             let notes_n = self.tabs[self.active].highlights.len();
-            let bookmarks_n = {
-                let path = self.tabs[self.active].path.clone();
-                self.store.get(&path).len()
-            };
             let mut rail_click: Option<LeftTab> = None;
             let mut chevron = false;
             let mut rail_btn_rects: Vec<(LeftTab, egui::Rect)> = Vec::new();
@@ -26625,7 +26630,6 @@ impl eframe::App for PdfViewerApp {
                                     (Glyph::Pages, "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0usize),
                                     (Glyph::Outline, "Outline (Ctrl+2)", LeftTab::Contents, 0),
                                     (Glyph::Notes, "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
-                                    (Glyph::Marks, "Bookmarks (Ctrl+4)", LeftTab::Bookmarks, bookmarks_n),
                                 ] {
                                     let caption = if badge > 0 {
                                         format!("{} {badge}", label.split(' ').next().unwrap_or(""))
@@ -26662,14 +26666,21 @@ impl eframe::App for PdfViewerApp {
                                     action = ToolbarAction::ToggleFind;
                                 }
                                 toolbar_count += 1;
+                                // One toggle adds and removes the
+                                // current page's bookmark: filled
+                                // ribbon + pine when this page is marked.
                                 if rail_item(
                                     ui,
-                                    Glyph::Bookmark,
-                                    if marked { "Saved" } else { "Mark" },
+                                    if marked { Glyph::BookmarkOn } else { Glyph::Bookmark },
+                                    if marked { "Marked" } else { "Mark" },
                                     marked,
                                     dark,
                                 )
-                                .on_hover_text("Bookmark current page (Ctrl+D)")
+                                .on_hover_text(if marked {
+                                    "Remove bookmark from this page (Ctrl+D)"
+                                } else {
+                                    "Bookmark this page (Ctrl+D)"
+                                })
                                 .clicked()
                                 {
                                     action = ToolbarAction::ToggleBookmark;
@@ -26870,7 +26881,6 @@ impl eframe::App for PdfViewerApp {
                                 LeftTab::Thumbnails => "Thumbnails",
                                 LeftTab::Contents => "Outline",
                                 LeftTab::Notes => "Notes",
-                                LeftTab::Bookmarks => "Bookmarks",
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -27140,165 +27150,6 @@ impl eframe::App for PdfViewerApp {
                                         });
                                     self.tabs[self.active].rail_scroll_y =
                                         rail_out.state.clamped_offset().y;
-                                }
-                            }
-                            LeftTab::Bookmarks => {
-                                // Bookmarks section (ADR-015): a collapsible
-                                // section with its own header + count, not a
-                                // block buried at the top of the rail. Collapsed
-                                // it costs one line; expanded it behaves as before.
-                                let bookmarks_open = self.tabs[self.active].bookmarks_open;
-                                let bookmarks = {
-                                    let path = self.tabs[self.active].path.clone();
-                                    self.store.get(&path)
-                                };
-                                let arrow = if bookmarks_open { "▾" } else { "▸" };
-                                if ui
-                                    .button(format!("{arrow} Bookmarks ({})", bookmarks.len()))
-                                    .clicked()
-                                {
-                                    self.tabs[self.active].bookmarks_open = !bookmarks_open;
-                                }
-                                if bookmarks_open {
-                                    // ADR-031: a rename left open on
-                                    // a bookmark that no longer
-                                    // exists (deleted, or the tab
-                                    // switched under it) must never
-                                    // open an editor on another tab's
-                                    // list — guard it every frame.
-                                    let active_id = self.tabs[self.active].id;
-                                    if !bookmarks.iter().any(|b| {
-                                        self.editing_bookmark == Some((active_id, b.page))
-                                    }) {
-                                        self.editing_bookmark = None;
-                                    }
-                                    if bookmarks.is_empty() {
-                                        ui.label(egui::RichText::new("★").size(28.0).color(accent_color(self.dark_mode)));
-                                        ui.label("No bookmarks yet. Mark a page to return to it quickly.");
-                                        if ui.button("Bookmark this page (Ctrl+D)").clicked() {
-                                            add_bookmark_empty = true;
-                                        }
-                                    }
-                                    // The current page, for the "End
-                                    // here" button: the range end is
-                                    // always the page the user is on.
-                                    let cur_page = self.tabs[self.active].page;
-                                    let _bm_path = self.tabs[self.active].path.clone();
-                                    for b in &bookmarks {
-                                        ui.horizontal(|ui| {
-                                            if self.editing_bookmark == Some((active_id, b.page)) {
-                                                // Inline rename (ADR-031,
-                                                // the ADR-017 note
-                                                // pattern): the draft
-                                                // lives in the app, every
-                                                // change saves to the
-                                                // store at once, so a
-                                                // kill cannot lose a
-                                                // half-typed label. ✓ or
-                                                // losing focus closes
-                                                // the editor.
-                                                let mut draft =
-                                                    self.bookmark_edit_draft.clone();
-                                                let resp = ui.add(
-                                                    egui::TextEdit::singleline(&mut draft)
-                                                        .hint_text("Bookmark label…")
-                                                        .id_source(format!("bm-edit-{}", b.page)),
-                                                );
-                                                if self.bookmark_edit_focus {
-                                                    resp.request_focus();
-                                                    self.bookmark_edit_focus = false;
-                                                }
-                                                if resp.changed() {
-                                                    self.rename_bookmark(b.page, draft.clone());
-                                                    self.bookmark_edit_draft = draft;
-                                                }
-                                                if resp.lost_focus() {
-                                                    self.editing_bookmark = None;
-                                                }
-                                                if ui
-                                                    .small_button("✓")
-                                                    .on_hover_text("Done renaming")
-                                                    .clicked()
-                                                {
-                                                    self.editing_bookmark = None;
-                                                }
-                                            } else {
-                                                // The row shows label +
-                                                // page(s) (ADR-031) and
-                                                // jumps to the START page
-                                                // — a range jumps to
-                                                // where it begins.
-                                                if ui
-                                                    .button(b.display_label())
-                                                    .on_hover_text("Jump to this bookmark")
-                                                    .clicked()
-                                                {
-                                                    jump_to = Some(b.page);
-                                                }
-                                                if ui
-                                                    .small_button("✎")
-                                                    .on_hover_text("Rename this bookmark")
-                                                    .clicked()
-                                                {
-                                                    self.editing_bookmark =
-                                                        Some((active_id, b.page));
-                                                    self.bookmark_edit_draft = b.label.clone();
-                                                    self.bookmark_edit_focus = true;
-                                                }
-                                                // Range (ADR-031): "End
-                                                // here" extends the
-                                                // bookmark to the current
-                                                // page. Disabled unless
-                                                // the current page is
-                                                // past the start — a
-                                                // range must cover at
-                                                // least two pages, and
-                                                // the store refuses an
-                                                // end ≤ start as well.
-                                                let can_end = cur_page > b.page;
-                                                let end_resp = ui.add_enabled(
-                                                    can_end,
-                                                    egui::Button::new("⇥").small(),
-                                                );
-                                                let end_resp = if can_end {
-                                                    end_resp.on_hover_text(format!(
-                                                        "End this bookmark at the current page (p. {})",
-                                                        cur_page + 1
-                                                    ))
-                                                } else {
-                                                    end_resp.on_disabled_hover_text(format!(
-                                                        "End must be after the start page (p. {})",
-                                                        b.page + 1
-                                                    ))
-                                                };
-                                                if end_resp.clicked() {
-                                                    self.set_bookmark_end(b.page, Some(cur_page));
-                                                }
-                                                // A range shows its own
-                                                // clear button (back to
-                                                // a single page); a
-                                                // single page has
-                                                // nothing to clear.
-                                                if b.is_range()
-                                                    && ui
-                                                        .small_button("–")
-                                                        .on_hover_text(
-                                                            "Clear the range (back to a single page)",
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    self.set_bookmark_end(b.page, None);
-                                                }
-                                                if ui
-                                                    .small_button("×")
-                                                    .on_hover_text("Delete this bookmark")
-                                                    .clicked()
-                                                {
-                                                    remove_bookmark = Some(b.page);
-                                                }
-                                            }
-                                        });
-                                    }
                                 }
                             }
                             LeftTab::Contents => {
@@ -27590,13 +27441,19 @@ impl eframe::App for PdfViewerApp {
         if !self.fullscreen && !self.sidebar_collapsed {
             let resp = egui::Panel::left("panel_divider")
                 .resizable(false)
-                .exact_size(6.0)
+                .exact_size(8.0)
                 .frame(egui::Frame::new().fill(hairline_color(self.dark_mode)))
                 .show(ui, |ui| {
                     let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(6.0, ui.available_height()),
+                        egui::vec2(8.0, ui.available_height()),
                         egui::Sense::click_and_drag(),
                     );
+                    // The whole 8 px strip is the grip: show the
+                    // horizontal resize cursor while it is hovered or
+                    // dragged, so the panel edge is discoverable.
+                    if resp.hovered() || resp.dragged() {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
                     if resp.double_clicked() {
                         collapse_sidebar = true;
                     }
@@ -27630,9 +27487,6 @@ impl eframe::App for PdfViewerApp {
             self.set_sidebar_collapsed(false);
             self.show_left_tab(self.active, t);
         }
-        if add_bookmark_empty {
-            self.toggle_bookmark_current(&ctx, None);
-        }
         if open_goto_sidebar {
             self.open_goto_prompt();
         }
@@ -27661,11 +27515,6 @@ impl eframe::App for PdfViewerApp {
             self.push_nav_history();
             let tab = &mut self.tabs[self.active];
             tab.goto_page(p);
-        }
-        if let Some(p) = remove_bookmark {
-            self.mutate_bookmarks(&ctx, "Bookmark deleted", true, |store, path| {
-                store.remove(path, p)
-            });
         }
         if let Some(id) = jump_hl {
             // A highlight click-to-jump is a deliberate jump
@@ -30294,7 +30143,7 @@ mod tests {
         assert_eq!(rail_tab_for_digit(2), Some(LeftTab::Contents));
         assert_eq!(rail_tab_for_digit(3), Some(LeftTab::Notes));
         assert_eq!(rail_tab_for_digit(0), None);
-        assert_eq!(rail_tab_for_digit(4), Some(LeftTab::Bookmarks));
+        assert_eq!(rail_tab_for_digit(4), None);
         assert_eq!(rail_tab_for_digit(9), None);
     }
 
@@ -30320,7 +30169,6 @@ mod tests {
             LeftTab::Thumbnails,
             LeftTab::Contents,
             LeftTab::Notes,
-            LeftTab::Bookmarks,
         ] {
             assert_eq!(saved_left_tab_to_left_tab(left_tab_to_saved(tab)), tab);
         }
@@ -30745,14 +30593,11 @@ mod tests {
 
     #[test]
     fn qwen_bookmarks_rail_digit() {
-        assert_eq!(rail_tab_for_digit(4), Some(LeftTab::Bookmarks));
-        assert_eq!(
-            left_tab_to_saved(LeftTab::Bookmarks),
-            SavedLeftTab::Bookmarks
-        );
+        assert_eq!(rail_tab_for_digit(4), None);
+        // An old session that saved the removed view opens Pages.
         assert_eq!(
             saved_left_tab_to_left_tab(SavedLeftTab::Bookmarks),
-            LeftTab::Bookmarks
+            LeftTab::Thumbnails
         );
     }
 

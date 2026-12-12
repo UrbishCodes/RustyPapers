@@ -5310,3 +5310,22 @@ off-black grey as before.
 - Verified under Xvfb at 760x560: title row intact, rail fits, find
   row shows "96 matches" with ∨ ∧ ⋯ visible.
 
+## ADR-093: Bookmark toggle, no list; no wash or scrim; icon buttons (2026-12-12)
+- Bookmark sidebar view removed (list, rename, range). The rail Mark
+  item toggles the current page's bookmark on and off. One click adds,
+  the next removes. It shows filled ribbon + pine when marked. Old
+  sessions that saved the view open Pages. Store and undo stay.
+- Removed the full-window motion wash on tab, theme, and split change.
+  It faded a canvas-coloured layer over the whole window on every
+  switch. That was the blink.
+- Removed the modal scrim (90 alpha over the whole window). Dialogs,
+  Document info, and the palette now float without dimming panels.
+  Only the photo-pin crop dims, and only the canvas.
+- Icon buttons: painted 26x24 `icon_button` for close, next, previous,
+  options, and pin delete. Resting controls get a control fill and
+  hairline. The 'Id::unique' calls were checked and left alone: they
+  hash a constant string, so they were never per-frame.
+- Panel divider: 8 px grip, resize cursor on hover.
+- Verified under Xvfb: Mark add and remove toggle; find bar icons;
+  divider drag widens the side panel. Not visually verified: Document
+  info no longer dims; tab-switch blink gone (measured by code only).

@@ -37,15 +37,15 @@ the pill and chrome modes are deleted.
   the default drag, Alt+drag highlights, H highlights the selection,
   N notes it (ADR-089).
   Rotate has no key (ADR-066).
-- Icon rail 64: captioned view targets (Pages, Outline, Notes,
-  Marks; count as "Notes 3"), a divider, then the tool row above
+- Icon rail 64: captioned view targets (Thumbnails, Outline, Notes;
+  count as "Notes 3"), a divider, then the tool row above
   (line icons with small captions, ADR-092). One pine 3px bar slides
   to the active tab (ADR-067/071). Collapse chevron at the bottom.
   The rail scrolls when the window is short, so nothing is clipped.
 - Side panel 240, collapsible to the rail, resizable 180-320
   (divider commits on release, double-click collapses), width
   persists. Outline auto-syncs and scrolls into view; Notes group
-  by page; Bookmarks rename inline. Thumbnails are a single
+  by page. Thumbnails are a single
   column at a fixed size (150pt, ADR-056 — no density setting),
   current page pine border + viewport overlay.
 - Find (ADR-057/060/061/076/090/091/092): scope chip "This document"
@@ -90,6 +90,15 @@ the pill and chrome modes are deleted.
   reading position — viewport centre, or the cursor for
   Ctrl+wheel (ADR-055). Only prompts, toasts, and the selection
   popover float. At most 8 always-visible controls.
+- Bookmarks (ADR-093): no sidebar list. The rail's Mark item adds
+  the current page's bookmark and removes it on the next click
+  (filled ribbon + pine when marked). Ctrl+D does the same.
+- Icon buttons (ADR-093): controls with an icon only (close, next,
+  previous, options, pin delete) use the painted 26x24 icon button
+  with a resting fill and hairline. Text buttons keep the same
+  fill and hairline, so they read as controls.
+- No full-window dimming (ADR-093): dialogs and the palette float
+  without a scrim. Only the photo-pin crop dims the canvas.
 - Cursor (ADR-092): arrow everywhere. The I-beam shows only over
   the PDF canvas, and never over an egui widget or popover.
 
