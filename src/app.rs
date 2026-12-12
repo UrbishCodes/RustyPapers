@@ -131,7 +131,9 @@ fn ink2_color(dark: bool) -> Color32 {
     if dark {
         Color32::from_rgb(0xa6, 0xa3, 0x9d)
     } else {
-        Color32::from_rgb(0x5c, 0x60, 0x5c)
+        // ADR-078: darkened from #5c605c so rail/toolbar labels on the
+        // beige chrome clear AA with margin.
+        Color32::from_rgb(0x44, 0x48, 0x44)
     }
 }
 
@@ -272,6 +274,12 @@ fn app_visuals(dark: bool) -> egui::Visuals {
     visuals.selection.bg_fill = pine_wash_color(dark);
     visuals.selection.stroke = Stroke::new(1.0, accent);
     visuals.hyperlink_color = accent;
+    if dark {
+        // ADR-079: dark text ink gamma 0.75 (was egui's default
+        // coverage curve, ~gamma 0.5): thinner glyphs, no halo.
+        visuals.text_options.color_transfer_function =
+            egui::epaint::FontColorTransferFunction::Gamma(0.75);
+    }
     visuals.override_text_color = Some(ink_color(dark));
     visuals.weak_text_color = Some(ink2_color(dark));
     // Tonal surfaces (ADR-053): elevated windows/popovers/toasts
@@ -8592,11 +8600,15 @@ impl PdfViewerApp {
         ppp: f32,
         width_pt: f32,
     ) -> Option<egui::TextureHandle> {
+        // ADR-077: thumbnails are always light paper, even in dark
+        // mode — the rail is navigation, and inverted thumbnails were
+        // dark-on-dark and unreadable. The main canvas stays inverted.
+        let dark = false;
         // Render at the displayed width (v15), bucketed by
         // thumb_render_width_px so a rail-resize drag does not
         // re-render per pixel.
         let width_px = thumb_render_width_px(width_pt, ppp);
-        let key = (page, tab.rotation, width_px, tab.dark);
+        let key = (page, tab.rotation, width_px, dark);
         if let Some(h) = tab.thumb_cache.get(&key) {
             return Some(h.clone());
         }
@@ -8605,12 +8617,12 @@ impl PdfViewerApp {
         if tab.render_worker.is_dead()
             || tab
                 .render_worker
-                .is_failed(page, width_px, tab.rotation, tab.dark, true)
+                .is_failed(page, width_px, tab.rotation, dark, true)
         {
             // Worker-dead fallback only (see fn docs).
             let pg = tab.doc.page(page)?;
             let mut img = pg.render(scale, tab.rotation).ok()?;
-            if tab.dark {
+            if dark {
                 pdf::invert_luminance_rgba(&mut img.rgba);
             }
             let tex = ctx.load_texture(
@@ -8619,7 +8631,7 @@ impl PdfViewerApp {
                     tab.path.display(),
                     page,
                     tab.rotation,
-                    tab.dark
+                    dark
                 ),
                 img.to_color_image(),
                 egui::TextureOptions::LINEAR,
@@ -8630,7 +8642,7 @@ impl PdfViewerApp {
         }
         match tab
             .render_worker
-            .request(page, scale, width_px, tab.rotation, tab.dark, true)
+            .request(page, scale, width_px, tab.rotation, dark, true)
         {
             RequestOutcome::Sent => ctx.request_repaint(),
             RequestOutcome::AlreadyInflight | RequestOutcome::Dead => {}
@@ -26296,9 +26308,7 @@ impl eframe::App for PdfViewerApp {
                                                     painter.rect_filled(
                                                         img_rect,
                                                         2.0,
-                                                        thumb_placeholder_color(
-                                                            self.tabs[self.active].dark,
-                                                        ),
+                                                        thumb_placeholder_color(false),
                                                     );
                                                 }
                                                 // Viewport indicator: translucent pine over the
@@ -26309,9 +26319,7 @@ impl eframe::App for PdfViewerApp {
                                                 // inverted thumbnail disappears.
                                                 if let Some(ov) = overlay {
                                                     let (ov_fill, ov_stroke) =
-                                                        viewport_overlay_colors(
-                                                            self.tabs[self.active].dark,
-                                                        );
+                                                        viewport_overlay_colors(false);
                                                     painter.rect_filled(ov, 0.0, ov_fill);
                                                     painter.rect_stroke(
                                                         ov,
@@ -28751,7 +28759,7 @@ mod tests {
             Color32::from_rgb(0xe2, 0xdd, 0xd1)
         );
         assert_eq!(ink_color(false), Color32::from_rgb(0x1d, 0x1f, 0x1e));
-        assert_eq!(ink2_color(false), Color32::from_rgb(0x5c, 0x60, 0x5c));
+        assert_eq!(ink2_color(false), Color32::from_rgb(0x44, 0x48, 0x44));
         assert_eq!(control_color(false), surface_color(false));
         // Ink/ink-2 stay AA (>= 4.5:1) on every dark tier;
         // light ink stays AA on the off-white tiers.
