@@ -37,6 +37,11 @@ const PINE_LIGHT: Color32 = Color32::from_rgb(0x5f, 0xb8, 0xa6);
 
 /// Base chrome surface (toolbar).
 fn surface_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("surface") {
+            return c;
+        }
+    }
     if dark {
         Color32::from_rgb(0x1d, 0x1d, 0x1d)
     } else {
@@ -51,6 +56,11 @@ fn surface_color(dark: bool) -> Color32 {
 /// elevated popover/toast/modal (sampled floating pill
 /// #272729).
 fn surface_container_low_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("surface_container_low") {
+            return c;
+        }
+    }
     if dark {
         Color32::from_rgb(0x1d, 0x1d, 0x1d)
     } else {
@@ -59,6 +69,11 @@ fn surface_container_low_color(dark: bool) -> Color32 {
 }
 
 fn surface_container_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("surface_container") {
+            return c;
+        }
+    }
     if dark {
         Color32::from_rgb(0x1c, 0x1c, 0x1c)
     } else {
@@ -67,6 +82,11 @@ fn surface_container_color(dark: bool) -> Color32 {
 }
 
 fn surface_container_high_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("surface_container_high") {
+            return c;
+        }
+    }
     if dark {
         Color32::from_rgb(0x27, 0x27, 0x29)
     } else {
@@ -77,6 +97,11 @@ fn surface_container_high_color(dark: bool) -> Color32 {
 /// Toolbar control surface (ADR-064): sampled #2a2a2a in dark;
 /// light keeps the surface tier (light theme unchanged).
 fn control_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("control") {
+            return c;
+        }
+    }
     if dark {
         Color32::from_rgb(0x2a, 0x2a, 0x2a)
     } else {
@@ -108,9 +133,45 @@ fn state_layer_color(base: Color32, dark: bool, pressed: bool) -> Color32 {
     )
 }
 
+/// ADR-082: high-contrast theme flag. Dark-based; token functions read
+/// it so every surface, ink and hairline swaps without threading a
+/// third mode through the call sites.
+static HIGH_CONTRAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn high_contrast() -> bool {
+    HIGH_CONTRAST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_high_contrast(on: bool) {
+    HIGH_CONTRAST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// High-contrast overrides: (token fn name, colour). Surfaces stay off
+/// pure black; ink is near-white (AAA on every tier); hairlines are
+/// clearly visible; the accent is brighter.
+fn hc_override(token: &str) -> Option<Color32> {
+    Some(match token {
+        "canvas" => Color32::from_rgb(0x0e, 0x0e, 0x0e),
+        "surface" | "surface_container_low" => Color32::from_rgb(0x14, 0x14, 0x14),
+        "surface_container" => Color32::from_rgb(0x18, 0x18, 0x18),
+        "surface_container_high" => Color32::from_rgb(0x20, 0x20, 0x20),
+        "control" => Color32::from_rgb(0x2a, 0x2a, 0x2a),
+        "ink" => Color32::from_rgb(0xff, 0xff, 0xff),
+        "ink2" => Color32::from_rgb(0xe6, 0xe6, 0xe6),
+        "hairline" => Color32::from_rgb(0x80, 0x80, 0x80),
+        "accent" => Color32::from_rgb(0x7f, 0xf0, 0xd8),
+        _ => return None,
+    })
+}
+
 /// Page surround: a grey tier below the chrome, never pure
 /// black/white.
 fn canvas_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("canvas") {
+            return c;
+        }
+    }
     if dark {
         Color32::from_rgb(0x16, 0x16, 0x17)
     } else {
@@ -120,6 +181,11 @@ fn canvas_color(dark: bool) -> Color32 {
 
 /// On-surface text (AA on every tier above).
 fn ink_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("ink") {
+            return c;
+        }
+    }
     if dark {
         Color32::from_rgb(0xec, 0xeb, 0xe8)
     } else {
@@ -128,6 +194,11 @@ fn ink_color(dark: bool) -> Color32 {
 }
 
 fn ink2_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("ink2") {
+            return c;
+        }
+    }
     if dark {
         Color32::from_rgb(0xa6, 0xa3, 0x9d)
     } else {
@@ -138,6 +209,11 @@ fn ink2_color(dark: bool) -> Color32 {
 }
 
 fn hairline_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("hairline") {
+            return c;
+        }
+    }
     if dark {
         // Sampled floating-pill border #343436 (card border
         // sampled #34383e; one border token, ADR-064).
@@ -347,6 +423,11 @@ fn apply_type_tokens(ctx: &egui::Context) {
 }
 
 fn accent_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        if let Some(c) = hc_override("accent") {
+            return c;
+        }
+    }
     if dark {
         PINE_LIGHT
     } else {
@@ -5260,8 +5341,9 @@ impl PdfViewerApp {
         // Auto follows the system preference (egui reads it from
         // the platform); unknown system theme falls back to the
         // last resolved flag.
+        set_high_contrast(theme == SavedTheme::HighContrast);
         let dark_mode = match theme {
-            SavedTheme::Dark => true,
+            SavedTheme::Dark | SavedTheme::HighContrast => true,
             SavedTheme::Light => false,
             SavedTheme::Auto => cc
                 .egui_ctx
@@ -6779,14 +6861,16 @@ impl PdfViewerApp {
         } else {
             SavedTheme::Light
         };
+        set_high_contrast(false);
         self.apply_dark(dark, ctx);
     }
 
     /// Settings theme choice; Auto resolves from the system.
     fn set_theme(&mut self, theme: SavedTheme, ctx: &egui::Context) {
         self.theme = theme;
+        set_high_contrast(theme == SavedTheme::HighContrast);
         let dark = match theme {
-            SavedTheme::Dark => true,
+            SavedTheme::Dark | SavedTheme::HighContrast => true,
             SavedTheme::Light => false,
             SavedTheme::Auto => ctx
                 .system_theme()
@@ -8845,6 +8929,7 @@ impl PdfViewerApp {
                     ui.radio_value(&mut theme, SavedTheme::Light, "Light");
                     ui.radio_value(&mut theme, SavedTheme::Dark, "Dark");
                     ui.radio_value(&mut theme, SavedTheme::Auto, "Auto (follow system)");
+                    ui.radio_value(&mut theme, SavedTheme::HighContrast, "High contrast");
                 });
                 ui.separator();
                 ui.heading("Rail");
@@ -30178,5 +30263,33 @@ mod tests {
         assert_eq!(resize_direction_at(egui::pos2(2.0, 2.0), r), Some(D::NorthWest));
         assert_eq!(resize_direction_at(egui::pos2(998.0, 798.0), r), Some(D::SouthEast));
         assert_eq!(resize_direction_at(egui::pos2(-5.0, 400.0), r), None);
+    }
+
+    #[test]
+    fn high_contrast_palette_adr082() {
+        // Pure function check: the global flag is not touched, so
+        // parallel tests keep their dark tokens.
+        let ratio = |a: Color32, b: Color32| {
+            let l = |c: Color32| {
+                let f = |v: u8| {
+                    let v = v as f64 / 255.0;
+                    if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                };
+                0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+            };
+            let (x, y) = (l(a), l(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        };
+        let ink = hc_override("ink").unwrap();
+        let top = hc_override("surface_container_high").unwrap();
+        assert!(ratio(ink, top) >= 15.0, "HC ink AAA on raised tier");
+        assert!(ratio(ink, hc_override("canvas").unwrap()) >= 15.0);
+        assert!(ratio(hc_override("hairline").unwrap(), hc_override("canvas").unwrap()) >= 3.0);
+        assert!(ratio(hc_override("accent").unwrap(), hc_override("canvas").unwrap()) >= 7.0);
+        for t in ["canvas", "surface", "surface_container", "surface_container_high", "control"] {
+            let c = hc_override(t).unwrap();
+            assert!(c.r() > 0 && c.g() > 0 && c.b() > 0, "{t} must not be pure black");
+        }
+        assert!(hc_override("unknown").is_none());
     }
 }

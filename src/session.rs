@@ -97,6 +97,10 @@ pub enum SavedTheme {
     Light,
     Dark,
     Auto,
+    /// ADR-082: dark-based high-contrast theme. Older builds do not
+    /// know this variant; the mirrored `dark_mode` flag keeps them
+    /// opening dark.
+    HighContrast,
 }
 
 fn default_autoscroll_speed() -> f32 {
