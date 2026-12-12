@@ -2980,7 +2980,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("Move", "Home / End", "First / last page"),
     ("Move", "Left / Right, [ / ]", "Previous / next page"),
     ("Move", "Up / Down", "Scroll one line"),
-    ("Jump", "g or Ctrl+G", "Go to page"),
+    ("Jump", "Alt+G or Ctrl+G", "Go to page"),
     (
         "Jump",
         "Ctrl+K",
@@ -3022,11 +3022,11 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("View", "Ctrl+\\ or F6", "Split view"),
     ("View", "F11", "Fullscreen"),
     ("View", "Ctrl+Shift+D", "Dark mode"),
-    ("View", "w / p", "Fit width / fit page"),
+    ("View", "Alt+W / Alt+P", "Fit width / fit page"),
     ("View", "+ / -", "Zoom in / out"),
     ("View", "Ctrl+Alt+S", "Collapse / expand side panel"),
-    ("Annotate", "H", "Highlight selection (last colour)"),
-    ("Annotate", "N", "Note on selection"),
+    ("Annotate", "Alt+H", "Highlight selection (last colour)"),
+    ("Annotate", "Alt+N", "Note on selection"),
     ("Annotate", "Alt+drag", "Highlight while dragging"),
     ("Annotate", "Ctrl+D", "Bookmark current page"),
     (
@@ -4700,6 +4700,9 @@ pub struct PdfViewerApp {
     handoff_rx: Option<Receiver<PathBuf>>,
     error: Option<String>,
     focus_search: bool,
+    /// ADR-075: time of the last word character typed with no widget
+    /// focused; a space within 1 s of it is part of the same burst.
+    last_typed_at: Option<f64>,
     /// The one window-level find session (ADR-057): floating bar
     /// by default, results panel only on expand. Scope is
     /// `global_open`; per-tab matches stay in each Tab.
@@ -5339,6 +5342,7 @@ impl PdfViewerApp {
             handoff_rx,
             error: None,
             focus_search: false,
+            last_typed_at: None,
             find: FindSession::default(),
             find_target: None,
             find_bar_rect: None,
@@ -8849,7 +8853,7 @@ impl PdfViewerApp {
                             .fixed_decimals(2),
                     );
                 });
-                ui.label("Highlight colour (H / Alt-drag / popover)");
+                ui.label("Highlight colour (Alt+H / Alt-drag / popover)");
                 ui.horizontal(|ui| {
                     for c in annotations::HIGHLIGHT_COLORS {
                         let btn = egui::Button::new(c.label())
@@ -9103,7 +9107,7 @@ impl PdfViewerApp {
                             if ui.button("Underline").clicked() {
                                 underline = true;
                             }
-                            if ui.button("Note (N)").clicked() {
+                            if ui.button("Note (Alt+N)").clicked() {
                                 note = true;
                             }
                             if ui
@@ -9230,6 +9234,7 @@ impl PdfViewerApp {
         let mut action = SearchAction::None;
         let mut query_changed = false;
         let mut toggle_options = false;
+        let mut scope_toggle = false;
         let frame = egui::Frame::new()
             .fill(surface_container_high_color(self.dark_mode))
             .stroke(Stroke::new(1.0, hairline_color(self.dark_mode)))
@@ -9258,9 +9263,15 @@ impl PdfViewerApp {
                             action = SearchAction::Close;
                         }
                         ui.label("Find:");
-                        if global {
-                            // Scope is obvious without Options.
-                            let _ = ui.add(egui::Button::new("All documents").selected(true));
+                        // ADR-076: the scope is always named on the bar
+                        // ("This document" / "All documents"); clicking
+                        // the chip switches scope.
+                        let scope_name = if global { "All documents" } else { "This document" };
+                        if toggle_chip(ui, scope_name, true, self.dark_mode)
+                            .on_hover_text("Search scope: click to switch")
+                            .clicked()
+                        {
+                            scope_toggle = true;
                         }
                         let tab = &mut self.tabs[self.active];
                         let resp = ui.add(
@@ -9325,6 +9336,9 @@ impl PdfViewerApp {
                 });
             });
         self.find_bar_rect = if open { Some(bar_resp.response.rect) } else { None };
+        if scope_toggle {
+            self.switch_global_mode(!global);
+        }
         self.selftest_find_bar_shown = open;
         if toggle_options {
             self.find.toggle_options();
@@ -9407,6 +9421,52 @@ impl PdfViewerApp {
                 self.focus_search = true;
             }
             SearchAction::Close => self.close_find(),
+        }
+    }
+
+    /// ADR-074: split chrome painted after both panes, so the pane
+    /// fills cannot cover it. Each pane gets a name chip ("Left ·
+    /// file.pdf", pine when focused) and the divider gets a visible
+    /// 8px handle with a three-dot grip — the stock resize seam is
+    /// a 1px line.
+    fn paint_split_chrome(
+        &self,
+        ui: &egui::Ui,
+        sp: SplitState,
+        left: egui::Rect,
+        right: egui::Rect,
+    ) {
+        let painter = ui.painter();
+        let dark = self.dark_mode;
+        let chip = |rect_origin: egui::Pos2, side: &str, idx: usize, focused: bool| {
+            let title = ellipsize_middle(&self.tabs[idx].title, 28);
+            let text = format!("{side} \u{00b7} {title}");
+            let color = if focused { accent_color(dark) } else { ink2_color(dark) };
+            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), color);
+            let size = galley.size() + egui::vec2(12.0, 6.0);
+            let rect = egui::Rect::from_min_size(rect_origin, size);
+            painter.rect_filled(rect, 6.0, surface_container_high_color(dark));
+            painter.rect_stroke(
+                rect,
+                6.0,
+                Stroke::new(1.0, hairline_color(dark)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, color);
+        };
+        let left_focused = !sp.focus_right;
+        chip(left.min + egui::vec2(8.0, 8.0), "Left", sp.left, left_focused);
+        chip(right.min + egui::vec2(8.0, 8.0), "Right", sp.right, !left_focused);
+        // Divider handle: 8px band centred on the seam.
+        let x = left.right();
+        let handle = egui::Rect::from_min_max(
+            egui::pos2(x - 4.0, left.top()),
+            egui::pos2(x + 4.0, left.bottom()),
+        );
+        painter.rect_filled(handle, 0.0, surface_container_high_color(dark));
+        let mid = handle.center();
+        for dy in [-8.0_f32, 0.0, 8.0] {
+            painter.circle_filled(mid + egui::vec2(0.0, dy), 1.3, ink2_color(dark));
         }
     }
 
@@ -24238,6 +24298,41 @@ impl eframe::App for PdfViewerApp {
 
         // --- keyboard shortcuts ------------------------------------------
         if has_tabs {
+            // ADR-075: typed text never reaches page commands. Word
+            // characters typed with no widget focused are typing, not
+            // keys: they suppress the single-key page commands in this
+            // frame and open Find seeded with the typed text. A space
+            // counts as typing only inside a typing burst (under 1 s),
+            // so Space still pages down on its own.
+            let (typed_text, typing) = {
+                let now = ctx.input(|i| i.time);
+                let (typed, no_mod) = ctx.input(|i| {
+                    let t: String = i
+                        .events
+                        .iter()
+                        .filter_map(|e| match e {
+                            egui::Event::Text(t) => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    (t, !i.modifiers.ctrl && !i.modifiers.alt)
+                });
+                let has_word = typed.chars().any(|c| c.is_alphanumeric());
+                let burst = self.last_typed_at.is_some_and(|t| now - t < 1.0);
+                let typing = !focused
+                    && no_mod
+                    && (has_word || (!typed.is_empty() && typed.trim().is_empty() && burst));
+                if typing && has_word {
+                    self.last_typed_at = Some(now);
+                }
+                (if typing { typed } else { String::new() }, typing)
+            };
+            if typing && !self.tabs.is_empty() {
+                self.open_find(Some(false));
+                self.tabs[self.active].search.query.push_str(&typed_text);
+                self.find.query = self.tabs[self.active].search.query.clone();
+                self.live_find_changed(&ctx);
+            }
             let (
                 ctrl_f,
                 ctrl_shift_f,
@@ -24341,8 +24436,8 @@ impl eframe::App for PdfViewerApp {
                     i.key_pressed(egui::Key::F11),
                     i.key_pressed(egui::Key::Backslash) && i.modifiers.ctrl,
                     i.key_pressed(egui::Key::F6),
-                    i.key_pressed(egui::Key::Space) && !i.modifiers.shift,
-                    i.key_pressed(egui::Key::Space) && i.modifiers.shift,
+                    i.key_pressed(egui::Key::Space) && !i.modifiers.shift && !typing,
+                    i.key_pressed(egui::Key::Space) && i.modifiers.shift && !typing,
                     i.key_pressed(egui::Key::Home),
                     i.key_pressed(egui::Key::End),
                     i.key_pressed(egui::Key::ArrowUp),
@@ -24365,17 +24460,19 @@ impl eframe::App for PdfViewerApp {
                     // and the plain-arrow reads above exclude Alt.
                     i.key_pressed(egui::Key::ArrowLeft) && i.modifiers.alt,
                     i.key_pressed(egui::Key::ArrowRight) && i.modifiers.alt,
-                    // Single-letter bindings exclude Ctrl/Alt and
-                    // dispatch only when no TextEdit has focus
-                    // (keyboard contract, GLM 5.5).
+                    // ADR-075: no plain letter is a command — typed
+                    // letters are text. Letter commands are Alt+letter
+                    // (Alt+G go-to, Alt+W fit width, Alt+P fit page,
+                    // Alt+H highlight, Alt+N note). '/' is punctuation
+                    // and stays a plain key.
                     i.key_pressed(egui::Key::Slash) && !i.modifiers.ctrl && !i.modifiers.alt,
-                    i.key_pressed(egui::Key::G) && !i.modifiers.ctrl && !i.modifiers.alt,
-                    i.key_pressed(egui::Key::W) && !i.modifiers.ctrl && !i.modifiers.alt,
-                    i.key_pressed(egui::Key::P) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::G) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
+                    i.key_pressed(egui::Key::W) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
+                    i.key_pressed(egui::Key::P) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
                     // H highlights the current selection in the last
                     // colour; N notes it. No V/H tool switcher.
-                    i.key_pressed(egui::Key::H) && !i.modifiers.ctrl && !i.modifiers.alt,
-                    i.key_pressed(egui::Key::N) && !i.modifiers.ctrl && !i.modifiers.alt,
+                    i.key_pressed(egui::Key::H) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
+                    i.key_pressed(egui::Key::N) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
                     i.key_pressed(egui::Key::T) && i.modifiers.ctrl && !i.modifiers.shift,
                     i.key_pressed(egui::Key::G) && i.modifiers.ctrl,
                     i.key_pressed(egui::Key::Z) && i.modifiers.ctrl && !i.modifiers.shift,
@@ -24389,11 +24486,13 @@ impl eframe::App for PdfViewerApp {
                     i.key_pressed(egui::Key::OpenBracket)
                         && !i.modifiers.ctrl
                         && !i.modifiers.alt
-                        && !i.modifiers.shift,
+                        && !i.modifiers.shift
+                        && !typing,
                     i.key_pressed(egui::Key::CloseBracket)
                         && !i.modifiers.ctrl
                         && !i.modifiers.alt
-                        && !i.modifiers.shift,
+                        && !i.modifiers.shift
+                        && !typing,
                     i.key_down(egui::Key::Space),
                     i.key_released(egui::Key::Space),
                 )
@@ -25342,7 +25441,7 @@ impl eframe::App for PdfViewerApp {
                             if ui
                                 .selectable_label(
                                     matches!(self.tabs[self.active].zoom, ZoomMode::FitWidth),
-                                    "Fit width (w)",
+                                    "Fit width (Alt+W)",
                                 )
                                 .clicked()
                             {
@@ -25352,7 +25451,7 @@ impl eframe::App for PdfViewerApp {
                             if ui
                                 .selectable_label(
                                     matches!(self.tabs[self.active].zoom, ZoomMode::FitPage),
-                                    "Fit page (p)",
+                                    "Fit page (Alt+P)",
                                 )
                                 .clicked()
                             {
@@ -26440,7 +26539,7 @@ impl eframe::App for PdfViewerApp {
                                         if ui.button("Open Thumbnails (Ctrl+1)").clicked() {
                                             set_left_tab = Some(LeftTab::Thumbnails);
                                         }
-                                        if ui.button("Go to page (g)").clicked() {
+                                        if ui.button("Go to page (Alt+G)").clicked() {
                                             open_goto_sidebar = true;
                                         }
                                     });
@@ -26839,7 +26938,7 @@ impl eframe::App for PdfViewerApp {
                     ui.horizontal_centered(|ui| {
                         if ui
                             .button(&page_label)
-                            .on_hover_text("Go to page (g / Ctrl+G)")
+                            .on_hover_text("Go to page (Alt+G / Ctrl+G)")
                             .clicked()
                         {
                             open_goto = true;
@@ -27073,6 +27172,7 @@ impl eframe::App for PdfViewerApp {
                 self.focus_pane(!sp.focus_right);
             }
         } else if let Some(sp) = self.split {
+            let mut split_left_rect: Option<egui::Rect> = None;
             if !self.fullscreen {
                 // 50/50 default, divider clamps 25-75% of the
                 // canvas zone.
@@ -27100,8 +27200,9 @@ impl eframe::App for PdfViewerApp {
                     left_resp.response.rect.width(),
                     (total_w - left_resp.response.rect.width()).max(0.0),
                 );
+                split_left_rect = Some(left_resp.response.rect);
             }
-            egui::CentralPanel::default()
+            let right_resp = egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
                 .show(ui, |ui| {
                     let (idx, pane) = if self.fullscreen {
@@ -27115,6 +27216,9 @@ impl eframe::App for PdfViewerApp {
                     };
                     self.show_pane(ui, &ctx, idx, pane);
                 });
+            if let Some(lr) = split_left_rect {
+                self.paint_split_chrome(ui, sp, lr, right_resp.response.rect);
+            }
         } else {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
@@ -28780,11 +28884,11 @@ mod tests {
             "Ctrl+/",
             "Ctrl+Tab / Ctrl+Shift+Tab",
             "Ctrl+Shift+F",
-            "w / p",
-            "H",
-            "N",
+            "Alt+W / Alt+P",
+            "Alt+H",
+            "Alt+N",
             "/ or Ctrl+F",
-            "g or Ctrl+G",
+            "Alt+G or Ctrl+G",
             "Ctrl+\\ or F6",
             "F3 / Shift+F3, Enter",
             "F11",
