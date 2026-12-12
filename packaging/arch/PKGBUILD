@@ -14,7 +14,7 @@
 # pacman hooks refresh the desktop and icon caches.
 
 pkgname=rustypapers-bin
-pkgver=0.35.1
+pkgver=0.35.2
 pkgrel=1
 pkgdesc="Minimal tabbed PDF, Markdown and text viewer (Poppler + egui)"
 arch=('x86_64')
