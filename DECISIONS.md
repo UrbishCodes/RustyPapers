@@ -5610,3 +5610,24 @@ off-black grey as before.
   split resets the divider to exactly 50/50 (overwriting any
   persisted position; dragging it afterwards still works), so
   the same zoom is the same size in both panes.
+
+## ADR-105: Bookmarks panel restored, v0.35.1 (2026-12-12)
+- Bug report: pages could be bookmarked (scrub-bar ticks) but no
+  view listed them — ADR-093's "no sidebar list" left the marks
+  unreachable. Superseded: the rail ribbon now opens a Bookmarks
+  panel (rail order: Menu, Marks, Outline, Notes, Thumbnails;
+  Ctrl+4, which the shortcuts list always promised) listing the
+  active document's bookmarks sorted by page with label + page
+  (ranges show p. A–B), click-to-jump (nav history recorded),
+  inline rename, delete (undo toast), range End here / Clear
+  range (ADR-031), and the current page's bookmark highlighted.
+- The panel carries the clear "Bookmark this page (Ctrl+D)" /
+  "Remove bookmark from p. N" action; Ctrl+D itself is unchanged.
+  The ribbon stays filled while the current page is marked and
+  carries the bookmark count badge. Clicking the ribbon while the
+  panel is open collapses it, like the other rail views.
+- Per-document via the existing bookmarks.json store (no format
+  change); the panel follows the active tab, so split view shows
+  the focused pane's document. Markdown/text tabs get an
+  explanatory empty state (plus Open Outline for Markdown).
+  Session restore reopens the panel (SavedLeftTab::Bookmarks).

@@ -62,7 +62,9 @@ at once.
   dark surfaces, shape-coded scrub ticks, gear loading spinner.
 - **Annotations** — highlights (6 colours, Rust by default),
   underlines, notes,
-  bookmarks; selection popover, `H` highlight / `N` note /
+  bookmarks (Bookmarks panel, rail ribbon or Ctrl+4: click to
+  jump, rename/delete inline; Ctrl+D marks the current page);
+  selection popover, `H` highlight / `N` note /
   `Alt`+drag highlight; undo/redo; export notes to Markdown.
   Stored as sidecar JSON, never modifying the PDF; all state
   writes are atomic with a `.bak` fallback.

@@ -30,7 +30,7 @@ the pill and chrome modes are deleted.
   Edges and corners resize (6 px grips).
 - Title row (36 px, ADR-097): tabs, +. The 7 tool controls
   moved to the icon rail (ADR-092) so tab changes cannot push them
-  out of frame: Open / Find / Mark / Fit / Dark / Split / More
+  out of frame: Open / Find / Fit / Dark / Split / More
   (Rotate, Export notes, Document info, Shortcuts, Settings, Print,
   Figure pin, Figure pins). Dark and Split show on/off as an accent-wash
   chip (ADR-073). Tools are not toolbar buttons: Select is
@@ -92,9 +92,12 @@ the pill and chrome modes are deleted.
   reading position — viewport centre, or the cursor for
   Ctrl+wheel (ADR-055). Only prompts, toasts, and the selection
   popover float. At most 8 always-visible controls.
-- Bookmarks (ADR-093): no sidebar list. The rail's Mark item adds
-  the current page's bookmark and removes it on the next click
-  (filled ribbon + accent when marked). Ctrl+D does the same.
+- Bookmarks (ADR-105, supersedes ADR-093's no-list rule): the
+  rail's Marks item opens the Bookmarks panel — this document's
+  bookmarks sorted by page, click to jump, rename/delete inline,
+  current page highlighted, with a "Bookmark this page (Ctrl+D)"
+  action at the top. Filled ribbon + count badge on the rail;
+  Ctrl+D toggles the current page from anywhere.
 - Icon buttons (ADR-093): controls with an icon only (close, next,
   previous, options, pin delete) use the painted 26x24 icon button
   with a resting fill and hairline. Text buttons keep the same

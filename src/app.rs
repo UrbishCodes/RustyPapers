@@ -2132,13 +2132,15 @@ fn next_text_zoom_preset(current: ZoomMode) -> ZoomMode {
 const V16_ANCHOR_TOL_PT: f64 = 2.0;
 
 /// Left-rail tab for a Ctrl+digit key (ADR-020): 1 Thumbnails, 2
-/// Contents, 3 Notes — the same order as the rail's tab strip.
-/// Anything else is not a rail key.
+/// Contents, 3 Notes, 4 Bookmarks (ADR-105 restored the Bookmarks
+/// panel Ctrl+4 always promised in the shortcuts list). Anything
+/// else is not a rail key.
 fn rail_tab_for_digit(digit: u8) -> Option<LeftTab> {
     match digit {
         1 => Some(LeftTab::Thumbnails),
         2 => Some(LeftTab::Contents),
         3 => Some(LeftTab::Notes),
+        4 => Some(LeftTab::Bookmarks),
         _ => None,
     }
 }
@@ -2418,6 +2420,7 @@ fn left_tab_to_saved(tab: LeftTab) -> SavedLeftTab {
         LeftTab::Thumbnails => SavedLeftTab::Thumbnails,
         LeftTab::Contents => SavedLeftTab::Contents,
         LeftTab::Notes => SavedLeftTab::Notes,
+        LeftTab::Bookmarks => SavedLeftTab::Bookmarks,
     }
 }
 
@@ -2428,8 +2431,9 @@ fn saved_left_tab_to_left_tab(tab: SavedLeftTab) -> LeftTab {
         SavedLeftTab::Thumbnails => LeftTab::Thumbnails,
         SavedLeftTab::Contents => LeftTab::Contents,
         SavedLeftTab::Notes => LeftTab::Notes,
-        // The Bookmarks view was removed; old sessions open Pages.
-        SavedLeftTab::Bookmarks => LeftTab::Thumbnails,
+        // ADR-105: the Bookmarks panel is back, so a session that
+        // saved it (old or new) reopens it.
+        SavedLeftTab::Bookmarks => LeftTab::Bookmarks,
     }
 }
 
@@ -3879,17 +3883,19 @@ struct CommandPalette {
     selected: usize,
 }
 
-/// Which view the left panel shows (ADR-012): the thumbnail rail
-/// (with bookmarks above it, as before), the document outline, or
-/// the annotations summary (ADR-017: all highlights + notes in this
-/// document, sorted by page, click-to-jump). Per tab; Thumbnails is
-/// the default.
+/// Which view the left panel shows (ADR-012): the thumbnail rail,
+/// the document outline, the annotations summary (ADR-017: all
+/// highlights + notes in this document, sorted by page,
+/// click-to-jump), or the bookmarks list (ADR-105: this document's
+/// bookmarks, sorted by page, click-to-jump, rename/delete inline).
+/// Per tab; Thumbnails is the default.
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 enum LeftTab {
     #[default]
     Thumbnails,
     Contents,
     Notes,
+    Bookmarks,
 }
 
 /// Which side of a split view a pane is (ADR-018). The left pane is
@@ -11970,6 +11976,26 @@ impl RustyPapersApp {
                 if let Some(block) = jump {
                     self.push_nav_history();
                     self.tabs[self.active].pending_scroll_to_block = Some(block);
+                }
+                None
+            }
+            LeftTab::Bookmarks => {
+                // ADR-105: bookmarks attach to PDF pages; a text
+                // tab gets the explanation plus the outline route
+                // (headings are its jump list), never a blank panel.
+                ui.label(egui::RichText::new("Bookmarks are for PDF documents").strong());
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Bookmarks mark PDF pages (Ctrl+D). This document is a read-only preview; search still works.",
+                    )
+                    .color(ink2_color(dark)),
+                );
+                if kind == DocKind::Markdown && !headings.is_empty() {
+                    ui.add_space(8.0);
+                    if ui.button("Open Outline (Ctrl+2)").clicked() {
+                        return Some(LeftTab::Contents);
+                    }
                 }
                 None
             }
@@ -28882,6 +28908,7 @@ impl eframe::App for RustyPapersApp {
         if !self.fullscreen {
             let cur = self.tabs[self.active].left_tab;
             let notes_n = self.tabs[self.active].highlights.len();
+            let bookmarks_n = self.store.get(&self.tabs[self.active].path).len();
             let mut rail_click: Option<LeftTab> = None;
             let mut chevron = false;
             let mut rail_btn_rects: Vec<(LeftTab, egui::Rect)> = Vec::new();
@@ -29005,45 +29032,51 @@ impl eframe::App for RustyPapersApp {
                                 ui.add_space(4.0);
                                 ui.separator();
                                 toolbar_count += 1;
-                                // One toggle adds and removes the
-                                // current page's bookmark: filled
-                                // ribbon + accent when this page is marked.
-                                if rail_item(
-                                    ui,
-                                    if marked {
-                                        Glyph::BookmarkOn
-                                    } else {
-                                        Glyph::Bookmark
-                                    },
-                                    if marked { "Marked" } else { "Mark" },
-                                    marked,
-                                    dark,
-                                )
-                                .on_hover_text(if self.tabs[self.active].is_text() {
-                                    "Bookmarks are for PDF pages"
-                                } else if marked {
-                                    "Remove bookmark from this page (Ctrl+D)"
-                                } else {
-                                    "Bookmark this page (Ctrl+D)"
-                                })
-                                .clicked()
-                                {
-                                    action = ToolbarAction::ToggleBookmark;
-                                }
-                                for (glyph, label, tab, badge) in [
+                                // ADR-105: the bookmark ribbon opens
+                                // the Bookmarks panel (it used to be
+                                // a bare Mark toggle with no list —
+                                // his 2026-12-12 bug report). Filled
+                                // ribbon still signals "this page is
+                                // marked"; adding/removing lives in
+                                // the panel and on Ctrl+D.
+                                for (glyph, label, caption_base, tab, badge) in [
+                                    (
+                                        if marked {
+                                            Glyph::BookmarkOn
+                                        } else {
+                                            Glyph::Bookmark
+                                        },
+                                        "Bookmarks (Ctrl+4)",
+                                        "Marks",
+                                        LeftTab::Bookmarks,
+                                        bookmarks_n,
+                                    ),
                                     (
                                         Glyph::Outline,
                                         "Outline (Ctrl+2)",
+                                        "Outline",
                                         LeftTab::Contents,
                                         0usize,
                                     ),
-                                    (Glyph::Notes, "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
-                                    (Glyph::Pages, "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0),
+                                    (
+                                        Glyph::Notes,
+                                        "Notes (Ctrl+3)",
+                                        "Notes",
+                                        LeftTab::Notes,
+                                        notes_n,
+                                    ),
+                                    (
+                                        Glyph::Pages,
+                                        "Thumbnails (Ctrl+1)",
+                                        "Thumbnails",
+                                        LeftTab::Thumbnails,
+                                        0,
+                                    ),
                                 ] {
                                     let caption = if badge > 0 {
-                                        format!("{} {badge}", label.split(' ').next().unwrap_or(""))
+                                        format!("{caption_base} {badge}")
                                     } else {
-                                        label.split(' ').next().unwrap_or("").to_string()
+                                        caption_base.to_string()
                                     };
                                     let r = rail_item(
                                         ui,
@@ -29254,6 +29287,7 @@ impl eframe::App for RustyPapersApp {
                                 LeftTab::Thumbnails => "Thumbnails",
                                 LeftTab::Contents => "Outline",
                                 LeftTab::Notes => "Notes",
+                                LeftTab::Bookmarks => "Bookmarks",
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -29803,6 +29837,242 @@ impl eframe::App for RustyPapersApp {
                                                 }
                                                 if resp.changed() {
                                                     note_edit_action = Some((id, draft));
+                                                }
+                                                ui.separator();
+                                            }
+                                        });
+                                }
+                            }
+                            LeftTab::Bookmarks => {
+                                // Bookmarks panel (ADR-105): this
+                                // document's bookmarks, sorted by
+                                // page (the store sorts), click to
+                                // jump, rename/delete inline. The
+                                // active tab IS the focused pane's
+                                // document, so split view follows
+                                // pane focus for free.
+                                let dark = self.dark_mode;
+                                let tab_id = self.tabs[self.active].id;
+                                let cur_page = self.tabs[self.active].page;
+                                let bookmarks =
+                                    self.store.get(&self.tabs[self.active].path);
+                                // An edit whose bookmark vanished
+                                // (delete/undo) ends quietly.
+                                if let Some((tid, page)) = self.editing_bookmark {
+                                    if tid != tab_id
+                                        || !bookmarks.iter().any(|b| b.page == page)
+                                    {
+                                        self.editing_bookmark = None;
+                                        self.bookmark_edit_draft.clear();
+                                    }
+                                }
+                                let marked_here =
+                                    bookmarks.iter().any(|b| b.page == cur_page);
+                                ui.label(format!(
+                                    "{} bookmark{} in this document",
+                                    bookmarks.len(),
+                                    if bookmarks.len() == 1 { "" } else { "s" }
+                                ));
+                                ui.add_space(4.0);
+                                // The visible add/remove control
+                                // next to Ctrl+D (the rail ribbon
+                                // opens this panel now, ADR-105).
+                                if ui
+                                    .button(if marked_here {
+                                        format!(
+                                            "Remove bookmark from p. {} (Ctrl+D)",
+                                            cur_page + 1
+                                        )
+                                    } else {
+                                        format!(
+                                            "Bookmark this page — p. {} (Ctrl+D)",
+                                            cur_page + 1
+                                        )
+                                    })
+                                    .clicked()
+                                {
+                                    self.apply_toolbar_action(
+                                        &ctx,
+                                        ToolbarAction::ToggleBookmark,
+                                    );
+                                }
+                                ui.separator();
+                                if bookmarks.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("⚑")
+                                            .size(28.0)
+                                            .color(accent_color(dark)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("No bookmarks yet")
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        "Press Ctrl+D on any page — or the button above — to bookmark it. Bookmarks you add appear here and as ticks on the scrub bar.",
+                                    );
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            for b in &bookmarks {
+                                                let is_current = b.page == cur_page
+                                                    || (b.is_range()
+                                                        && b.end
+                                                            .map(|e| {
+                                                                (b.page..=e)
+                                                                    .contains(&cur_page)
+                                                            })
+                                                            .unwrap_or(false));
+                                                ui.horizontal(|ui| {
+                                                    // Current page's
+                                                    // bookmark: accent
+                                                    // dot + strong
+                                                    // accent label.
+                                                    ui.colored_label(
+                                                        if is_current {
+                                                            accent_color(dark)
+                                                        } else {
+                                                            ink2_color(dark)
+                                                                .gamma_multiply(0.35)
+                                                        },
+                                                        "●",
+                                                    );
+                                                    let mut label =
+                                                        egui::RichText::new(
+                                                            b.display_label(),
+                                                        )
+                                                        .color(if is_current {
+                                                            accent_text_color(dark)
+                                                        } else {
+                                                            ink_color(dark)
+                                                        });
+                                                    if is_current {
+                                                        label = label.strong();
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(label)
+                                                                .wrap()
+                                                                .frame(false),
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Jump to p. {}",
+                                                            b.page + 1
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        jump_to = Some(b.page);
+                                                    }
+                                                    if ui
+                                                        .small_button("×")
+                                                        .on_hover_text(
+                                                            "Delete this bookmark",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let page = b.page;
+                                                        self.mutate_bookmarks(
+                                                            &ctx,
+                                                            "Bookmark removed",
+                                                            true,
+                                                            |store, path| {
+                                                                store.remove(path, page)
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                                if self.editing_bookmark
+                                                    == Some((tab_id, b.page))
+                                                {
+                                                    // Inline rename
+                                                    // (ADR-031): every
+                                                    // change commits
+                                                    // through
+                                                    // rename_bookmark
+                                                    // (coalesced undo),
+                                                    // so a half-typed
+                                                    // label survives a
+                                                    // kill.
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self
+                                                                .bookmark_edit_draft,
+                                                        )
+                                                        .hint_text("Bookmark label")
+                                                        .id_source(format!(
+                                                            "bookmark-{}-{}",
+                                                            tab_id, b.page
+                                                        )),
+                                                    );
+                                                    if !resp.has_focus()
+                                                        && !resp.lost_focus()
+                                                    {
+                                                        resp.request_focus();
+                                                    }
+                                                    if resp.changed() {
+                                                        let draft = self
+                                                            .bookmark_edit_draft
+                                                            .clone();
+                                                        self.rename_bookmark(
+                                                            b.page, draft,
+                                                        );
+                                                    }
+                                                    if resp.lost_focus() {
+                                                        self.editing_bookmark = None;
+                                                        self.bookmark_edit_draft
+                                                            .clear();
+                                                    }
+                                                } else {
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_space(18.0);
+                                                        if ui
+                                                            .small_button("✎ Rename")
+                                                            .on_hover_text(
+                                                                "Rename this bookmark",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.editing_bookmark =
+                                                                Some((tab_id, b.page));
+                                                            self.bookmark_edit_draft =
+                                                                b.label.clone();
+                                                        }
+                                                        // Range end
+                                                        // (ADR-031):
+                                                        // extend to the
+                                                        // current page,
+                                                        // or clear it.
+                                                        if b.is_range() {
+                                                            if ui
+                                                                .small_button(
+                                                                    "Clear range",
+                                                                )
+                                                                .on_hover_text(
+                                                                    "Make this a single-page bookmark again",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.set_bookmark_end(
+                                                                    b.page, None,
+                                                                );
+                                                            }
+                                                        } else if cur_page > b.page
+                                                            && ui
+                                                                .small_button(
+                                                                    "End here",
+                                                                )
+                                                                .on_hover_text(format!(
+                                                                    "Extend this bookmark to p. {}",
+                                                                    cur_page + 1
+                                                                ))
+                                                                .clicked()
+                                                        {
+                                                            self.set_bookmark_end(
+                                                                b.page,
+                                                                Some(cur_page),
+                                                            );
+                                                        }
+                                                    });
                                                 }
                                                 ui.separator();
                                             }
@@ -32816,8 +33086,8 @@ mod tests {
         assert_eq!(rail_tab_for_digit(1), Some(LeftTab::Thumbnails));
         assert_eq!(rail_tab_for_digit(2), Some(LeftTab::Contents));
         assert_eq!(rail_tab_for_digit(3), Some(LeftTab::Notes));
+        assert_eq!(rail_tab_for_digit(4), Some(LeftTab::Bookmarks));
         assert_eq!(rail_tab_for_digit(0), None);
-        assert_eq!(rail_tab_for_digit(4), None);
         assert_eq!(rail_tab_for_digit(9), None);
     }
 
@@ -32839,7 +33109,12 @@ mod tests {
 
     #[test]
     fn left_tab_saved_round_trips() {
-        for tab in [LeftTab::Thumbnails, LeftTab::Contents, LeftTab::Notes] {
+        for tab in [
+            LeftTab::Thumbnails,
+            LeftTab::Contents,
+            LeftTab::Notes,
+            LeftTab::Bookmarks,
+        ] {
             assert_eq!(saved_left_tab_to_left_tab(left_tab_to_saved(tab)), tab);
         }
         // The serde default (an old file without the key) is
@@ -33318,11 +33593,12 @@ mod tests {
 
     #[test]
     fn qwen_bookmarks_rail_digit() {
-        assert_eq!(rail_tab_for_digit(4), None);
-        // An old session that saved the removed view opens Pages.
+        // ADR-105: Ctrl+4 opens the restored Bookmarks panel, and a
+        // session that saved it reopens it.
+        assert_eq!(rail_tab_for_digit(4), Some(LeftTab::Bookmarks));
         assert_eq!(
             saved_left_tab_to_left_tab(SavedLeftTab::Bookmarks),
-            LeftTab::Thumbnails
+            LeftTab::Bookmarks
         );
     }
 

@@ -520,4 +520,46 @@ mod tests {
         assert_eq!(list[1].label, "kept");
         assert_eq!(list[1].end, None);
     }
+
+    #[test]
+    fn list_model_sorts_deletes_renames_and_isolates_documents() {
+        // ADR-105 panel model: get() is page-sorted regardless of
+        // insertion order, delete/rename hit only the named start
+        // page, and one document's bookmarks never leak into
+        // another's list.
+        let dir =
+            std::env::temp_dir().join(format!("rustypapers-store-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bookmarks.json");
+        let a = Path::new("/tmp/list-test-a.pdf");
+        let b = Path::new("/tmp/list-test-b.pdf");
+        let mut store = BookmarkStore::load_at(path.clone());
+        store.add(a, 9, "later".to_string()).unwrap();
+        store.add(a, 2, "earlier".to_string()).unwrap();
+        store.add(a, 5, "middle".to_string()).unwrap();
+        store.add(b, 2, "other doc".to_string()).unwrap();
+        let pages: Vec<usize> = store.get(a).iter().map(|x| x.page).collect();
+        assert_eq!(pages, vec![2, 5, 9], "sorted by page");
+        assert_eq!(store.get(b).len(), 1, "per-document isolation");
+        assert_eq!(store.get(b)[0].label, "other doc");
+        // Rename touches only its bookmark; empty label is a no-op.
+        store.rename(a, 5, "renamed".to_string()).unwrap();
+        store.rename(a, 5, "   ".to_string()).unwrap();
+        let list = store.get(a);
+        assert_eq!(list[1].label, "renamed");
+        assert_eq!(list[0].label, "earlier");
+        // Delete by start page; the other document is untouched,
+        // and the change persists across a reload.
+        store.remove(a, 2).unwrap();
+        assert_eq!(
+            store.get(a).iter().map(|x| x.page).collect::<Vec<_>>(),
+            vec![5, 9]
+        );
+        assert_eq!(store.get(b).len(), 1);
+        let reloaded = BookmarkStore::load_at(path);
+        assert_eq!(reloaded.get(a), store.get(a));
+        assert_eq!(reloaded.get(b), store.get(b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
