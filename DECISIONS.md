@@ -5182,3 +5182,33 @@ off-black grey as before.
   needs tesseract. Nothing added to Cargo.toml. Verified end-to-end
   under Xvfb on a scanned test page: banner -> OCR -> `scan.ocr.pdf`
   opened.
+
+## ADR-084: Glossary-expanded search (2026-12-12)
+- Find expands a term to its common variants both ways, from a small
+  built-in `GLOSSARY` (abbreviation <-> expansion pairs, e.g.
+  "PDF" <-> "portable document format"). `glossary_variants` returns
+  every form to match; matches from any variant count as hits.
+  Unit-tested in both directions (`glossary_expands_both_ways_adr084`).
+- The glossary is static and English-only. No network, no
+  dictionary file.
+
+## ADR-085: Print via the OS print dialog (2026-12-12)
+- Ctrl+P and the menu item "Print… (Ctrl+P)" open the system print
+  dialog for the current document, not an in-app print pipeline.
+  Tries `evince --print-dialog`, then `okular --print`. If neither
+  exists, a toast says "No print dialog found: install evince or
+  okular".
+- Why: no new dependency, and the OS dialog handles printers, paper
+  and CUPS. Trade-off: the viewer does not print by itself, and
+  Linux desktops without evince or okular get only the toast.
+
+## ADR-086: Figure pins, storage layer (2026-12-12)
+- Groundwork for figure pins (study feature f). `src/pins.rs` stores
+  a pinned figure as a PNG under `<data_dir>/pins/` with an
+  `index.json` list (`PinRecord`: id, source file name, page, size,
+  PNG name). Writes use a temp file and rename.
+- PNG I/O goes through cairo (`write_png`/`read_png`), already a
+  dependency. Crop is a pure RGBA helper, clamped to the source.
+- NOT yet wired into the UI: no crop overlay, no menu item, no
+  "Figure pins" window. Those are the next step. Missing or corrupt
+  index reads as an empty list, never an error at startup.

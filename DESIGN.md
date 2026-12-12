@@ -151,3 +151,18 @@ the pill and chrome modes are deleted.
 Pages carry a 1px edge + soft shadow (dark edge `#4d5058`, light
 `#c9c4b6`) so they separate from the canvas. Dark thumbnail
 placeholder `#2e2e31`; dark viewport wash alpha 36.
+
+
+## Recent additions (ADR-077..086)
+- Thumbnails stay on light paper in dark mode (ADR-077). Light
+  ink-2 is darker (#444844) for contrast (ADR-078).
+- Ink gamma 0.75 for dark text rendering (ADR-079).
+- Scrub track ticks: bookmarks (pine), highlights (#ffd75e), hits
+  (#ff9f1c) (ADR-080). Hovering a thumbnail shows a 320 pt preview
+  (ADR-081).
+- High-contrast theme: third option, dark-based, pure white ink
+  and no pure black surfaces (ADR-082).
+- One-click OCR on the scanned-page banner, via ocrmypdf (ADR-083).
+- Find expands glossary abbreviations both ways (ADR-084).
+- Ctrl+P opens the OS print dialog (evince or okular) (ADR-085).
+- Figure pins: storage layer only; UI pending (ADR-086).
