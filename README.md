@@ -115,35 +115,35 @@ RustyPapers as default in your system settings if you want it.
 **AppImage** (any distro, Poppler bundled):
 
 ```sh
-chmod +x RustyPapers-0.35.1-x86_64.AppImage
-./RustyPapers-0.35.1-x86_64.AppImage [file.pdf ...]
+chmod +x RustyPapers-0.35.2-x86_64.AppImage
+./RustyPapers-0.35.2-x86_64.AppImage [file.pdf ...]
 ```
 
 **Debian / Ubuntu** (`.deb`):
 
 ```sh
-sudo apt install ./rustypapers_0.35.1_amd64.deb
+sudo apt install ./rustypapers_0.35.2_amd64.deb
 ```
 
 **Arch / CachyOS** (`.pkg.tar.zst`, or build from
 `packaging/arch/PKGBUILD`):
 
 ```sh
-sudo pacman -U rustypapers-bin-0.35.1-1-x86_64.pkg.tar.zst
+sudo pacman -U rustypapers-bin-0.35.2-1-x86_64.pkg.tar.zst
 ```
 
 **Fedora / RHEL** (`.rpm`):
 
 ```sh
-sudo dnf install ./rustypapers-0.35.1-1.x86_64.rpm
+sudo dnf install ./rustypapers-0.35.2-1.x86_64.rpm
 ```
 
 **Tarball** (per-user install, no sudo — binary, app-grid entry
 and icons into `~/.local`):
 
 ```sh
-tar -xzf rustypapers-0.35.1-x86_64.tar.gz
-cd rustypapers-0.35.1-x86_64 && ./install.sh
+tar -xzf rustypapers-0.35.2-x86_64.tar.gz
+cd rustypapers-0.35.2-x86_64 && ./install.sh
 ```
 
 The `.deb`, Arch, RPM and tarball builds use your system's
