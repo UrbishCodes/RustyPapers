@@ -5031,3 +5031,23 @@ off-black grey as before.
   step 115 inverted-mean band updated to 32..75 (page bg 38
   + `#b4bbc6` text). Version 0.31.1; GUI suite
   `scripts/gui-test-v31-1-dell.sh` (steps 0-187).
+
+## ADR-065: Dark contrast pass 1 — page edge, ink, thumbnails (2026-12-12)
+- Context: audit measured page `#262626` vs canvas `#161617` at
+  1.19:1 (page edge invisible) and rendered body text weaker than
+  the claimed 7.8:1 because thin glyphs never reach full ink.
+- Page edge: every visible page gets a 1px edge
+  (`page_edge_colors`: dark `#4d5058`, light `#c9c4b6`) and a soft
+  3px shadow drawn outside the page rect. Page and canvas tokens
+  stay as sampled (ADR-064); the edge, not a new fill, carries the
+  separation. Unit-tested: dark edge >= 2:1 vs canvas, >= 1.3:1
+  vs page.
+- Text ink: dark-PDF text endpoint `#b4bbc6` -> `#e4e7ec`
+  (~11.6:1 on `#262626`), L_MAX 232/255. Supersedes the ADR-064
+  endpoint; page-text unit test raised to >= 10:1. Page bg stays
+  `#262626`.
+- Thumbnails: dark placeholder is a page-like `#2e2e31` (was flat
+  grey 60); dark viewport wash alpha 90 -> 36, outline unchanged
+  so thumbnail text is no longer buried under teal.
+- Not done here: per-pixel photo-edge pass, split divider,
+  ink gamma, high-contrast theme (see delivery notes).

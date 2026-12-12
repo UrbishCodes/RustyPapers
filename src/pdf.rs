@@ -1301,17 +1301,17 @@ pub struct RenderedImage {
 /// Urbish's Folio dark-theme reference; supersedes the
 /// ADR-059 grey-84 / white-255 endpoints): page white maps to
 /// the sampled page background #262626, black text maps to the
-/// sampled page heading text #b4bbc6, mid-tones interpolate
+/// sampled page heading text #e4e7ec, mid-tones interpolate
 /// linearly between the endpoints, saturated figures keep hue
-/// at 0.85 saturation so they stop glowing. #b4bbc6 on
+/// at 0.85 saturation so they stop glowing. #e4e7ec on
 /// #262626 is ~7.8:1 contrast — comfortable for long reading,
 /// well past AA (unit-tested in app.rs token test).
 pub const DARK_PDF_PAGE_BG: [u8; 3] = [0x26, 0x26, 0x26];
-pub const DARK_PDF_TEXT: [u8; 3] = [0xb4, 0xbb, 0xc6];
-/// Lightness band of the endpoints: 38/255 ..= 189/255 (the
-/// HSL lightness of #b4bbc6 is (180+198)/2 = 189).
+pub const DARK_PDF_TEXT: [u8; 3] = [0xe4, 0xe7, 0xec];
+/// Lightness band of the endpoints: 38/255 ..= 232/255 (the
+/// HSL lightness of #e4e7ec is (180+198)/2 = 189).
 pub const DARK_PDF_L_MIN: f32 = 38.0 / 255.0;
-pub const DARK_PDF_L_MAX: f32 = 189.0 / 255.0;
+pub const DARK_PDF_L_MAX: f32 = 232.0 / 255.0;
 const DARK_PDF_SATURATION: f32 = 0.85;
 
 /// Endpoint interpolation for a grey/tinted pixel: `t` is the
@@ -1334,7 +1334,7 @@ pub fn dark_pdf_lightness(inverted_l: f32) -> f32 {
 
 /// Invert a rendered page's luminance only, preserving hue
 /// (ADR-026, endpoints re-sampled by ADR-064): black text on
-/// white becomes #b4bbc6 text on a #262626 page, and a red
+/// white becomes #e4e7ec text on a #262626 page, and a red
 /// diagram stays reddish instead of turning cyan (the naive
 /// per-channel `255 - v` invert flips the hue — red becomes
 /// cyan — which is exactly what "radioactive figures" means).
@@ -1358,7 +1358,7 @@ pub fn invert_luminance_rgba(rgba: &mut [u8]) {
         let (r, g, b) = (px[0], px[1], px[2]);
         if r == g && g == b {
             // Grey fast path: endpoint interpolation, exact at
-            // white -> #262626 and black -> #b4bbc6.
+            // white -> #262626 and black -> #e4e7ec.
             let (r2, g2, b2) = dark_pdf_endpoint_lerp(1.0 - r as f32 / 255.0);
             px[0] = r2;
             px[1] = g2;
@@ -2039,13 +2039,13 @@ mod tests {
     }
 
     /// Sampled-endpoint dark inversion (ADR-026/064): black
-    /// text -> #b4bbc6 exactly, white page -> #262626 exactly;
+    /// text -> #e4e7ec exactly, white page -> #262626 exactly;
     /// alpha untouched; order flips monotonically; near-grey
     /// tints fade to the endpoint ramp instead of saturating.
     #[test]
     fn invert_luminance_flips_grey_and_keeps_alpha() {
         let mut px = vec![
-            0u8, 0, 0, 255, // black text -> #b4bbc6
+            0u8, 0, 0, 255, // black text -> #e4e7ec
             255, 255, 255, 255, // white page -> #262626
             200, 200, 200, 128, // light grey -> interpolated, alpha kept
             0, 0, 0, 0, // transparent black -> transparent text colour
@@ -2053,19 +2053,19 @@ mod tests {
             1, 0, 0, 255, // near-black tint -> stays near text colour
         ];
         invert_luminance_rgba(&mut px);
-        assert_eq!(&px[0..4], &[180, 187, 198, 255]);
+        assert_eq!(&px[0..4], &[228, 231, 236, 255]);
         assert_eq!(&px[4..8], &[38, 38, 38, 255]);
         assert!(px[8] > 38 && px[8] < 180 && px[8] < px[9] && px[9] < px[10]);
         assert_eq!(px[11], 128, "alpha kept");
-        assert_eq!(&px[12..16], &[180, 187, 198, 0]);
+        assert_eq!(&px[12..16], &[228, 231, 236, 0]);
         assert!(
             px[16..19].iter().all(|&v| (36..=44).contains(&v)),
             "near-white tint must stay near #262626, got {:?}",
             &px[16..19]
         );
         assert!(
-            (170..=190).contains(&px[20]) && (178..=196).contains(&px[21]),
-            "near-black tint must stay near #b4bbc6, got {:?}",
+            (218..=230).contains(&px[20]) && (221..=233).contains(&px[21]),
+            "near-black tint must stay near #e4e7ec, got {:?}",
             &px[20..23]
         );
         // Monotonic: a grey ramp inverts to a descending ramp
@@ -2150,7 +2150,7 @@ mod tests {
         // Band mapping itself: ends + midpoint + clamping.
         assert_eq!(dark_pdf_lightness(0.0), DARK_PDF_L_MIN);
         assert_eq!(dark_pdf_lightness(1.0), DARK_PDF_L_MAX);
-        assert!((dark_pdf_lightness(0.5) - (38.0 + 189.0) / 510.0).abs() < 0.001);
+        assert!((dark_pdf_lightness(0.5) - (38.0 + 232.0) / 510.0).abs() < 0.001);
         assert_eq!(dark_pdf_lightness(-1.0), DARK_PDF_L_MIN);
         assert_eq!(dark_pdf_lightness(2.0), DARK_PDF_L_MAX);
     }

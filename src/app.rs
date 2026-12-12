@@ -28,7 +28,7 @@ const PINE_LIGHT: Color32 = Color32::from_rgb(0x5f, 0xb8, 0xa6);
 // #1c1c1c, chrome/toolbar + sidebar #1d1d1d, page/card
 // #262626, floating pill/raised #272729, toolbar control
 // #2a2a2a, borders #343436/#34383e, chrome text #ecebe8,
-// chrome muted #a6a39d, page heading text #b4bbc6, page muted
+// chrome muted #a6a39d, page heading text #e4e7ec, page muted
 // #808a9a. Derived only where the sample has no value: dark
 // hover = control +6/channel (#303030), pressed = +12
 // (#363636). Light theme unchanged. Pine stays the one accent
@@ -250,6 +250,23 @@ fn accent_color(dark: bool) -> Color32 {
         PINE_LIGHT
     } else {
         PINE
+    }
+}
+
+/// Page edge colours (ADR-065): (soft shadow, 1px edge). Dark mode
+/// needs a clearly lighter edge since page #262626 vs canvas
+/// #161617 is only 1.19:1.
+fn page_edge_colors(dark: bool) -> (Color32, Color32) {
+    if dark {
+        (
+            Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+            Color32::from_rgb(0x4d, 0x50, 0x58),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(0, 0, 0, 22),
+            Color32::from_rgb(0xc9, 0xc4, 0xb6),
+        )
     }
 }
 
@@ -1377,7 +1394,7 @@ fn thumb_current_border_stroke(dark: bool) -> Stroke {
 fn viewport_overlay_colors(dark: bool) -> (Color32, Stroke) {
     if dark {
         (
-            Color32::from_rgba_unmultiplied(0x5f, 0xb8, 0xa6, 90),
+            Color32::from_rgba_unmultiplied(0x5f, 0xb8, 0xa6, 36),
             Stroke::new(1.0, PINE_LIGHT),
         )
     } else {
@@ -1392,7 +1409,7 @@ fn viewport_overlay_colors(dark: bool) -> (Color32, Stroke) {
 /// light grey in light mode, dark grey in dark mode.
 fn thumb_placeholder_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_gray(60)
+        Color32::from_rgb(0x2e, 0x2e, 0x31)
     } else {
         Color32::from_gray(210)
     }
@@ -9848,6 +9865,18 @@ impl PdfViewerApp {
                         tab.scroll_anim = 30;
                         consumed_scroll = true;
                     }
+                    if vis.intersects(rect.expand(4.0)) {
+                        // ADR-065: page edge. Soft shadow + 1px edge
+                        // outside the page so it separates from the
+                        // canvas (dark page/canvas is only 1.19:1).
+                        let (shadow, edge) = page_edge_colors(tab.dark);
+                        ui.painter().rect_filled(
+                            draw_rect.expand(3.0).translate(egui::vec2(0.0, 1.0)),
+                            3.0,
+                            shadow,
+                        );
+                        ui.painter().rect_filled(draw_rect.expand(1.0), 0.0, edge);
+                    }
                     if !vis.intersects(rect) {
                         // Page slab so the scroll range still reads
                         // as pages while scrolling fast — white in
@@ -17832,7 +17861,7 @@ impl eframe::App for PdfViewerApp {
                             eprintln!("[selftest] step115 FAIL: light page mean {light_mean:.1} < 180 (page is not light?)");
                         }
                         // ADR-064 sampled page: background is
-                        // #262626 (38) with #b4bbc6 text, so the
+                        // #262626 (38) with #e4e7ec text, so the
                         // inverted mean sits just above 38 —
                         // clearly darker than the light page.
                         if !(32.0..=75.0).contains(&dark_mean) {
@@ -23605,7 +23634,7 @@ impl eframe::App for PdfViewerApp {
                     // page background is white; dark page
                     // background (the modal pixel) is #262626
                     // (38) and black text lands exactly on
-                    // #b4bbc6 (180,187,198) — counted, since a
+                    // #e4e7ec (228,231,236) — counted, since a
                     // coloured figure pixel may exceed it.
                     let (light_bg, dark_bg, dark_text, dark_text_px) = {
                         let tab = &self.tabs[self.active];
@@ -23629,9 +23658,9 @@ impl eframe::App for PdfViewerApp {
                                     .as_chunks::<4>()
                                     .0
                                     .iter()
-                                    .filter(|p| p[0] == 180 && p[1] == 187 && p[2] == 198)
+                                    .filter(|p| p[0] == 228 && p[1] == 231 && p[2] == 236)
                                     .count();
-                                let dark_text = if dark_text_px > 0 { 198 } else { 0 };
+                                let dark_text = if dark_text_px > 0 { 236 } else { 0 };
                                 (light_bg, mode(&dark_img), dark_text, dark_text_px)
                             }
                             None => (0, 0, 0, 0),
@@ -23658,10 +23687,10 @@ impl eframe::App for PdfViewerApp {
                     if !self.dark_mode
                         || tiers != want_tiers
                         || px[0..3] != [38, 38, 38]
-                        || px[4..7] != [180, 187, 198]
+                        || px[4..7] != [228, 231, 236]
                         || light_bg < 250
                         || dark_bg != 38
-                        || dark_text != 198
+                        || dark_text != 236
                         || dark_text_px < 100
                     {
                         eprintln!(
@@ -28384,14 +28413,14 @@ mod tests {
             assert!(ratio(ink_color(true), tier) >= 4.5, "ink AA on {tier:?}");
             assert!(ratio(ink2_color(true), tier) >= 4.5, "ink2 AA on {tier:?}");
         }
-        // Page slab = sampled page #262626; page text #b4bbc6
+        // Page slab = sampled page #262626; page text #e4e7ec
         // on it is ~7.8:1 (AA, near AAA) — pinned, no nudge.
         let slab = page_slab_color(true);
         assert_eq!(slab, Color32::from_rgb(0x26, 0x26, 0x26));
-        let page_text = Color32::from_rgb(0xb4, 0xbb, 0xc6);
+        let page_text = Color32::from_rgb(0xe4, 0xe7, 0xec);
         assert!(
-            ratio(page_text, slab) >= 7.0,
-            "page text contrast {:.2} below 7:1",
+            ratio(page_text, slab) >= 10.0,
+            "page text contrast {:.2} below 10:1",
             ratio(page_text, slab)
         );
         assert!(
@@ -29635,5 +29664,23 @@ mod tests {
         assert_eq!(parse_goto_page("1", 10), Some(0));
         assert_eq!(parse_goto_page(" 99 ", 10), Some(9));
         assert_eq!(parse_goto_page("", 10), None);
+    }
+
+    #[test]
+    fn page_edge_separates_page_from_canvas_adr065() {
+        let ratio = |a: Color32, b: Color32| {
+            let l = |c: Color32| {
+                let f = |v: u8| {
+                    let v = v as f64 / 255.0;
+                    if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                };
+                0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+            };
+            let (x, y) = (l(a), l(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        };
+        let (_, edge) = page_edge_colors(true);
+        assert!(ratio(edge, canvas_color(true)) >= 2.0, "dark edge vs canvas");
+        assert!(ratio(edge, page_slab_color(true)) >= 1.3, "dark edge vs page");
     }
 }

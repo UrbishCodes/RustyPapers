@@ -94,12 +94,12 @@ the pill and chrome modes are deleted.
   | Floating pill / raised | `#272729`, border `#343436` | container-high; hairline `#343436` |
   | Toolbar control | `#2a2a2a` | control; derived hover `#303030` (+6), pressed `#363636` (+12) |
   | PDF page / card | `#262626`, card border `#34383e` | page slab + dark-PDF white endpoint |
-  | Page heading text | `#b4bbc6` | dark-PDF black endpoint (~7.8:1 on page, AA+) |
+  | Page heading text | `#e4e7ec` | dark-PDF black endpoint (~11.6:1 on page, ADR-065) |
   | Page body/muted text | `#808a9a` | reference only (mid-tones interpolate to it) |
   | Chrome primary text | `#ecebe8` | ink |
   | Chrome muted text | `#a6a39d` | ink-2 |
 
-  Dark PDF: page white -> `#262626`, black text -> `#b4bbc6`,
+  Dark PDF: page white -> `#262626`, black text -> `#e4e7ec` (ADR-065),
   mid-tones interpolated between the endpoints, saturation
   x0.85 for figures with a chroma fade so near-grey tints land
   on the endpoint ramp. Supersedes ADR-059's grey-84/white.
@@ -128,3 +128,8 @@ the pill and chrome modes are deleted.
 - No gradients, no purple/blue identity colour, no italic-serif
   display type, no emoji icons, no pulsing dots, no card-grid
   dashboard, no placeholder copy, no second toolbar.
+
+## Page edge (ADR-065)
+Pages carry a 1px edge + soft shadow (dark edge `#4d5058`, light
+`#c9c4b6`) so they separate from the canvas. Dark thumbnail
+placeholder `#2e2e31`; dark viewport wash alpha 36.
