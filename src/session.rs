@@ -12,7 +12,11 @@
 //!   ],
 //!   "active": 0,
 //!   "recent": ["/home/urbish/.../book.pdf", "..."],
-//!   "rail_width": 260.0
+//!   "rail_width": 260.0,
+//!   "zoom_memory": [
+//!     { "path": "/home/urbish/.../notes.pdf",
+//!       "single": { "Fixed": 200.0 }, "split": { "Fixed": 90.0 } }
+//!   ]
 //! }
 //! ```
 //!
@@ -26,7 +30,13 @@
 //! every field has a serde default, so a file written before any of
 //! them existed still restores with the pre-v13 behaviour (page top,
 //! Thumbnails, sections expanded, outline collapsed, no find, no
-//! selection, 170.0 rail width).
+//! selection, 170.0 rail width). Since ADR-106 the file also
+//! carries `zoom_memory`: the zoom the user last chose for each
+//! PDF in single view and in split view, remembered separately
+//! per document (most-recent-first, capped). A session written
+//! before ADR-106 has no `zoom_memory`; its per-tab `zoom`
+//! migrates as that document's single-view value on first
+//! restore, and split view starts from the 110% default.
 //!
 //! Failure handling (never crash, never block launch):
 //! - missing or corrupt file → empty session (empty state);
@@ -90,17 +100,161 @@ pub enum SavedZoom {
 
 impl SavedZoom {
     /// A stored zoom is only usable if it is a sane fixed percentage;
-    /// anything else (NaN, infinite, outside the 25–400% ladder,
-    /// ADR-024) restores as FitWidth instead of a broken zoom.
+    /// anything else (NaN, infinite, outside the 25–800% ladder —
+    /// the zoom ladder's and custom entry's ends, ADR-106 widened
+    /// this from 400% so a chosen 600% survives a restart instead
+    /// of silently becoming FitWidth) restores as FitWidth instead
+    /// of a broken zoom.
     pub fn sanitised(self) -> SavedZoom {
         match self {
             SavedZoom::FitWidth | SavedZoom::FitPage => self,
-            SavedZoom::Fixed(p) if p.is_finite() && (25.0..=400.0).contains(&p) => {
+            SavedZoom::Fixed(p) if p.is_finite() && (25.0..=800.0).contains(&p) => {
                 SavedZoom::Fixed(p)
             }
             SavedZoom::Fixed(_) => SavedZoom::FitWidth,
         }
     }
+}
+
+/// The zoom the user last chose for one PDF, remembered
+/// separately for single view and split view (ADR-106).
+/// `None` = the user has not set a zoom in that mode for this
+/// document, so the mode default applies (150% single, 110%
+/// split — the defaults live in `app`, this module only stores).
+/// FitWidth / FitPage are remembered as their KIND, never as the
+/// resolved percentage: a fit percent depends on the pane width
+/// it was resolved in, so replaying the number in the other mode
+/// (or a resized window) would land at the wrong size, while the
+/// kind re-resolves correctly every frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SavedZoomMemory {
+    pub single: Option<SavedZoom>,
+    pub split: Option<SavedZoom>,
+}
+
+impl SavedZoomMemory {
+    /// The remembered zoom for a mode (`split` = split view).
+    pub fn get(&self, split: bool) -> Option<SavedZoom> {
+        if split {
+            self.split
+        } else {
+            self.single
+        }
+    }
+
+    /// Record a user-chosen zoom for one mode; the other mode's
+    /// memory is untouched.
+    pub fn set(&mut self, split: bool, zoom: SavedZoom) {
+        if split {
+            self.split = Some(zoom.sanitised());
+        } else {
+            self.single = Some(zoom.sanitised());
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.single.is_none() && self.split.is_none()
+    }
+
+    fn sanitised(self) -> SavedZoomMemory {
+        SavedZoomMemory {
+            single: self.single.map(|z| z.sanitised()),
+            split: self.split.map(|z| z.sanitised()),
+        }
+    }
+}
+
+/// One document's zoom memory, as stored in `zoom_memory`.
+/// `path` is the same stored identity a tab carries
+/// (`pathkey::identity` of the canonical path), so a document's
+/// memory is found however it was reopened — session restore,
+/// recents, dialog, drag-drop, closed-tab reopen.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedZoomMemoryEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single: Option<SavedZoom>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SavedZoom>,
+}
+
+impl SavedZoomMemoryEntry {
+    pub fn memory(&self) -> SavedZoomMemory {
+        SavedZoomMemory {
+            single: self.single,
+            split: self.split,
+        }
+        .sanitised()
+    }
+}
+
+/// Maximum documents whose zoom is remembered (most-recently
+/// zoomed first, like the recent-files list). Bounded so the
+/// session file cannot grow without limit over years of PDFs;
+/// 100 documents is far past one study season's working set.
+pub const MAX_ZOOM_MEMORY: usize = 100;
+
+/// The remembered zoom for `path`, or empty (both modes unset)
+/// when the document has none.
+pub fn zoom_memory_get(entries: &[SavedZoomMemoryEntry], path: &str) -> SavedZoomMemory {
+    entries
+        .iter()
+        .find(|e| e.path == path)
+        .map(|e| e.memory())
+        .unwrap_or_default()
+}
+
+/// Record a user-chosen zoom for `path` in one mode: the entry
+/// moves to the front (most-recently zoomed first) and the list
+/// is capped at `MAX_ZOOM_MEMORY`, oldest falling off the end.
+pub fn zoom_memory_set(
+    entries: &mut Vec<SavedZoomMemoryEntry>,
+    path: &str,
+    split: bool,
+    zoom: SavedZoom,
+) {
+    if path.is_empty() {
+        return;
+    }
+    let mut memory = zoom_memory_get(entries, path);
+    memory.set(split, zoom);
+    entries.retain(|e| e.path != path);
+    entries.insert(
+        0,
+        SavedZoomMemoryEntry {
+            path: path.to_string(),
+            single: memory.single,
+            split: memory.split,
+        },
+    );
+    entries.truncate(MAX_ZOOM_MEMORY);
+}
+
+/// Clean a loaded `zoom_memory` list: drop empty paths and
+/// entries with no zoom in either mode, dedupe by path (first —
+/// most recent — wins), sanitise every zoom, cap the length.
+/// A hand-edited or future file can therefore never resurrect a
+/// broken zoom or an unbounded list.
+pub fn clean_zoom_memory(entries: Vec<SavedZoomMemoryEntry>) -> Vec<SavedZoomMemoryEntry> {
+    let mut out: Vec<SavedZoomMemoryEntry> = Vec::new();
+    for entry in entries {
+        if entry.path.is_empty() || out.iter().any(|e| e.path == entry.path) {
+            continue;
+        }
+        let memory = entry.memory();
+        if memory.is_empty() {
+            continue;
+        }
+        out.push(SavedZoomMemoryEntry {
+            path: entry.path,
+            single: memory.single,
+            split: memory.split,
+        });
+        if out.len() >= MAX_ZOOM_MEMORY {
+            break;
+        }
+    }
+    out
 }
 
 /// Which left-rail view a tab shows (ADR-021): Thumbnails, Contents or
@@ -221,6 +375,15 @@ pub struct SavedTab {
     /// The tab's text selection, if any (ADR-021).
     #[serde(default)]
     pub selection: Option<SavedSelection>,
+    /// A fresh open (dialog / recents / CLI / drag-drop), not a
+    /// restored tab (ADR-106): its `zoom` field is the struct
+    /// default, NOT a user choice, so restore must apply the
+    /// document's remembered zoom (or the mode default) instead
+    /// of treating the default as a saved zoom. Never persisted
+    /// — a tab read back from the session file is by definition
+    /// a restored tab.
+    #[serde(skip)]
+    pub fresh_open: bool,
 }
 
 impl Default for SavedTab {
@@ -237,6 +400,7 @@ impl Default for SavedTab {
             outline_expanded: Vec::new(),
             find: None,
             selection: None,
+            fresh_open: false,
         }
     }
 }
@@ -318,6 +482,14 @@ pub struct Session {
     /// Rusty peeks from a strip while idle. Old files default on.
     #[serde(default = "default_true")]
     pub mascot_peek: bool,
+    /// Per-document zoom memory (ADR-106): the zoom last chosen
+    /// for each PDF in single and in split view,
+    /// most-recently-zoomed first. Old files have no key and
+    /// restore empty; their per-tab zoom migrates on restore
+    /// (see the module docs). Skipped when empty so a session
+    /// that never zoomed stays byte-identical to the old format.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zoom_memory: Vec<SavedZoomMemoryEntry>,
 }
 
 impl Default for Session {
@@ -339,6 +511,7 @@ impl Default for Session {
             mascot_placement: SavedMascotPlacement::Bottom,
             mascot_bottom_migrated: true,
             mascot_peek: true,
+            zoom_memory: Vec::new(),
         }
     }
 }
@@ -387,6 +560,9 @@ impl SessionStore {
             session.mascot_placement = SavedMascotPlacement::Bottom;
             session.mascot_bottom_migrated = true;
         }
+        // Zoom memory (ADR-106): a hand-edited file must not
+        // resurrect a broken zoom or an unbounded list.
+        session.zoom_memory = clean_zoom_memory(session.zoom_memory);
         SessionStore {
             path,
             session,
@@ -471,6 +647,23 @@ impl SessionStore {
     /// Current saved tabs + active index, for the app's snapshot diff.
     pub fn saved_tabs(&self) -> (&[SavedTab], usize) {
         (&self.session.tabs, self.session.active)
+    }
+
+    /// Per-document zoom memory as loaded (ADR-106), cleaned.
+    /// The app owns the live list from here and hands it back
+    /// through `replace_zoom_memory` before each snapshot save,
+    /// so zoom changes ride the same debounced session write as
+    /// every other tab change instead of fsyncing per Ctrl+wheel
+    /// step.
+    pub fn zoom_memory(&self) -> Vec<SavedZoomMemoryEntry> {
+        self.session.zoom_memory.clone()
+    }
+
+    /// Replace the stored zoom memory without saving yet; the
+    /// caller's snapshot (or the next debounced save) persists
+    /// it. Cleaned on the way in, like the load path.
+    pub fn replace_zoom_memory(&mut self, entries: Vec<SavedZoomMemoryEntry>) {
+        self.session.zoom_memory = clean_zoom_memory(entries);
     }
 
     /// Left-rail width to lay the panel out at (ADR-021): the saved
@@ -707,6 +900,7 @@ mod tests {
                         start: 12,
                         end: 20,
                     }),
+                    fresh_open: false,
                 },
                 SavedTab {
                     path: "/tmp/b.pdf".to_string(),
@@ -731,6 +925,11 @@ mod tests {
             mascot_placement: SavedMascotPlacement::Free { x: 120.0, y: 240.0 },
             mascot_bottom_migrated: true,
             mascot_peek: false,
+            zoom_memory: vec![SavedZoomMemoryEntry {
+                path: "/tmp/a.pdf".to_string(),
+                single: Some(SavedZoom::Fixed(200.0)),
+                split: Some(SavedZoom::Fixed(90.0)),
+            }],
         }
     }
 
@@ -872,8 +1071,12 @@ mod tests {
         assert_eq!(SavedZoom::Fixed(25.0).sanitised(), SavedZoom::Fixed(25.0));
         assert_eq!(SavedZoom::Fixed(50.0).sanitised(), SavedZoom::Fixed(50.0));
         assert_eq!(SavedZoom::Fixed(400.0).sanitised(), SavedZoom::Fixed(400.0));
+        // ADR-106: the ladder/custom-entry ceiling is 800%, and a
+        // chosen zoom up there must persist, not become FitWidth.
+        assert_eq!(SavedZoom::Fixed(600.0).sanitised(), SavedZoom::Fixed(600.0));
+        assert_eq!(SavedZoom::Fixed(800.0).sanitised(), SavedZoom::Fixed(800.0));
         assert_eq!(SavedZoom::Fixed(24.9).sanitised(), SavedZoom::FitWidth);
-        assert_eq!(SavedZoom::Fixed(400.1).sanitised(), SavedZoom::FitWidth);
+        assert_eq!(SavedZoom::Fixed(800.1).sanitised(), SavedZoom::FitWidth);
         assert_eq!(SavedZoom::Fixed(f32::NAN).sanitised(), SavedZoom::FitWidth);
         assert_eq!(
             SavedZoom::Fixed(f32::INFINITY).sanitised(),
@@ -1185,5 +1388,104 @@ mod tests {
             SavedMascotPlacement::Sidebar
         );
         let _ = std::fs::remove_file(&path3);
+    }
+
+    #[test]
+    fn zoom_memory_round_trips_per_mode() {
+        // ADR-106: single and split zooms for one PDF persist
+        // separately; a fit preset persists as its kind, and a
+        // document with only one mode set keeps the other unset
+        // (so the mode default still applies there).
+        let path = tmp_path("zoom-memory");
+        let mut store = SessionStore::load_at(path.clone());
+        let mut entries = store.zoom_memory();
+        assert!(entries.is_empty());
+        zoom_memory_set(&mut entries, "/tmp/a.pdf", false, SavedZoom::Fixed(200.0));
+        zoom_memory_set(&mut entries, "/tmp/a.pdf", true, SavedZoom::Fixed(90.0));
+        zoom_memory_set(&mut entries, "/tmp/b.pdf", true, SavedZoom::FitWidth);
+        store.replace_zoom_memory(entries);
+        store.snapshot(Vec::new(), 0).unwrap();
+        let reloaded = SessionStore::load_at(path.clone());
+        let a = zoom_memory_get(&reloaded.zoom_memory(), "/tmp/a.pdf");
+        assert_eq!(a.single, Some(SavedZoom::Fixed(200.0)));
+        assert_eq!(a.split, Some(SavedZoom::Fixed(90.0)));
+        let b = zoom_memory_get(&reloaded.zoom_memory(), "/tmp/b.pdf");
+        assert_eq!(b.single, None, "unset single mode stays unset");
+        assert_eq!(b.split, Some(SavedZoom::FitWidth), "fit kind, not percent");
+        assert!(zoom_memory_get(&reloaded.zoom_memory(), "/tmp/never.pdf").is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zoom_memory_old_format_and_cleaning() {
+        // ADR-106 migration: a pre-ADR-106 session file (no
+        // zoom_memory key) loads with empty memory — the per-tab
+        // zoom migration itself is pinned in app's tests. A
+        // hand-edited list is cleaned: duplicates keep the first
+        // (most recent), empty paths/entries drop, and an
+        // out-of-range fixed zoom sanitises like a tab zoom.
+        let path = tmp_path("zoom-memory-old");
+        std::fs::write(
+            &path,
+            r#"{"tabs": [{"path": "/tmp/a.pdf", "page": 2, "zoom": {"Fixed": 175.0}}], "active": 0, "recent": []}"#,
+        )
+        .unwrap();
+        let old = SessionStore::load_at(path.clone());
+        assert!(old.zoom_memory().is_empty());
+        assert_eq!(old.session.tabs[0].zoom, SavedZoom::Fixed(175.0));
+        assert!(!old.session.tabs[0].fresh_open);
+        std::fs::write(
+            &path,
+            r#"{"tabs":[],"active":0,"recent":[],"zoom_memory":[
+                {"path":"/tmp/a.pdf","single":{"Fixed":200.0}},
+                {"path":"/tmp/a.pdf","single":{"Fixed":150.0},"split":{"Fixed":110.0}},
+                {"path":"","single":{"Fixed":150.0}},
+                {"path":"/tmp/empty.pdf"},
+                {"path":"/tmp/bad.pdf","split":{"Fixed":9999.0}}
+            ]}"#,
+        )
+        .unwrap();
+        let cleaned = SessionStore::load_at(path.clone()).zoom_memory();
+        assert_eq!(cleaned.len(), 2);
+        let a = zoom_memory_get(&cleaned, "/tmp/a.pdf");
+        assert_eq!(a.single, Some(SavedZoom::Fixed(200.0)), "first entry wins");
+        assert_eq!(a.split, None);
+        let bad = zoom_memory_get(&cleaned, "/tmp/bad.pdf");
+        assert_eq!(bad.split, Some(SavedZoom::FitWidth), "sanitised on load");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zoom_memory_most_recent_first_and_capped() {
+        // ADR-106: re-zooming a document moves it to the front
+        // without losing the other mode, and the list caps at
+        // MAX_ZOOM_MEMORY with the oldest falling off.
+        let mut entries: Vec<SavedZoomMemoryEntry> = Vec::new();
+        for i in 0..(MAX_ZOOM_MEMORY + 5) {
+            zoom_memory_set(
+                &mut entries,
+                &format!("/tmp/f{i:03}.pdf"),
+                false,
+                SavedZoom::Fixed(150.0),
+            );
+        }
+        assert_eq!(entries.len(), MAX_ZOOM_MEMORY);
+        assert_eq!(
+            entries[0].path,
+            format!("/tmp/f{:03}.pdf", MAX_ZOOM_MEMORY + 4)
+        );
+        assert!(
+            !entries.iter().any(|e| e.path == "/tmp/f000.pdf"),
+            "oldest entries fall off the end"
+        );
+        // A split zoom on an existing entry keeps its single zoom
+        // and moves the entry back to the front.
+        let target = entries[10].path.clone();
+        zoom_memory_set(&mut entries, &target, true, SavedZoom::FitPage);
+        assert_eq!(entries[0].path, target);
+        let memory = zoom_memory_get(&entries, &target);
+        assert_eq!(memory.single, Some(SavedZoom::Fixed(150.0)));
+        assert_eq!(memory.split, Some(SavedZoom::FitPage));
+        assert_eq!(entries.len(), MAX_ZOOM_MEMORY);
     }
 }

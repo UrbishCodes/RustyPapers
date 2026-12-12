@@ -37,12 +37,17 @@ at once.
   followed by Bookmark, Outline, Notes, Thumbnails, Open, Find,
   Fit, Dark, Split; side panel + a status strip that is the only
   page/zoom readout. Clicking the zoom value cycles presets
-  (100% → Fit width → 125% → 150% → Fit page); new PDFs open
-  at 150%.
+  (100% → Fit width → 125% → 150% → Fit page). Each PDF
+  remembers the zoom you chose in single view and in split view
+  separately (persisted across sessions; the 150% single /
+  110% split defaults apply only until you set a zoom for that
+  document in that mode), so toggling split restores your zoom
+  instead of resetting it.
 - **Split view** — two documents side by side (`Ctrl+\`), each
   pane with its own zoom, fit mode, and scroll; the focused
   pane carries an accent ring (no title header — tabs already
-  name each PDF).
+  name each PDF). Entering split restores each PDF's remembered
+  split zoom; leaving restores the active PDF's single zoom.
 - **Floating find bar** — `Ctrl+F` / `/` searches the active
   document from a compact browser-style bar at the bottom of
   the window that never shifts the layout (split panes stay
@@ -99,6 +104,53 @@ at once.
   in Settings → Reading; turning him off disables his timers,
   hooks, and repaint requests entirely.
 
+## Install
+
+Prebuilt x86_64 Linux packages are attached to each
+[GitHub release](https://github.com/UrbishCodes/RustyPapers/releases).
+None of them changes your default handler for PDF, Markdown or
+text files — they only register the app and its icons; pick
+RustyPapers as default in your system settings if you want it.
+
+**AppImage** (any distro, Poppler bundled):
+
+```sh
+chmod +x RustyPapers-0.35.1-x86_64.AppImage
+./RustyPapers-0.35.1-x86_64.AppImage [file.pdf ...]
+```
+
+**Debian / Ubuntu** (`.deb`):
+
+```sh
+sudo apt install ./rustypapers_0.35.1_amd64.deb
+```
+
+**Arch / CachyOS** (`.pkg.tar.zst`, or build from
+`packaging/arch/PKGBUILD`):
+
+```sh
+sudo pacman -U rustypapers-bin-0.35.1-1-x86_64.pkg.tar.zst
+```
+
+**Fedora / RHEL** (`.rpm`):
+
+```sh
+sudo dnf install ./rustypapers-0.35.1-1.x86_64.rpm
+```
+
+**Tarball** (per-user install, no sudo — binary, app-grid entry
+and icons into `~/.local`):
+
+```sh
+tar -xzf rustypapers-0.35.1-x86_64.tar.gz
+cd rustypapers-0.35.1-x86_64 && ./install.sh
+```
+
+The `.deb`, Arch, RPM and tarball builds use your system's
+`libpoppler-glib`, glib2 and cairo; the AppImage bundles Poppler.
+All packages are built from the release binary by
+`packaging/build-linux-packages.sh`.
+
 ## Build & run
 
 Requirements: Rust (stable), `libpoppler-glib` development files
@@ -115,7 +167,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 ## Testing
 
-- `cargo test --release` — 275 library tests + 4 binary tests +
+- `cargo test --release` — 282 library tests + 4 binary tests +
   17 render tests + 1 single-instance handoff test.
 - A scripted GUI self-test driver is built into the app
   (env-gated: `PDFVIEWER_SELFTEST=1`). The newest scripted suite
@@ -129,7 +181,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 Design and decision history live in the repo: `PRD.md`,
 `ARCHITECTURE.md`, `DESIGN.md`, `PRODUCT.md`, `DECISIONS.md`
-(104 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
+(106 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
 
 ## Status
 

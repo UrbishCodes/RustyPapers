@@ -5631,3 +5631,58 @@ off-black grey as before.
   the focused pane's document. Markdown/text tabs get an
   explanatory empty state (plus Open Outline for Markdown).
   Session restore reopens the panel (SavedLeftTab::Bookmarks).
+
+## ADR-106: Per-PDF zoom memory per mode, v0.35.2 (2026-12-13)
+- Refinement of ADR-101/103 (Urbish, 2026-12-12 23:37): each PDF
+  remembers the zoom the user chose in single view and in split
+  view separately. The 150% single / 110% split values are now
+  defaults only — they apply when the user has not set a zoom
+  for that document in that mode. Toggling split on/off restores
+  the remembered zoom for the mode landed in, superseding
+  ADR-103's blind every-toggle reset. The same restore applies
+  when a hidden tab becomes visible (tab switch, alt-click pane
+  load, close-tab survivor, split ending by close or by the
+  narrow-pane auto-unsplit) and when a document is reopened;
+  a tab already on screen (pane focus swap) keeps its zoom.
+- Any manual zoom records against the current mode: preset
+  cycle, custom entry, +/-, Ctrl+wheel, fit/actual buttons and
+  keyboard all funnel through `Tab::set_zoom`, which plants a
+  pending record the app drains into the memory list before any
+  mode switch, tab close, or session save. Applying a
+  remembered/default zoom records nothing, so a default never
+  becomes a choice by being shown. Explicitly re-choosing the
+  zoom already on screen does record.
+- Fit-width/Fit-page are remembered as their KIND, not the
+  resolved percent: a fit percent is a function of the pane it
+  was resolved in, so replaying the number in the other mode or
+  a resized window would land at the wrong size; the kind
+  re-resolves every frame. Manual +/- from a fit mode records
+  the resulting fixed ladder percent, as before.
+- Persistence: `zoom_memory` in session.json — per document
+  (stored path identity, the same key tabs carry), single +
+  split, most-recently-zoomed first, capped at 100 documents,
+  riding the existing debounced session save (fingerprint
+  includes it). Entries outlive their tabs: closing and
+  reopening a PDF, or relaunching, keeps both zooms. Backward
+  compatible: a pre-ADR-106 session has no `zoom_memory`; each
+  restored tab's saved zoom migrates as its single-view value
+  (split starts at the 110% default), and the migration is
+  written on the first debounced save. A session saved while
+  split restores single-pane at the single zoom, not the split
+  zoom the tab was showing. `SavedZoom` sanitising widened
+  400% -> 800% (the ladder/custom-entry ceiling) so a chosen
+  600% persists instead of silently becoming FitWidth.
+- Fresh opens are now distinguished from restores
+  (`SavedTab.fresh_open`, never persisted): before this, the
+  default state's FitWidth overwrote a new tab's zoom, so fresh
+  PDFs actually opened fit-width despite ADR-101. A fresh PDF
+  now opens at its remembered zoom for the landing mode, else
+  150% single / 110% split. Markdown/text font zoom is
+  unchanged and not remembered per mode.
+- Duplicate tabs of one PDF share the document's memory (last
+  manual zoom in either pane wins for the next toggle/switch;
+  the other pane's on-screen zoom is not yanked). Packaging
+  version pins (PKGBUILD/RPM/README-WINDOWS, README install
+  filenames) stay at 0.35.1 until the next packaging round
+  rebuilds them against a published 0.35.2 tarball; no GitHub
+  Release for 0.35.2 yet.

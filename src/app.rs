@@ -6,7 +6,8 @@ use crate::mascot::{Event as MascotEvent, Mascot, Placement as MascotPlacement};
 use crate::pdf::{self, OutlineEntry, Rect};
 use crate::render::{self, LruCache, RenderResult, RenderWorker, RequestOutcome};
 use crate::session::{
-    SavedFind, SavedLeftTab, SavedMascotPlacement, SavedSelection, SavedTab, SavedTheme, SavedZoom,
+    zoom_memory_get, zoom_memory_set, SavedFind, SavedLeftTab, SavedMascotPlacement,
+    SavedSelection, SavedTab, SavedTheme, SavedZoom, SavedZoomMemory, SavedZoomMemoryEntry,
     SessionStore,
 };
 use crate::store::{auto_label, Bookmark, BookmarkStore};
@@ -2103,13 +2104,58 @@ fn parse_custom_zoom(text: &str) -> Option<f32> {
 
 /// Text tabs cycle font-size presets only (fit modes mean 100%
 /// there, so they would stick).
-/// ADR-103: zoom applied on split toggle — 110% entering split,
-/// 150% returning to single view.
-fn split_toggle_zoom(entering_split: bool) -> f32 {
-    if entering_split {
-        110.0
+/// ADR-106 (supersedes ADR-103's blind toggle rule): each PDF
+/// remembers the zoom the user chose in single view and in split
+/// view separately. These defaults apply ONLY when the user has
+/// not set a zoom for that document in that mode — 150% single
+/// (ADR-101), 110% split (the narrower pane, ADR-103). Toggling
+/// split, switching to a hidden tab, or reopening the document
+/// restores its remembered zoom for the mode it lands in.
+const SINGLE_DEFAULT_ZOOM_PCT: f32 = 150.0;
+const SPLIT_DEFAULT_ZOOM_PCT: f32 = 110.0;
+
+fn default_zoom(split: bool) -> ZoomMode {
+    if split {
+        ZoomMode::Fixed(SPLIT_DEFAULT_ZOOM_PCT)
     } else {
-        150.0
+        ZoomMode::Fixed(SINGLE_DEFAULT_ZOOM_PCT)
+    }
+}
+
+/// The zoom a PDF shows in a mode: its remembered choice for
+/// that mode, else the mode default. A remembered FitWidth /
+/// FitPage restores as that kind (re-resolved against the
+/// current pane), never as a stale resolved percent.
+fn remembered_zoom(memory: SavedZoomMemory, split: bool) -> ZoomMode {
+    memory
+        .get(split)
+        .map(zoom_from_saved)
+        .unwrap_or_else(|| default_zoom(split))
+}
+
+/// Zoom for a tab being opened/restored into a mode, plus the
+/// memory seed to record (ADR-106):
+/// - fresh open: remembered-or-default; the saved zoom field is
+///   a struct default, not a choice, so nothing seeds.
+/// - restored with memory on file: remembered-or-default for
+///   the landing mode (a session saved while split restores
+///   single-pane at the single zoom, not the split zoom the
+///   tab happened to be showing).
+/// - restored with NO memory (pre-ADR-106 session, or a closed
+///   tab from before any zoom was recorded): the saved zoom
+///   migrates as the single-view value; landing in split shows
+///   the split default until the user chooses one there.
+fn zoom_on_restore(
+    saved: &SavedTab,
+    memory: SavedZoomMemory,
+    split: bool,
+) -> (ZoomMode, Option<(bool, ZoomMode)>) {
+    if saved.fresh_open || !memory.is_empty() {
+        (remembered_zoom(memory, split), None)
+    } else {
+        let migrated = zoom_from_saved(saved.zoom);
+        let current = if split { default_zoom(true) } else { migrated };
+        (current, Some((false, migrated)))
     }
 }
 
@@ -2905,10 +2951,11 @@ fn is_openable_url(url: &str) -> bool {
 
 /// Open an external URL in the default browser (ADR-028): no new
 /// crate — `xdg-open` is the freedesktop opener every Linux desktop
-/// ships, and the viewer already assumes a Linux desktop throughout.
-/// The URL is validated by `is_openable_url` first; a failure to
-/// spawn returns false (the click is a no-op, never an error
-/// banner — a broken browser setup must not break reading).
+/// ships; on Windows `rundll32 url.dll,FileProtocolHandler` is the
+/// equivalent shell opener. The URL is validated by
+/// `is_openable_url` first; a failure to spawn returns false (the
+/// click is a no-op, never an error banner — a broken browser
+/// setup must not break reading).
 /// Under the self-test (`PDFVIEWER_SELFTEST` set) the spawn is
 /// skipped entirely and the call returns true: headless runs must
 /// never open a real browser — the test asserts the URL handed to
@@ -2920,7 +2967,19 @@ fn open_external_url(url: &str) -> bool {
     if std::env::var_os("PDFVIEWER_SELFTEST").is_some() {
         return true;
     }
-    match std::process::Command::new("xdg-open").arg(url).spawn() {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = std::process::Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler").arg(url);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    match command.spawn() {
         Ok(mut child) => {
             // Reap the child (L4): dropping it unwaited leaves one
             // zombie per external-link click until exit.
@@ -4526,6 +4585,20 @@ struct Tab {
     text_view_h: f32,
     page: usize,
     zoom: ZoomMode,
+    /// Which mode `zoom` belongs to (ADR-106): true while this
+    /// tab's zoom is its split-view zoom, false for single view.
+    /// A manual zoom change records against this mode; entering
+    /// the other mode (split toggle, pane switch, tab switch)
+    /// applies that mode's remembered zoom and flips this.
+    /// Text tabs keep it false — font zoom is not remembered
+    /// per mode.
+    zoom_in_split: bool,
+    /// A user-chosen zoom waiting to be recorded into the app's
+    /// per-document memory (ADR-106): `(split, zoom)`. `set_zoom`
+    /// (the one manual-zoom funnel) plants it; the app drains it
+    /// before any mode switch, tab close, or session save, so a
+    /// Ctrl+wheel burst records once per drain, not per step.
+    pending_zoom_memory: Option<(bool, ZoomMode)>,
     /// View rotation, quarter-turns clockwise (ADR-016): 0 = upright,
     /// 1 = 90 CW, 2 = 180, 3 = 270 CW. Per tab, persisted in the
     /// session (SavedTab.rotation). Every coordinate mapping goes
@@ -4814,7 +4887,11 @@ impl Tab {
             text_content_h: 0.0,
             text_view_h: 0.0,
             page: 0,
-            zoom: ZoomMode::Fixed(150.0), // ADR-101: new PDFs open at 150%
+            // ADR-101/106: new PDFs open at the single default;
+            // restore applies remembered-or-default for the mode.
+            zoom: ZoomMode::Fixed(SINGLE_DEFAULT_ZOOM_PCT),
+            zoom_in_split: false,
+            pending_zoom_memory: None,
             rotation: 0,
             dark,
             page_text: "1".to_string(),
@@ -4916,6 +4993,8 @@ impl Tab {
             text_view_h: 0.0,
             page: 0,
             zoom: ZoomMode::FitWidth,
+            zoom_in_split: false,
+            pending_zoom_memory: None,
             rotation: 0,
             dark,
             page_text: "1".to_string(),
@@ -5263,6 +5342,34 @@ impl Tab {
     /// jump owns the offset and its landing is the intent — or
     /// before the first layout (no draw rects yet).
     fn set_zoom(&mut self, mode: ZoomMode) {
+        // ADR-106: every manual zoom — preset cycle, custom
+        // edit, +/-, Ctrl+wheel, fit/actual buttons, keyboard —
+        // funnels through here, so this is the one place that
+        // records the choice against the current mode. Recorded
+        // even when the value is unchanged (explicitly choosing
+        // the 150% already showing still makes it the remembered
+        // single zoom). Text tabs are excluded: their zoom is
+        // font size and does not split by mode.
+        if !self.is_text() {
+            self.pending_zoom_memory = Some((self.zoom_in_split, mode));
+        }
+        self.apply_zoom(mode);
+    }
+
+    /// Apply a remembered-or-default zoom for a mode (ADR-106):
+    /// split toggle, pane/tab switch, open/restore. Unlike
+    /// `set_zoom` this records NOTHING — a default the user never
+    /// chose must not become their remembered zoom, and a
+    /// remembered zoom is already recorded.
+    fn apply_remembered_zoom(&mut self, memory: SavedZoomMemory, split: bool) {
+        if self.is_text() {
+            return;
+        }
+        self.zoom_in_split = split;
+        self.apply_zoom(remembered_zoom(memory, split));
+    }
+
+    fn apply_zoom(&mut self, mode: ZoomMode) {
         if self.zoom != mode {
             // ADR-104: a zoom change re-centres the page
             // horizontally — unless Ctrl+wheel already planted a
@@ -5310,6 +5417,19 @@ impl Tab {
     /// selection whose layout no longer fits, restores as "no find" /
     /// "no selection" instead of failing the open.
     fn restore_state(&mut self, saved: &SavedTab) {
+        self.restore_state_with_memory(saved, SavedZoomMemory::default(), false);
+    }
+
+    /// `restore_state` with the document's zoom memory and the
+    /// mode the tab lands in (ADR-106). The app passes both on
+    /// every real open/restore; the plain form above is the
+    /// legacy/no-memory case (closed-tab capture test).
+    fn restore_state_with_memory(
+        &mut self,
+        saved: &SavedTab,
+        memory: SavedZoomMemory,
+        split: bool,
+    ) {
         let n = self.n_pages();
         if n == 0 {
             return;
@@ -5333,7 +5453,27 @@ impl Tab {
         } else {
             None
         };
-        self.zoom = zoom_from_saved(saved.zoom);
+        if self.is_text() {
+            // ADR-100/106: text zoom is font size, unchanged by
+            // zoom memory — a fresh text tab keeps the natural
+            // 100% (FitWidth), a restored one its saved size.
+            self.zoom = if saved.fresh_open {
+                ZoomMode::FitWidth
+            } else {
+                zoom_from_saved(saved.zoom)
+            };
+            self.zoom_in_split = false;
+        } else {
+            let (zoom, seed) = zoom_on_restore(saved, memory, split);
+            self.zoom = zoom;
+            self.zoom_in_split = split;
+            // A migration seed rides the same pending channel as
+            // a manual zoom; the app drains it into the memory
+            // list right after the open.
+            if seed.is_some() {
+                self.pending_zoom_memory = seed;
+            }
+        }
         self.rotation = pdf::normalise_rotation(saved.rotation);
         self.left_tab = saved_left_tab_to_left_tab(saved.left_tab);
         self.bookmarks_open = saved.bookmarks_open;
@@ -6183,6 +6323,9 @@ fn saved_tab_for(t: &Tab) -> SavedTab {
             start: s.start,
             end: s.end,
         }),
+        // A snapshot of a live tab is a restored tab on the way
+        // back in, never a fresh open (ADR-106).
+        fresh_open: false,
     }
 }
 
@@ -6244,6 +6387,14 @@ pub struct RustyPapersApp {
     /// Session restore + recent files (ADR-014): loaded once at
     /// startup, snapshotted whenever the tab state changes.
     session: SessionStore,
+    /// Per-document zoom memory (ADR-106): single/split zooms
+    /// last chosen for each PDF, most-recently-zoomed first.
+    /// Loaded from the session file, updated by draining each
+    /// tab's `pending_zoom_memory`, handed back to the session
+    /// store before every snapshot save so it persists on the
+    /// same debounced write as the tabs. Entries outlive their
+    /// tabs — closing and reopening a PDF keeps its zooms.
+    zoom_memory: Vec<SavedZoomMemoryEntry>,
     handoff_rx: Option<Receiver<PathBuf>>,
     error: Option<String>,
     focus_search: bool,
@@ -6855,6 +7006,7 @@ impl RustyPapersApp {
         let mascot_pets = session.pets();
         let mascot_placement = session.mascot_placement();
         let mascot_peek = session.mascot_peek();
+        let zoom_memory = session.zoom_memory();
         // ADR-097: new highlights default to Rust. A stored
         // legacy colour (pre-rust swatch set) maps to Rust too —
         // old annotations keep their stored colours untouched.
@@ -6933,6 +7085,7 @@ impl RustyPapersApp {
             editing_bookmark: None,
             bookmark_edit_draft: String::new(),
             session,
+            zoom_memory,
             handoff_rx,
             error: None,
             focus_search: false,
@@ -7223,6 +7376,15 @@ impl RustyPapersApp {
         // resurrect as empty after reopening PDFs by argument).
         if initial_was_empty {
             app.session_saved_fingerprint = Some(app.session_fingerprint());
+            // ADR-106: restoring a pre-zoom-memory session seeds
+            // each tab's saved zoom as its single-view memory.
+            // That migration is a real change to persist, even
+            // though the restored tabs themselves are the
+            // baseline — mark dirty so the first debounced save
+            // writes it instead of re-migrating every launch.
+            if app.zoom_memory != app.session.zoom_memory() {
+                app.session_dirty = true;
+            }
         }
         app
     }
@@ -7234,6 +7396,46 @@ impl RustyPapersApp {
     /// password-protected) is skipped with a log line, never a crash
     /// and never an error banner — the other tabs still restore.
     /// An empty tab list restores to the empty state.
+    /// Record every tab's pending user-chosen zoom into the
+    /// per-document memory (ADR-106). Called before any mode
+    /// switch (split toggle, pane/tab switch), tab close, and
+    /// session save, so the memory a switch reads — and the
+    /// list a save persists — is never a step behind the zoom
+    /// on screen. Draining is idempotent and cheap when nothing
+    /// is pending (the common frame).
+    fn drain_zoom_memory(&mut self) {
+        let pending: Vec<(String, bool, ZoomMode)> = self
+            .tabs
+            .iter_mut()
+            .filter_map(|tab| {
+                tab.pending_zoom_memory
+                    .take()
+                    .map(|(split, zoom)| (tab.identity.clone(), split, zoom))
+            })
+            .collect();
+        for (identity, split, zoom) in pending {
+            zoom_memory_set(&mut self.zoom_memory, &identity, split, zoom_to_saved(zoom));
+        }
+    }
+
+    /// One document's remembered zooms (empty = defaults apply).
+    fn zoom_memory_for(&self, identity: &str) -> SavedZoomMemory {
+        zoom_memory_get(&self.zoom_memory, identity)
+    }
+
+    /// Show tab `idx` at its remembered-or-default zoom for a
+    /// mode (ADR-106). Callers drain first. Text tabs keep
+    /// their font zoom (`apply_remembered_zoom` no-ops).
+    fn apply_zoom_memory_to_tab(&mut self, idx: usize, split: bool) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let memory = self.zoom_memory_for(&tab.identity.clone());
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.apply_remembered_zoom(memory, split);
+        }
+    }
+
     fn restore_session(&mut self) {
         let tabs = self.session.restorable_tabs();
         self.restore_tabs(tabs);
@@ -7298,6 +7500,26 @@ impl RustyPapersApp {
         // like the rail width, instead of rewriting per frame.
         matches!(self.mascot.placement, MascotPlacement::Free(_)).hash(&mut h);
         (self.theme as u8).hash(&mut h);
+        // Zoom memory (ADR-106): a recorded zoom must mark the
+        // session dirty even when the tab showing it has since
+        // closed (its zoom is gone from the tab list below, but
+        // the memory entry is new). Entries are most-recent
+        // first, so order is part of the state.
+        self.zoom_memory.len().hash(&mut h);
+        for entry in &self.zoom_memory {
+            entry.path.hash(&mut h);
+            for zoom in [entry.single, entry.split] {
+                match zoom {
+                    None => 0u8.hash(&mut h),
+                    Some(SavedZoom::FitWidth) => 1u8.hash(&mut h),
+                    Some(SavedZoom::FitPage) => 2u8.hash(&mut h),
+                    Some(SavedZoom::Fixed(p)) => {
+                        3u8.hash(&mut h);
+                        p.to_bits().hash(&mut h);
+                    }
+                }
+            }
+        }
         for t in &self.tabs {
             t.id.hash(&mut h);
             t.page.hash(&mut h);
@@ -7348,6 +7570,10 @@ impl RustyPapersApp {
     /// pets keep their slower cadence. Errors toast (queued — no
     /// ctx needed) instead of vanishing.
     fn save_session_now(&mut self, force_pets: bool) {
+        // ADR-106: pending zoom choices land in the memory list
+        // before the fingerprint/snapshot, so the write below
+        // persists them with everything else.
+        self.drain_zoom_memory();
         // Bypass the debounce, not the change check: writing an
         // unchanged session on exit would resurrect a session file
         // deleted under the running app (the GUI script's pkill +
@@ -7357,6 +7583,7 @@ impl RustyPapersApp {
             self.session_last_save = Some(std::time::Instant::now());
         } else {
             let (tabs, active) = self.current_snapshot();
+            self.session.replace_zoom_memory(self.zoom_memory.clone());
             match self.session.snapshot(tabs, active) {
                 Ok(()) => {
                     self.session_dirty = false;
@@ -7444,6 +7671,10 @@ impl RustyPapersApp {
     /// bought that at 60 writes/sec). The rail width saves on
     /// pointer release, not mid-drag.
     fn maybe_save_session(&mut self, ctx: &egui::Context) {
+        // ADR-106: a zoom chosen this frame is memory before
+        // the fingerprint reads it, so the debounced save that
+        // follows persists the choice, not the previous one.
+        self.drain_zoom_memory();
         if self.session_saved_fingerprint != Some(self.session_fingerprint()) {
             self.session_dirty = true;
         }
@@ -7471,7 +7702,16 @@ impl RustyPapersApp {
 
     /// Open a PDF as a new tab, or activate the tab if already open.
     pub fn open_file(&mut self, path: PathBuf) {
-        self.open_with_state(path, SavedTab::default(), true, true, false);
+        // ADR-106: a fresh open carries no saved zoom choice —
+        // restore applies the document's remembered zoom for
+        // the mode it lands in, or that mode's default. (Before
+        // this flag, the default state's FitWidth overwrote the
+        // new tab's 150% and every fresh PDF opened fit-width.)
+        let state = SavedTab {
+            fresh_open: true,
+            ..SavedTab::default()
+        };
+        self.open_with_state(path, state, true, true, false);
         self.sync_split_after_open();
     }
 
@@ -7496,7 +7736,11 @@ impl RustyPapersApp {
         let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
         if !bypass_dedup {
             if let Some(i) = self.tabs.iter().position(|t| t.canonical == canon) {
-                self.active = i;
+                // Through switch_to_tab, not a bare active assign:
+                // a hidden tab becoming visible lands at its
+                // remembered zoom for the current mode (ADR-106),
+                // and in split it must enter the focused pane.
+                self.switch_to_tab(i);
                 self.error = None;
                 if touch_recent {
                     if let Err(e) = self.session.touch_recent(&canon) {
@@ -7643,7 +7887,16 @@ impl RustyPapersApp {
         self.tabs.insert(at, tab);
         self.active = at;
         self.error = None;
-        self.tabs[at].restore_state(&state);
+        // ADR-106: the tab lands in split view when split is
+        // engaged (sync_split_after_open puts it in the focused
+        // pane), single otherwise — restore at that mode's
+        // remembered-or-default zoom, then drain any migration
+        // seed the restore planted.
+        self.drain_zoom_memory();
+        let memory = self.zoom_memory_for(&self.tabs[at].identity.clone());
+        let split = self.split.is_some();
+        self.tabs[at].restore_state_with_memory(&state, memory, split);
+        self.drain_zoom_memory();
         if touch_recent {
             if let Err(e) = self.session.touch_recent(&canon) {
                 eprintln!("[session] recent save failed: {e}");
@@ -7899,6 +8152,20 @@ impl RustyPapersApp {
         if idx >= self.tabs.len() {
             return;
         }
+        // ADR-106: the closing tab's last zoom choice is memory
+        // before the tab goes (reopening the PDF keeps it), and
+        // the visible-tab ids are captured so the survivor that
+        // slides into view can land at its remembered zoom.
+        self.drain_zoom_memory();
+        let active_id_before = self.tabs.get(self.active).map(|t| t.id);
+        let pane_ids_before: Vec<u64> = match self.split {
+            Some(sp) => [sp.left, sp.right]
+                .iter()
+                .filter_map(|&i| self.tabs.get(i).map(|t| t.id))
+                .collect(),
+            None => Vec::new(),
+        };
+        let was_split = self.split.is_some();
         // Reopen closed tab (ADR-029): remember the tab before it
         // goes, so Ctrl+Shift+T can bring it back with its page /
         // zoom / rotation / scroll position / find / selection.
@@ -7928,6 +8195,34 @@ impl RustyPapersApp {
         // colliding) it ends and the active tab is kept.
         if let Some(sp) = self.split {
             self.split = remap_split_after_close(&sp, idx, self.tabs.len());
+        }
+        // ADR-106 zoom landing for whoever became visible:
+        // split ended by the close -> the active tab is single
+        // view now; split survived with a new pane tab -> that
+        // tab enters at its split zoom; single view with a new
+        // active tab -> its single zoom. A tab that was already
+        // visible keeps the zoom on screen.
+        if !self.tabs.is_empty() {
+            match self.split {
+                Some(sp) => {
+                    for pane in [sp.left, sp.right] {
+                        let is_new_pane = self
+                            .tabs
+                            .get(pane)
+                            .is_some_and(|t| !pane_ids_before.contains(&t.id));
+                        if is_new_pane {
+                            self.apply_zoom_memory_to_tab(pane, true);
+                        }
+                    }
+                }
+                None => {
+                    let active_id_after = self.tabs.get(self.active).map(|t| t.id);
+                    if was_split || active_id_after != active_id_before {
+                        let active = self.active;
+                        self.apply_zoom_memory_to_tab(active, false);
+                    }
+                }
+            }
         }
     }
 
@@ -8425,6 +8720,9 @@ impl RustyPapersApp {
         if self.split.is_some() || self.tabs.is_empty() {
             return;
         }
+        // ADR-106: single-view choices made up to this moment
+        // are memory before the panes switch mode.
+        self.drain_zoom_memory();
         // Two 320pt panes need ~660pt of canvas. At the default
         // window size with the sidebar open that does not fit, so
         // engaging split collapses the sidebar to its icon rail
@@ -8466,14 +8764,29 @@ impl RustyPapersApp {
                 }
             },
         }
+        // ADR-106: both panes land at their document's
+        // remembered split zoom, or the 110% split default when
+        // the user has not chosen one for that PDF. Text panes
+        // keep their font zoom.
+        if let Some(sp) = self.split {
+            self.apply_zoom_memory_to_tab(sp.left, true);
+            self.apply_zoom_memory_to_tab(sp.right, true);
+        }
     }
 
     /// Return to a single pane (ADR-018): the focused pane's tab
-    /// stays active, its scroll/zoom intact (they are the tab's own).
+    /// stays active with its scroll intact, at its remembered
+    /// single-view zoom (ADR-106 — the 150% default only when
+    /// the user never chose a single zoom for that PDF). Every
+    /// exit from split lands here — toggle, narrow-pane
+    /// auto-unsplit — so the zoom rule cannot be bypassed.
     /// A split-created duplicate on the UNfocused side is closed, so
     /// no artifact tab is left behind; when the focused pane IS the
     /// duplicate it stays as a normal tab.
     fn unsplit(&mut self) {
+        // ADR-106: split choices (including the duplicate's,
+        // which is about to be removed) are memory first.
+        self.drain_zoom_memory();
         let Some(sp) = self.split.take() else {
             return;
         };
@@ -8494,33 +8807,25 @@ impl RustyPapersApp {
         self.active = focused_id
             .and_then(|id| self.tabs.iter().position(|t| t.id == id))
             .unwrap_or_else(|| self.tabs.len().saturating_sub(1));
+        if !self.tabs.is_empty() {
+            let active = self.active;
+            self.apply_zoom_memory_to_tab(active, false);
+        }
     }
 
     /// Toggle split view (Ctrl+\ / F6 / status-bar button).
     fn toggle_split(&mut self) {
-        // ADR-103 zoom rule (Urbish, explicit): switching INTO
-        // split sets both PDF panes to 110%; closing split back
-        // to single sets the active PDF to 150%. Every toggle,
-        // overriding current/saved zoom. Text tabs keep their
-        // font-size zoom (110/150 are page zooms).
+        // ADR-106 zoom rule (supersedes ADR-103's blind
+        // 110%/150%): entering split restores each pane PDF's
+        // remembered split zoom (110% default), leaving restores
+        // the active PDF's remembered single zoom (150%
+        // default). The rule lives in split_view/unsplit so
+        // auto-unsplit and close-tab exits follow it too. Text
+        // tabs keep their font-size zoom across toggles.
         if self.split.is_some() {
             self.unsplit();
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                if !tab.is_text() {
-                    tab.set_zoom(ZoomMode::Fixed(split_toggle_zoom(false)));
-                }
-            }
         } else {
             self.split_view();
-            if let Some(sp) = self.split {
-                for idx in [sp.left, sp.right] {
-                    if let Some(tab) = self.tabs.get_mut(idx) {
-                        if !tab.is_text() {
-                            tab.set_zoom(ZoomMode::Fixed(split_toggle_zoom(true)));
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -8577,9 +8882,11 @@ impl RustyPapersApp {
                 .arg(&dst2)
                 .output();
             let res = match out {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    Err("OCR needs ocrmypdf: install it (sudo apt install ocrmypdf)".to_string())
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(if cfg!(windows) {
+                    "OCR needs ocrmypdf: install it and make sure it is on PATH".to_string()
+                } else {
+                    "OCR needs ocrmypdf: install it (sudo apt install ocrmypdf)".to_string()
+                }),
                 Err(e) => Err(format!("OCR failed to start: {e}")),
                 Ok(o) if o.status.success() => Ok(dst2),
                 Ok(o) => Err(format!(
@@ -8851,6 +9158,11 @@ impl RustyPapersApp {
         let Some(path) = self.tabs.get(self.active).map(|t| t.path.clone()) else {
             return;
         };
+        // No Windows print-dialog delegation yet: the candidate
+        // list is empty there and the toast below says so plainly.
+        #[cfg(windows)]
+        let candidates: [(&str, &[&str]); 0] = [];
+        #[cfg(not(windows))]
         let candidates: [(&str, &[&str]); 2] =
             [("evince", &["--print-dialog"]), ("okular", &["--print"])];
         for (bin, args) in candidates {
@@ -8872,7 +9184,11 @@ impl RustyPapersApp {
         }
         self.push_toast(
             ctx,
-            "No print dialog found: install evince or okular",
+            if cfg!(windows) {
+                "Printing is not available on Windows yet"
+            } else {
+                "No print dialog found: install evince or okular"
+            },
             false,
         );
     }
@@ -9383,6 +9699,14 @@ impl RustyPapersApp {
         if i >= self.tabs.len() {
             return;
         }
+        // ADR-106: a hidden tab entering a pane (or becoming
+        // the single view) lands at its remembered zoom for
+        // that mode; an already-visible tab keeps its zoom.
+        self.drain_zoom_memory();
+        let was_visible = match self.split {
+            None => i == self.active,
+            Some(sp) => i == sp.left || i == sp.right,
+        };
         match &mut self.split {
             None => self.active = i,
             Some(sp) => {
@@ -9397,6 +9721,10 @@ impl RustyPapersApp {
                     sp.right = i;
                 }
             }
+        }
+        if !was_visible {
+            let split = self.split.is_some();
+            self.apply_zoom_memory_to_tab(i, split);
         }
     }
 
@@ -9564,6 +9892,17 @@ impl RustyPapersApp {
         if i >= self.tabs.len() {
             return;
         }
+        // ADR-106: choices made up to the switch are memory
+        // before the incoming tab reads its own. A tab already
+        // visible (the active tab, or either split pane — a
+        // focus swap) keeps the zoom on screen; a hidden tab
+        // becoming visible lands at its remembered zoom for
+        // the mode it enters (split pane vs single view).
+        self.drain_zoom_memory();
+        let was_visible = match self.split {
+            None => i == self.active,
+            Some(sp) => i == sp.left || i == sp.right,
+        };
         if i != self.active {
             // Editors belong to the tab they opened on (F7/M6, L5):
             // a switch ends them — the destroyed TextEdit never
@@ -9599,6 +9938,10 @@ impl RustyPapersApp {
                     self.active = i;
                 }
             }
+        }
+        if !was_visible {
+            let split = self.split.is_some();
+            self.apply_zoom_memory_to_tab(i, split);
         }
     }
 
@@ -9778,15 +10121,28 @@ impl RustyPapersApp {
         }
         let mut tab = Tab::new_pdf(path, doc, None, self.dark_mode);
         // A duplicate is a fresh tab at page+1 (ADR-018): it takes
-        // the source's page/zoom/rotation, but not its find,
-        // selection or scroll fraction — those belong to the source
-        // tab, at its own page.
-        tab.restore_state(&SavedTab {
-            page: (page + 1).min(n - 1),
-            zoom: zoom_to_saved(zoom),
-            rotation,
-            ..SavedTab::default()
-        });
+        // the source's page/rotation, but not its find, selection
+        // or scroll fraction — those belong to the source tab, at
+        // its own page. Zoom (ADR-106): the same document's
+        // remembered zoom for the mode it lands in — draining
+        // first means a just-chosen source zoom is already the
+        // memory, so outside split the duplicate still opens at
+        // the source's zoom, and split_view then applies the
+        // split memory to both panes.
+        self.drain_zoom_memory();
+        let memory = self.zoom_memory_for(&tab.identity.clone());
+        let split = self.split.is_some();
+        tab.restore_state_with_memory(
+            &SavedTab {
+                page: (page + 1).min(n - 1),
+                zoom: zoom_to_saved(zoom),
+                rotation,
+                fresh_open: true,
+                ..SavedTab::default()
+            },
+            memory,
+            split,
+        );
         self.tabs.push(tab);
         Some(self.tabs.len() - 1)
     }
@@ -31308,9 +31664,11 @@ mod tests {
         assert_eq!(parse_custom_zoom("5"), Some(25.0));
         assert_eq!(parse_custom_zoom("abc"), None);
         assert_eq!(parse_custom_zoom(""), None);
-        // Split toggle zoom rule (ADR-103).
-        assert_eq!(split_toggle_zoom(true), 110.0);
-        assert_eq!(split_toggle_zoom(false), 150.0);
+        // Mode defaults (ADR-106, superseding ADR-103's blind
+        // toggle): 110% split / 150% single, only when the user
+        // has not chosen a zoom for that PDF in that mode.
+        assert_eq!(default_zoom(true), ZoomMode::Fixed(110.0));
+        assert_eq!(default_zoom(false), ZoomMode::Fixed(150.0));
         // Text font presets.
         assert_eq!(
             next_text_zoom_preset(ZoomMode::FitWidth),
@@ -31334,6 +31692,114 @@ mod tests {
         );
         assert_eq!(zoom_status_label(ZoomMode::FitPage, 53.3), "Fit page 53%");
         assert_eq!(zoom_status_label(ZoomMode::Fixed(150.0), 150.0), "150%");
+    }
+
+    #[test]
+    fn zoom_memory_per_mode_and_toggle_restore() {
+        // ADR-106: remembered zooms are per mode — choosing in
+        // split never moves single and vice versa — and a toggle
+        // restores each mode's choice instead of the blind
+        // 110/150. Fit presets remember their kind.
+        let mut entries: Vec<SavedZoomMemoryEntry> = Vec::new();
+        // No memory yet: defaults in both modes.
+        let memory = zoom_memory_get(&entries, "/tmp/a.pdf");
+        assert_eq!(remembered_zoom(memory, false), ZoomMode::Fixed(150.0));
+        assert_eq!(remembered_zoom(memory, true), ZoomMode::Fixed(110.0));
+        // User chooses 200% single, then 90% in split.
+        zoom_memory_set(&mut entries, "/tmp/a.pdf", false, SavedZoom::Fixed(200.0));
+        zoom_memory_set(&mut entries, "/tmp/a.pdf", true, SavedZoom::Fixed(90.0));
+        let memory = zoom_memory_get(&entries, "/tmp/a.pdf");
+        assert_eq!(remembered_zoom(memory, false), ZoomMode::Fixed(200.0));
+        assert_eq!(remembered_zoom(memory, true), ZoomMode::Fixed(90.0));
+        // Manual change in split (preset cycle to Fit width)
+        // updates split only; single still restores 200%.
+        zoom_memory_set(&mut entries, "/tmp/a.pdf", true, SavedZoom::FitWidth);
+        let memory = zoom_memory_get(&entries, "/tmp/a.pdf");
+        assert_eq!(remembered_zoom(memory, true), ZoomMode::FitWidth);
+        assert_eq!(remembered_zoom(memory, false), ZoomMode::Fixed(200.0));
+        // Another PDF is unaffected: defaults still apply.
+        let other = zoom_memory_get(&entries, "/tmp/b.pdf");
+        assert_eq!(remembered_zoom(other, false), ZoomMode::Fixed(150.0));
+        assert_eq!(remembered_zoom(other, true), ZoomMode::Fixed(110.0));
+        // One mode set only: the other keeps its default.
+        zoom_memory_set(&mut entries, "/tmp/b.pdf", true, SavedZoom::FitPage);
+        let other = zoom_memory_get(&entries, "/tmp/b.pdf");
+        assert_eq!(remembered_zoom(other, true), ZoomMode::FitPage);
+        assert_eq!(remembered_zoom(other, false), ZoomMode::Fixed(150.0));
+    }
+
+    #[test]
+    fn zoom_on_restore_migration_and_fresh() {
+        // ADR-106 restore rules (see zoom_on_restore): legacy
+        // saved zoom migrates as single; fresh opens and
+        // memory-backed restores never seed.
+        let legacy = SavedTab {
+            zoom: SavedZoom::Fixed(175.0),
+            ..SavedTab::default()
+        };
+        let empty = SavedZoomMemory::default();
+        assert_eq!(
+            zoom_on_restore(&legacy, empty, false),
+            (
+                ZoomMode::Fixed(175.0),
+                Some((false, ZoomMode::Fixed(175.0)))
+            )
+        );
+        // Legacy tab landing in split: split default now, the
+        // saved zoom still seeds single for the way back.
+        assert_eq!(
+            zoom_on_restore(&legacy, empty, true),
+            (
+                ZoomMode::Fixed(110.0),
+                Some((false, ZoomMode::Fixed(175.0)))
+            )
+        );
+        // Fresh open: remembered-or-default, no seed — the
+        // struct-default FitWidth must not become a choice.
+        let fresh = SavedTab {
+            fresh_open: true,
+            ..SavedTab::default()
+        };
+        assert_eq!(
+            zoom_on_restore(&fresh, empty, false),
+            (ZoomMode::Fixed(150.0), None)
+        );
+        assert_eq!(
+            zoom_on_restore(&fresh, empty, true),
+            (ZoomMode::Fixed(110.0), None)
+        );
+        let memory = SavedZoomMemory {
+            single: Some(SavedZoom::Fixed(200.0)),
+            split: Some(SavedZoom::Fixed(90.0)),
+        };
+        assert_eq!(
+            zoom_on_restore(&fresh, memory, false),
+            (ZoomMode::Fixed(200.0), None)
+        );
+        assert_eq!(
+            zoom_on_restore(&fresh, memory, true),
+            (ZoomMode::Fixed(90.0), None)
+        );
+        // Session saved while split (tab zoom = split zoom,
+        // split-only memory): restoring single-pane shows the
+        // single default, and the split zoom does NOT migrate
+        // into single.
+        let saved_in_split = SavedTab {
+            zoom: SavedZoom::Fixed(90.0),
+            ..SavedTab::default()
+        };
+        let split_only = SavedZoomMemory {
+            single: None,
+            split: Some(SavedZoom::Fixed(90.0)),
+        };
+        assert_eq!(
+            zoom_on_restore(&saved_in_split, split_only, false),
+            (ZoomMode::Fixed(150.0), None)
+        );
+        assert_eq!(
+            zoom_on_restore(&saved_in_split, split_only, true),
+            (ZoomMode::Fixed(90.0), None)
+        );
     }
 
     // --- progress bar + page indicator (ADR-025) -----------------------
