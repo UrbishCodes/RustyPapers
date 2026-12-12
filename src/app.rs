@@ -2754,6 +2754,32 @@ fn ellipsize_middle(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// ADR-068: tab-strip labels. Each title is middle-ellipsized to
+/// `max_chars`; labels that still collide (e.g. "Lecture 01 …" vs
+/// "Lecture 02 …") get a wider budget so the distinguishing part
+/// stays visible. Full names live in the tooltip.
+fn tab_labels(titles: &[&str], max_chars: usize) -> Vec<String> {
+    let base: Vec<String> = titles
+        .iter()
+        .map(|t| ellipsize_middle(t, max_chars))
+        .collect();
+    titles
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let collides = base
+                .iter()
+                .enumerate()
+                .any(|(j, b)| j != i && *b == base[i]);
+            if collides {
+                ellipsize_middle(t, max_chars + 12)
+            } else {
+                base[i].clone()
+            }
+        })
+        .collect()
+}
+
 /// Insertion slot for tab drag-reorder from tab centre x positions.
 fn tab_insertion_index(pointer_x: f32, centres: &[f32]) -> usize {
     centres.iter().take_while(|c| pointer_x > **c).count()
@@ -24859,13 +24885,16 @@ impl eframe::App for PdfViewerApp {
                             visible.dedup();
                         }
                         overflow_count = self.tabs.len().saturating_sub(visible.len());
+                        let tab_max_chars = ((tab_w - 42.0) / 7.0).max(8.0) as usize;
+                        let titles: Vec<&str> =
+                            self.tabs.iter().map(|t| t.title.as_str()).collect();
+                        let labels = tab_labels(&titles, tab_max_chars);
                         for &i in &visible {
                             let tab = &self.tabs[i];
                             let active = i == self.active;
                             let dirty = self.note_editing_tab == Some(tab.id)
                                 || self.editing_bookmark.is_some_and(|(tid, _)| tid == tab.id);
-                            let max_chars = ((tab_w - 42.0) / 7.0).max(8.0) as usize;
-                            let title = ellipsize_middle(&tab.title, max_chars);
+                            let title = labels[i].clone();
                             let label = if dirty { format!("● {title}") } else { title };
                             let rich = if active {
                                 egui::RichText::new(label).strong()
@@ -24881,7 +24910,8 @@ impl eframe::App for PdfViewerApp {
                                 .min_size(egui::vec2((tab_w - 28.0).max(92.0), 24.0))
                                 .sense(egui::Sense::click_and_drag());
                             let resp = ui.add(btn).on_hover_text(format!(
-                                "{}\nAlt-click: load into the other pane · drag to reorder",
+                                "{}\n{}\nAlt-click: load into the other pane · drag to reorder",
+                                tab.title,
                                 tab.path.display()
                             ));
                             if active {
@@ -29848,5 +29878,14 @@ mod tests {
         let mid = tw.value(0.05);
         tw.retarget(50.0, 0.05);
         assert!((tw.value(0.05) - mid).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tab_labels_keep_similar_names_distinct_adr068() {
+        let titles = ["Lecture 01 Compiler.pdf", "Lecture 02 Compiler.pdf", "Other.pdf"];
+        let labels = tab_labels(&titles, 12);
+        assert_ne!(labels[0], labels[1], "similar names must not collide");
+        assert!(labels[0].contains("01") && labels[1].contains("02"));
+        assert_eq!(labels[2], "Other.pdf");
     }
 }
