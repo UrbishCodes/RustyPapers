@@ -39,7 +39,7 @@ conflicts=('rustypapers')
 # The tarball binary is already stripped by the release builder.
 options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/rustypapers-$pkgver-x86_64.tar.gz")
-sha256sums=('90f62a7134c34193500b0e373eea4ae7f58321457af1924e3b0cc14b1e028857')
+sha256sums=('67aeac29a4f106e0a0d19968e59e676d2a5fb1de241d20fdc686de5e4c942cbd')
 
 package() {
     cd "$srcdir/rustypapers-$pkgver-x86_64"
