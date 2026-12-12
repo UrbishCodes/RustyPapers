@@ -24,38 +24,42 @@ the pill and chrome modes are deleted.
 ## Layout zones (exact)
 - Title bar = tab strip 36 (ADR-069): tabs cap 180, collision-
   aware middle ellipsis (ADR-068), overflow chevron, drag reorder,
-  `+` opens the file dialog, then window controls at the right
-  (close, maximise, minimise); empty strip drags the window.
+  `+` opens the file dialog. Mac-style traffic lights sit at the
+  far left (ADR-092, glyphs on group hover); empty strip drags the
+  window. Window controls are not at the right any more.
   Edges and corners resize (6 px grips).
-- One title row (40 px, ADR-088): tabs, +, then exactly 7 controls:
-  Open / Find / Bookmark / Fit / Dark / Split / menu (Rotate, Export
-  notes, Document info, Shortcuts, Settings, Print, Figure pin,
-  Figure pins), then the window controls. Dark and Split show on/off
-  as a pine chip (ADR-073). Tools are not toolbar buttons: Select is
+- Title row (40 px): traffic lights, tabs, +. The 7 tool controls
+  moved to the icon rail (ADR-092) so tab changes cannot push them
+  out of frame: Open / Find / Mark / Fit / Dark / Split / More
+  (Rotate, Export notes, Document info, Shortcuts, Settings, Print,
+  Figure pin, Figure pins). Dark and Split show on/off as a pine
+  chip (ADR-073). Tools are not toolbar buttons: Select is
   the default drag, Alt+drag highlights, H highlights the selection,
   N notes it (ADR-089).
   Rotate has no key (ADR-066).
-- Icon rail 64: captioned targets (Pages, Outline, Notes, Marks;
-  count as "Notes 3"), one pine 3px bar that slides to the active
-  tab (ADR-067/071), collapse chevron at the bottom.
+- Icon rail 64: captioned view targets (Pages, Outline, Notes,
+  Marks; count as "Notes 3"), a divider, then the tool row above
+  (line icons with small captions, ADR-092). One pine 3px bar slides
+  to the active tab (ADR-067/071). Collapse chevron at the bottom.
+  The rail scrolls when the window is short, so nothing is clipped.
 - Side panel 240, collapsible to the rail, resizable 180-320
   (divider commits on release, double-click collapses), width
   persists. Outline auto-syncs and scrolls into view; Notes group
   by page; Bookmarks rename inline. Thumbnails are a single
   column at a fixed size (150pt, ADR-056 — no density setting),
   current page pine border + viewport overlay.
-- Find (ADR-057/060/061/076): scope chip "This document" /
-  "All documents" on the bar, compact floating bar at the BOTTOM
-  (fades and rises on open, inert while closing — ADR-067)
-  of the window, clear of the scrub row + status strip
-  (container-high, 8 radius, soft shadow; Options opens
-  upward) — x, field, count, Next/Previous, Options (All
-  documents / Match case / Show results panel). Typing
-  searches live (per-document per keystroke, All-documents
-  debounced 250ms); Enter = next match (first Enter lands on
-  the first), Shift+Enter = previous. It shifts nothing,
-  survives pane clicks, scroll, and zoom, and closes only via
-  x/Esc/toolbar. Default
+- Find (ADR-057/060/061/076/090/091/092): scope chip "This document"
+  / "All documents", then a field, count, Next/Previous, Options
+  (All documents / Match case / Show results panel). The bar is a
+  bottom panel between the status strip and the scrub row, not a
+  floating layer, so pane clicks and Next/Previous never reach the
+  canvas beneath it (ADR-091). It fades on open (ADR-067). Under
+  900 px the labels collapse to ∨ ∧ ⋯ and the field takes the rest
+  of the width. Typing searches live. "This document" searches only
+  the active tab, debounced 150 ms (ADR-090). "All documents" is
+  debounced 250 ms. Enter = next match, Shift+Enter = previous.
+  Next and Previous follow the focused split pane. It survives
+  scroll and zoom and closes only via x/Esc/Ctrl+F. Default
   scope is the active PDF; All-documents count names and
   reflects the active document and follows focus. The expanded
   results panel (320 right, capped so the canvas keeps 320)
@@ -84,9 +88,10 @@ the pill and chrome modes are deleted.
   scaling with zoom, both
   edges always reachable (ADR-054). Every zoom anchors at the
   reading position — viewport centre, or the cursor for
-  Ctrl+wheel (ADR-055). Only prompts, toasts, the selection
-  popover, and the find bar float. At most 8 always-visible
-  controls.
+  Ctrl+wheel (ADR-055). Only prompts, toasts, and the selection
+  popover float. At most 8 always-visible controls.
+- Cursor (ADR-092): arrow everywhere. The I-beam shows only over
+  the PDF canvas, and never over an egui widget or popover.
 
 ## Tokens
 - Colour (light/dark): canvas, page, ink, ink-2, hairline, pine

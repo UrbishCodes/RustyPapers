@@ -328,6 +328,168 @@ fn resize_direction_at(
 /// ADR-073: a toolbar on/off chip. "On" is a pine wash fill with
 /// pine text and a pine outline — the stock `selected` fill was too
 /// close to the toolbar to read as state.
+/// ADR-092: line glyphs painted with strokes (no font dependency,
+/// theme-coloured). Used by the rail and the traffic lights.
+#[derive(Clone, Copy, PartialEq)]
+enum Glyph {
+    Pages,
+    Outline,
+    Notes,
+    Marks,
+    Open,
+    Find,
+    Bookmark,
+    Fit,
+    Dark,
+    Split,
+    Menu,
+    Collapse,
+    Expand,
+    Close,
+    Minimise,
+    Maximise,
+}
+
+fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Color32) {
+    let s = Stroke::new(1.4, col);
+    let pt = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        egui::Rect::from_min_max(pt(x0, y0), pt(x1, y1))
+    };
+    match g {
+        Glyph::Pages => {
+            p.rect_stroke(rect(-6.5, -7.0, 6.5, 7.0), 2.0, s, egui::StrokeKind::Inside);
+            p.line_segment([pt(-6.5, -2.0), pt(6.5, -2.0)], s);
+            p.line_segment([pt(-6.5, 2.5), pt(6.5, 2.5)], s);
+        }
+        Glyph::Outline => {
+            for y in [-5.0, 0.0, 5.0] {
+                p.circle_filled(pt(-5.5, y), 1.2, col);
+                p.line_segment([pt(-2.5, y), pt(6.5, y)], s);
+            }
+        }
+        Glyph::Notes => {
+            p.rect_stroke(rect(-6.5, -7.0, 6.5, 7.0), 2.0, s, egui::StrokeKind::Inside);
+            p.line_segment([pt(-3.5, -2.5), pt(3.5, -2.5)], s);
+            p.line_segment([pt(-3.5, 1.5), pt(3.5, 1.5)], s);
+        }
+        Glyph::Marks | Glyph::Bookmark => {
+            let ribbon = vec![pt(-4.5, -7.0), pt(4.5, -7.0), pt(4.5, 7.0), pt(0.0, 3.0), pt(-4.5, 7.0)];
+            if g == Glyph::Bookmark && false {
+                p.add(egui::Shape::convex_polygon(ribbon, col, Stroke::NONE));
+            } else {
+                p.add(egui::Shape::closed_line(ribbon, s));
+            }
+        }
+        Glyph::Open => {
+            p.rect_stroke(rect(-8.0, -4.5, 8.0, 6.5), 2.0, s, egui::StrokeKind::Inside);
+            p.line_segment([pt(-8.0, -4.5), pt(-8.0, -6.5)], s);
+            p.line_segment([pt(-8.0, -6.5), pt(-3.0, -6.5)], s);
+            p.line_segment([pt(-3.0, -6.5), pt(-1.0, -4.5)], s);
+        }
+        Glyph::Find => {
+            p.circle_stroke(pt(-1.0, -1.0), 5.5, s);
+            p.line_segment([pt(3.0, 3.0), pt(7.0, 7.0)], s);
+        }
+        Glyph::Fit => {
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let (x, y) = (sx * 7.0, sy * 7.0);
+                p.line_segment([pt(x, y), pt(x - sx * 4.0, y)], s);
+                p.line_segment([pt(x, y), pt(x, y - sy * 4.0)], s);
+            }
+        }
+        Glyph::Dark => {
+            p.circle_filled(pt(0.0, 0.0), 6.5, col);
+            p.circle_filled(pt(3.2, -2.6), 5.5, bg);
+        }
+        Glyph::Split => {
+            p.rect_stroke(rect(-8.0, -6.0, 8.0, 6.0), 2.0, s, egui::StrokeKind::Inside);
+            p.line_segment([pt(0.0, -6.0), pt(0.0, 6.0)], s);
+        }
+        Glyph::Menu => {
+            for y in [-5.0, 0.0, 5.0] {
+                p.line_segment([pt(-6.5, y), pt(6.5, y)], s);
+            }
+        }
+        Glyph::Collapse => {
+            p.line_segment([pt(2.5, -5.0), pt(-2.5, 0.0)], s);
+            p.line_segment([pt(-2.5, 0.0), pt(2.5, 5.0)], s);
+        }
+        Glyph::Expand => {
+            p.line_segment([pt(-2.5, -5.0), pt(2.5, 0.0)], s);
+            p.line_segment([pt(2.5, 0.0), pt(-2.5, 5.0)], s);
+        }
+        Glyph::Close => {
+            let t = Stroke::new(1.2, col);
+            p.line_segment([pt(-3.0, -3.0), pt(3.0, 3.0)], t);
+            p.line_segment([pt(3.0, -3.0), pt(-3.0, 3.0)], t);
+        }
+        Glyph::Minimise => {
+            p.line_segment([pt(-3.5, 0.0), pt(3.5, 0.0)], Stroke::new(1.2, col));
+        }
+        Glyph::Maximise => {
+            p.rect_stroke(rect(-3.0, -3.0, 3.0, 3.0), 0.5, Stroke::new(1.2, col), egui::StrokeKind::Inside);
+        }
+    }
+}
+
+/// ADR-092: one rail item: a line icon over a small caption, a soft
+/// rounded hover, and a pine wash when selected.
+fn rail_item(ui: &mut egui::Ui, g: Glyph, caption: &str, selected: bool, dark: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ICON_RAIL_W - 10.0, 46.0), egui::Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 8.0, pine_wash_color(dark));
+    } else if resp.hovered() {
+        p.rect_filled(rect, 8.0, surface_container_high_color(dark));
+    }
+    let ink = if selected { accent_color(dark) } else { ink2_color(dark) };
+    paint_glyph(p, rect.center_top() + egui::vec2(0.0, 15.0), g, ink, surface_container_color(dark));
+    p.text(
+        rect.center_bottom() - egui::vec2(0.0, 5.0),
+        Align2::CENTER_BOTTOM,
+        caption,
+        FontId::proportional(10.0),
+        ink,
+    );
+    resp
+}
+
+/// ADR-092: macOS-style traffic lights at the start of the title row.
+/// Close, minimise and maximise; the glyphs show while the cluster is
+/// hovered, as on macOS.
+fn traffic_lights(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, TAB_STRIP_H - 4.0), egui::Sense::hover());
+    let group_hover = ctx
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| rect.expand(4.0).contains(p));
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let items = [
+        (Color32::from_rgb(255, 95, 87), Glyph::Close, "Close window"),
+        (Color32::from_rgb(254, 188, 46), Glyph::Minimise, "Minimise"),
+        (Color32::from_rgb(40, 200, 64), Glyph::Maximise, if maximized { "Restore" } else { "Maximise" }),
+    ];
+    let cy = rect.center().y;
+    for (i, (col, g, tip)) in items.into_iter().enumerate() {
+        let c = egui::pos2(rect.left() + 8.0 + i as f32 * 18.0, cy);
+        let hit = egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0));
+        let resp = ui.interact(hit, ui.make_persistent_id(("traffic", i)), egui::Sense::click());
+        let p = ui.painter();
+        p.circle_filled(c, 6.0, col);
+        if group_hover {
+            paint_glyph(p, c, g, Color32::from_black_alpha(150), col);
+        }
+        if resp.on_hover_text(tip).clicked() {
+            match i {
+                0 => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                1 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
+            }
+        }
+    }
+    let _ = dark;
+}
+
 fn toggle_chip(ui: &mut egui::Ui, label: &str, on: bool, dark: bool) -> egui::Response {
     let mut btn = egui::Button::new(if on {
         egui::RichText::new(label).strong().color(accent_color(dark))
@@ -428,6 +590,14 @@ fn app_visuals(dark: bool) -> egui::Visuals {
     // 12 retired with the pill.
     visuals.window_corner_radius = egui::CornerRadius::same(8);
     visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    // ADR-092: mac-style controls. Buttons are flat text with a soft
+    // rounded hover and no border; only frames keep a hairline.
+    visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    visuals.widgets.hovered.bg_fill = surface_container_high_color(dark);
+    visuals.widgets.hovered.weak_bg_fill = surface_container_high_color(dark);
+    visuals.widgets.active.bg_fill = pine_wash_color(dark);
+    visuals.widgets.active.weak_bg_fill = pine_wash_color(dark);
     for widget in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -435,8 +605,16 @@ fn app_visuals(dark: bool) -> egui::Visuals {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(4);
-        widget.bg_stroke = Stroke::new(1.0, hairline_color(dark));
+        widget.corner_radius = egui::CornerRadius::same(6);
+    }
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, hairline_color(dark));
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.bg_stroke = Stroke::NONE;
     }
     visuals
 }
@@ -5000,8 +5178,6 @@ pub struct PdfViewerApp {
     toast_exit: Vec<(Toast, f64)>,
     /// ADR-083: the one running OCR job: source path and result channel.
     ocr_job: Option<(PathBuf, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
-    /// Width of the toolbar buttons inside the title row, last frame (ADR-088).
-    toolbar_w: f32,
     /// ADR-086: saved figure pins (index loaded from `pins_dir()`).
     pins: Vec<crate::pins::PinRecord>,
     /// ADR-086: decoded pin thumbnails, keyed by pin id (lazy).
@@ -5591,7 +5767,6 @@ impl PdfViewerApp {
             toasts: Vec::new(),
             toast_exit: Vec::new(),
             ocr_job: None,
-            toolbar_w: 560.0,
             pins: crate::pins::load_records(&crate::pins::pins_dir()),
             pin_textures: HashMap::new(),
             pins_open: false,
@@ -9770,7 +9945,6 @@ impl PdfViewerApp {
         };
         self.selftest_find_bar_count = count.clone();
         let query_nonempty = !self.tabs[self.active].search.query.trim().is_empty();
-        let bar_w = ctx.content_rect().width().max(340.0);
         let mut action = SearchAction::None;
         let mut query_changed = false;
         let mut toggle_options = false;
@@ -9791,6 +9965,10 @@ impl PdfViewerApp {
                     ui.disable();
                 }
                 ui.multiply_opacity(fade);
+                // ADR-092: size from this panel, not the window: the
+                // bar sits beside the side panels.
+                let bar_w = ui.max_rect().width();
+                let compact = bar_w < 560.0;
                 frame.show(ui, |ui| {
                     ui.set_width(bar_w - 16.0);
                     ui.horizontal(|ui| {
@@ -9813,6 +9991,10 @@ impl PdfViewerApp {
                             scope_toggle = true;
                         }
                         let tab = &mut self.tabs[self.active];
+                        // ADR-092: the field takes what is left after
+                        // reserving room for count + Next/Prev/Options.
+                        let reserve = if compact { 230.0 } else { 330.0 };
+                        let field_w = (ui.available_width() - reserve).clamp(90.0, 480.0);
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut tab.search.query)
                                 .hint_text(if global {
@@ -9820,7 +10002,7 @@ impl PdfViewerApp {
                                 } else {
                                     "Search in document"
                                 })
-                                .desired_width((bar_w - 560.0).clamp(140.0, 480.0))
+                                .desired_width(field_w)
                                 .id_source("find_field"),
                         );
                         if self.focus_search {
@@ -9848,14 +10030,14 @@ impl PdfViewerApp {
                             ui.label(&count);
                         }
                         if ui
-                            .add_enabled(query_nonempty, egui::Button::new("\u{2228} Next"))
+                            .add_enabled(query_nonempty, egui::Button::new(if compact { "\u{2228}" } else { "\u{2228} Next" }))
                             .on_hover_text("Next match (Enter / F3)")
                             .clicked()
                         {
                             action = SearchAction::Next;
                         }
                         if ui
-                            .add_enabled(query_nonempty, egui::Button::new("\u{2227} Previous"))
+                            .add_enabled(query_nonempty, egui::Button::new(if compact { "\u{2227}" } else { "\u{2227} Previous" }))
                             .on_hover_text("Previous match (Shift+Enter / Shift+F3)")
                             .clicked()
                         {
@@ -9863,7 +10045,7 @@ impl PdfViewerApp {
                         }
                         if ui
                             .add(
-                                egui::Button::new("Options \u{2228}")
+                                egui::Button::new(if compact { "\u{22ef}" } else { "Options \u{2228}" })
                                     .selected(self.find.ui == FindUi::Options),
                             )
                             .on_hover_text("All documents, match case, results panel")
@@ -25612,9 +25794,13 @@ impl eframe::App for PdfViewerApp {
                 )
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
+                        // ADR-092: macOS-style traffic lights (close,
+                        // minimise, maximise) lead the title row.
+                        traffic_lights(ui, &ctx, self.dark_mode);
                         // ADR-069: the tab strip is the custom title bar;
                         // reserve room for the three window controls.
-                        let reserve = 84.0 + 3.0 * 30.0 + self.toolbar_w;
+                        // ADR-092: traffic lights + "+" + drag margin.
+                        let reserve = 84.0 + 40.0;
                         let (tab_w, visible_n) =
                             tab_layout(ui.available_width(), self.tabs.len(), reserve);
                         let mut visible: Vec<usize> = (0..visible_n.min(self.tabs.len())).collect();
@@ -25734,168 +25920,11 @@ impl eframe::App for PdfViewerApp {
                         if self.tabs.is_empty() {
                             ui.label("No PDF open");
                         }
-        if !self.fullscreen {
-            let has_annotations = !self.tabs[self.active].highlights.is_empty();
-            let marked = {
-                let tab = &self.tabs[self.active];
-                self.store.has(&tab.path, tab.page)
-            };
-            let find_open = self.find.is_open();
-            let tb = ui.scope(|ui| {
-                    ui.horizontal_centered(|ui| {
-                        toolbar_count += 1;
-                        if ui
-                            .button("Open")
-                            .on_hover_text("Open PDF (Ctrl+O)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::Open;
-                        }
-                        toolbar_count += 1;
-                        if ui
-                            .add(egui::Button::new("Find").selected(find_open))
-                            .on_hover_text("Find in this document (/)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleFind;
-                        }
-                        toolbar_count += 1;
-                        if ui
-                            .add(
-                                egui::Button::new(if marked {
-                                    "\u{2605} Bookmarked"
-                                } else {
-                                    "\u{2606} Bookmark"
-                                })
-                                .selected(marked),
-                            )
-                            .on_hover_text("Bookmark current page (Ctrl+D)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleBookmark;
-                        }
-                        toolbar_count += 1;
-                        ui.menu_button("Fit", |ui| {
-                            if ui
-                                .selectable_label(
-                                    matches!(self.tabs[self.active].zoom, ZoomMode::FitWidth),
-                                    "Fit width (W)",
-                                )
-                                .clicked()
-                            {
-                                action = ToolbarAction::FitWidth;
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(
-                                    matches!(self.tabs[self.active].zoom, ZoomMode::FitPage),
-                                    "Fit page (P)",
-                                )
-                                .clicked()
-                            {
-                                action = ToolbarAction::ZoomFitPage;
-                                ui.close();
-                            }
-                            if ui.button("Actual size 100%").clicked() {
-                                action = ToolbarAction::ZoomActual;
-                                ui.close();
-                            }
-                        })
-                        .response
-                        .on_hover_text("Fit page to pane");
-                        toolbar_count += 1;
-                        if toggle_chip(ui, "Dark", self.dark_mode, self.dark_mode)
-                            .on_hover_text("Dark mode (Ctrl+Shift+D)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleDark;
-                        }
-                        toolbar_count += 1;
-                        if toggle_chip(ui, "Split", self.split.is_some(), self.dark_mode)
-                            .on_hover_text("Split view (Ctrl+\\)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleSplit;
-                        }
-                        toolbar_count += 1;
-                        ui.menu_button("\u{2630}", |ui| {
-                            if ui.button("Rotate").clicked() {
-                                action = ToolbarAction::RotateCw;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(
-                                    has_annotations,
-                                    egui::Button::new("Export notes\u{2026} (Ctrl+Shift+E)"),
-                                )
-                                .on_disabled_hover_text("No annotations to export")
-                                .clicked()
-                            {
-                                action = ToolbarAction::ExportNotes;
-                                ui.close();
-                            }
-                            if ui.button("Document info (Ctrl+Shift+I)").clicked() {
-                                action = ToolbarAction::DocInfo;
-                                ui.close();
-                            }
-                            if ui.button("Shortcuts (Ctrl+/)").clicked() {
-                                action = ToolbarAction::OpenHelp;
-                                ui.close();
-                            }
-                            if ui.button("Settings (Ctrl+,)").clicked() {
-                                action = ToolbarAction::OpenSettings;
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui
-                                .button("Print\u{2026} (Ctrl+P)")
-                                .on_hover_text("OS print dialog (via evince or okular)")
-                                .clicked()
-                            {
-                                print_request = true;
-                                ui.close();
-                            }
-                            if ui
-                                .button("Figure pin\u{2026} (Alt+K)")
-                                .on_hover_text("Drag a rectangle over a figure to pin it")
-                                .clicked()
-                            {
-                                pin_request = true;
-                                ui.close();
-                            }
-                            if ui.button("Figure pins").clicked() {
-                                pins_window_request = true;
-                                ui.close();
-                            }
-                        })
-                        .response
-                        .on_hover_text("Menu");
-                    });
-            });
-            self.toolbar_w = tb.response.rect.width();
-        }
                         // ADR-069: window controls (no OS title bar) and
                         // a drag region over the empty strip. Double-
                         // click toggles maximise, as a title bar does.
                         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let ctl = |t: &str| {
-                                egui::Button::new(t).min_size(egui::vec2(28.0, 24.0))
-                            };
-                            if ui.add(ctl("\u{00d7}")).on_hover_text("Close window").clicked() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            let max_glyph = if maximized { "\u{2750}" } else { "\u{25a1}" };
-                            if ui
-                                .add(ctl(max_glyph))
-                                .on_hover_text(if maximized { "Restore" } else { "Maximise" })
-                                .clicked()
-                            {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                            }
-                            if ui.add(ctl("\u{2013}")).on_hover_text("Minimise").clicked() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                            }
                             let drag = ui.allocate_response(
                                 egui::vec2(ui.available_width().max(0.0), TAB_STRIP_H - 4.0),
                                 egui::Sense::click_and_drag(),
@@ -26101,16 +26130,6 @@ impl eframe::App for PdfViewerApp {
 
         self.toolbar_control_count = toolbar_count;
         self.selftest_dark_toggle_shown = toolbar_count == 7;
-        self.apply_toolbar_action(&ctx, action);
-        if print_request {
-            self.print_current(&ctx);
-        }
-        if pin_request && !self.tabs.is_empty() {
-            self.arm_pin_crop(&ctx);
-        }
-        if pins_window_request {
-            self.pins_open = true;
-        }
 
         // --- results panel (ADR-057: only on explicit expand) --
         // One panel, both scopes: field + segmented scope +
@@ -26578,59 +26597,208 @@ impl eframe::App for PdfViewerApp {
             let mut rail_click: Option<LeftTab> = None;
             let mut chevron = false;
             let mut rail_btn_rects: Vec<(LeftTab, egui::Rect)> = Vec::new();
+            // ADR-092: the tools live in the rail with the views, as
+            // line icons plus small captions (no chunky buttons).
+            let has_annotations = !self.tabs[self.active].highlights.is_empty();
+            let marked = {
+                let tab = &self.tabs[self.active];
+                self.store.has(&tab.path, tab.page)
+            };
+            let find_open = self.find.is_open();
+            let dark = self.dark_mode;
             let resp = egui::Panel::left("icon_rail")
                 .resizable(false)
                 .exact_size(ICON_RAIL_W)
                 .frame(
                     egui::Frame::new()
-                        .fill(surface_container_color(self.dark_mode))
+                        .fill(surface_container_color(dark))
                         .inner_margin(egui::Margin::symmetric(4, 8)),
                 )
                 .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        for (glyph, label, tab, badge) in [
-                            ("Pages", "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0usize),
-                            ("Outline", "Outline (Ctrl+2)", LeftTab::Contents, 0),
-                            ("Notes", "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
-                            ("Marks", "Bookmarks (Ctrl+4)", LeftTab::Bookmarks, bookmarks_n),
-                        ] {
-                            // ADR-071: text captions; the count reads
-                            // "Notes 3" and the tooltip says what it is.
-                            let text = if badge > 0 {
-                                format!("{glyph} {badge}")
-                            } else {
-                                glyph.to_string()
-                            };
-                            let btn_resp = ui
-                                .add(
-                                    egui::Button::new(egui::RichText::new(text).size(11.5))
-                                        .selected(cur == tab && !self.sidebar_collapsed)
-                                        .min_size(egui::vec2(ICON_RAIL_W - 10.0, 36.0)),
+                    let body_h = (ui.available_height() - 52.0).max(0.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(body_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                for (glyph, label, tab, badge) in [
+                                    (Glyph::Pages, "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0usize),
+                                    (Glyph::Outline, "Outline (Ctrl+2)", LeftTab::Contents, 0),
+                                    (Glyph::Notes, "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
+                                    (Glyph::Marks, "Bookmarks (Ctrl+4)", LeftTab::Bookmarks, bookmarks_n),
+                                ] {
+                                    let caption = if badge > 0 {
+                                        format!("{} {badge}", label.split(' ').next().unwrap_or(""))
+                                    } else {
+                                        label.split(' ').next().unwrap_or("").to_string()
+                                    };
+                                    let r = rail_item(
+                                        ui,
+                                        glyph,
+                                        &caption,
+                                        cur == tab && !self.sidebar_collapsed,
+                                        dark,
+                                    )
+                                    .on_hover_text(label);
+                                    rail_btn_rects.push((tab, r.rect));
+                                    if r.clicked() {
+                                        rail_click = Some(tab);
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                ui.separator();
+                                toolbar_count += 1;
+                                if rail_item(ui, Glyph::Open, "Open", false, dark)
+                                    .on_hover_text("Open PDF (Ctrl+O)")
+                                    .clicked()
+                                {
+                                    action = ToolbarAction::Open;
+                                }
+                                toolbar_count += 1;
+                                if rail_item(ui, Glyph::Find, "Find", find_open, dark)
+                                    .on_hover_text("Find in this document (/)")
+                                    .clicked()
+                                {
+                                    action = ToolbarAction::ToggleFind;
+                                }
+                                toolbar_count += 1;
+                                if rail_item(
+                                    ui,
+                                    Glyph::Bookmark,
+                                    if marked { "Saved" } else { "Mark" },
+                                    marked,
+                                    dark,
                                 )
-                                .on_hover_text(label);
-                            rail_btn_rects.push((tab, btn_resp.rect));
-                            if btn_resp.clicked() {
-                                rail_click = Some(tab);
-                            }
-                            ui.add_space(4.0);
-                        }
-                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                            let glyph = if self.sidebar_collapsed {
-                                "\u{00bb}"
-                            } else {
-                                "\u{00ab}"
-                            };
-                            if ui
-                                .add(egui::Button::new(glyph).min_size(egui::vec2(36.0, 36.0)))
-                                .on_hover_text("Collapse / expand panel (Ctrl+Alt+S)")
+                                .on_hover_text("Bookmark current page (Ctrl+D)")
                                 .clicked()
-                            {
-                                chevron = true;
-                            }
+                                {
+                                    action = ToolbarAction::ToggleBookmark;
+                                }
+                                toolbar_count += 1;
+                                let fit_r = rail_item(ui, Glyph::Fit, "Fit", false, dark)
+                                    .on_hover_text("Fit and zoom");
+                                egui::Popup::menu(&fit_r).show(|ui| {
+                                    if ui
+                                        .selectable_label(
+                                            matches!(self.tabs[self.active].zoom, ZoomMode::FitWidth),
+                                            "Fit width (W)",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = ToolbarAction::FitWidth;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            matches!(self.tabs[self.active].zoom, ZoomMode::FitPage),
+                                            "Fit page (P)",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = ToolbarAction::ZoomFitPage;
+                                        ui.close();
+                                    }
+                                    if ui.button("Actual size 100%").clicked() {
+                                        action = ToolbarAction::ZoomActual;
+                                        ui.close();
+                                    }
+                                });
+                                toolbar_count += 1;
+                                if rail_item(ui, Glyph::Dark, "Dark", self.dark_mode, dark)
+                                    .on_hover_text("Dark mode (Ctrl+Shift+D)")
+                                    .clicked()
+                                {
+                                    action = ToolbarAction::ToggleDark;
+                                }
+                                toolbar_count += 1;
+                                if rail_item(ui, Glyph::Split, "Split", self.split.is_some(), dark)
+                                    .on_hover_text("Split view (Ctrl+\\)")
+                                    .clicked()
+                                {
+                                    action = ToolbarAction::ToggleSplit;
+                                }
+                                toolbar_count += 1;
+                                let more_r = rail_item(ui, Glyph::Menu, "More", false, dark)
+                                    .on_hover_text("Menu");
+                                egui::Popup::menu(&more_r).show(|ui| {
+                                    if ui.button("Rotate").clicked() {
+                                        action = ToolbarAction::RotateCw;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            has_annotations,
+                                            egui::Button::new("Export notes\u{2026} (Ctrl+Shift+E)"),
+                                        )
+                                        .on_disabled_hover_text("No annotations to export")
+                                        .clicked()
+                                    {
+                                        action = ToolbarAction::ExportNotes;
+                                        ui.close();
+                                    }
+                                    if ui.button("Document info (Ctrl+Shift+I)").clicked() {
+                                        action = ToolbarAction::DocInfo;
+                                        ui.close();
+                                    }
+                                    if ui.button("Shortcuts (Ctrl+/)").clicked() {
+                                        action = ToolbarAction::OpenHelp;
+                                        ui.close();
+                                    }
+                                    if ui.button("Settings (Ctrl+,)").clicked() {
+                                        action = ToolbarAction::OpenSettings;
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .button("Print\u{2026} (Ctrl+P)")
+                                        .on_hover_text("OS print dialog (via evince or okular)")
+                                        .clicked()
+                                    {
+                                        print_request = true;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button("Figure pin\u{2026} (Alt+K)")
+                                        .on_hover_text("Drag a rectangle over a figure to pin it")
+                                        .clicked()
+                                    {
+                                        pin_request = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Figure pins").clicked() {
+                                        pins_window_request = true;
+                                        ui.close();
+                                    }
+                                });
+                            });
                         });
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                        let (g, caption) = if self.sidebar_collapsed {
+                            (Glyph::Expand, "Show")
+                        } else {
+                            (Glyph::Collapse, "Hide")
+                        };
+                        if rail_item(ui, g, caption, false, dark)
+                            .on_hover_text("Collapse / expand panel (Ctrl+Alt+S)")
+                            .clicked()
+                        {
+                            chevron = true;
+                        }
                     });
                 });
             rail_rect = resp.response.rect;
+            // Toolbar actions from the rail apply here (after the rail
+            // has drawn them), as the old toolbar did.
+            self.apply_toolbar_action(&ctx, action);
+            if print_request {
+                self.print_current(&ctx);
+            }
+            if pin_request && !self.tabs.is_empty() {
+                self.arm_pin_crop(&ctx);
+            }
+            if pins_window_request {
+                self.pins_open = true;
+            }
             // ADR-067: one pine 3px bar slides to the active rail tab
             // (shared curve, 120 ms) instead of appearing per button.
             if let Some((_, r)) = rail_btn_rects.iter().find(|(t, _)| *t == cur) {
