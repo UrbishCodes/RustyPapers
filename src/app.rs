@@ -168,6 +168,51 @@ const SCRUB_THUMB_H: f32 = 16.0;
 /// Motion tokens: drawer/panel 150 ms, rail 120 ms, rest instant.
 const MOTION_PANEL_SECS: f32 = 0.150;
 const MOTION_RAIL_SECS: f32 = 0.120;
+/// ADR-067: one shared duration + curve for new UI tweens (fades,
+/// toasts, wash, rail slide). Scrub, panel resize and text selection
+/// never use it: they track the pointer 1:1.
+const MOTION_SECS: f32 = 0.150;
+
+/// Ease-out cubic — the single curve every new tween uses.
+fn motion_ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Eased 0..=1 presence for a boolean state (fade in / fade out).
+fn motion_fade(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 {
+    motion_ease(ctx.animate_bool_with_time(id, on, secs))
+}
+
+/// Timed move from one value to another on the shared curve. Retargeting
+/// mid-flight starts from the current value, so it never jumps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tween {
+    from: f32,
+    to: f32,
+    start: f64,
+    secs: f32,
+}
+
+impl Tween {
+    fn new(at: f32, now: f64, secs: f32) -> Self {
+        Self { from: at, to: at, start: now, secs }
+    }
+    fn value(&self, now: f64) -> f32 {
+        let t = ((now - self.start) as f32 / self.secs).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * motion_ease(t)
+    }
+    fn retarget(&mut self, to: f32, now: f64) {
+        if (to - self.to).abs() > 0.01 {
+            self.from = self.value(now);
+            self.to = to;
+            self.start = now;
+        }
+    }
+    fn settled(&self, now: f64) -> bool {
+        (now - self.start) as f32 >= self.secs
+    }
+}
 
 fn app_visuals(dark: bool) -> egui::Visuals {
     let mut visuals = if dark {
@@ -4686,6 +4731,13 @@ pub struct PdfViewerApp {
     settings_open: bool,
     help_open: bool,
     toasts: Vec<Toast>,
+    /// ADR-067: toasts fading out after expiry/dismiss, with start time.
+    toast_exit: Vec<(Toast, f64)>,
+    /// ADR-067: rail indicator slide (y of the active rail button).
+    rail_slide: Option<Tween>,
+    /// ADR-067: (tab id, dark, split) last frame, and the wash start.
+    wash_key: Option<(u64, bool, bool)>,
+    wash_start: Option<f64>,
     next_toast_id: u64,
     /// A toast queued where no ctx was available (password clobber,
     /// failed global reopen, settings save error) — drained at the
@@ -5255,6 +5307,10 @@ impl PdfViewerApp {
             settings_open: false,
             help_open: false,
             toasts: Vec::new(),
+            toast_exit: Vec::new(),
+            rail_slide: None,
+            wash_key: None,
+            wash_start: None,
             next_toast_id: 1,
             pending_toast: None,
             next_undo_id: 1,
@@ -8797,12 +8853,34 @@ impl PdfViewerApp {
         self.help_open = open;
     }
 
+    /// ADR-067: toasts in `prev` that are no longer live start their
+    /// fade-out at `now`.
+    fn retire_toasts(&mut self, prev: &[Toast], now: f64) {
+        for t in prev {
+            let live = self.toasts.iter().any(|x| x.id == t.id);
+            let fading = self.toast_exit.iter().any(|(x, _)| x.id == t.id);
+            if !live && !fading {
+                self.toast_exit.push((t.clone(), now));
+            }
+        }
+    }
+
     fn show_toasts(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
+        let before = self.toasts.clone();
         self.toasts = live_toasts(&self.toasts, now);
-        if self.toasts.is_empty() {
+        // ADR-067: expired toasts fade out for MOTION_SECS.
+        self.toast_exit
+            .retain(|(_, start)| now - *start < MOTION_SECS as f64);
+        self.retire_toasts(&before, now);
+        if self.toasts.is_empty() && self.toast_exit.is_empty() {
             return;
         }
+        if !self.toast_exit.is_empty() {
+            ctx.request_repaint();
+        }
+        let shown_before = self.toasts.clone();
+        let exits = self.toast_exit.clone();
         let toasts = self.toasts.clone();
         let mut dismiss: Option<u64> = None;
         let mut undo_entry: Option<u64> = None;
@@ -8811,9 +8889,18 @@ impl PdfViewerApp {
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     for toast in &toasts {
+                        let a = motion_fade(
+                            ctx,
+                            egui::Id::unique(("toast-in", toast.id)),
+                            true,
+                            MOTION_SECS,
+                        );
                         egui::Frame::new()
-                            .fill(ui.visuals().window_fill)
-                            .stroke(ui.visuals().window_stroke)
+                            .fill(ui.visuals().window_fill.gamma_multiply(a))
+                            .stroke(Stroke::new(
+                                1.0,
+                                ui.visuals().window_stroke.color.gamma_multiply(a),
+                            ))
                             .corner_radius(8.0)
                             .inner_margin(egui::Margin::symmetric(10, 7))
                             .shadow(egui::Shadow {
@@ -8823,6 +8910,7 @@ impl PdfViewerApp {
                                 color: Color32::from_black_alpha(36),
                             })
                             .show(ui, |ui| {
+                                ui.multiply_opacity(a);
                                 ui.horizontal(|ui| {
                                     ui.label(&toast.message);
                                     // Undo by entry identity (L2):
@@ -8844,11 +8932,28 @@ impl PdfViewerApp {
                             });
                         ui.add_space(6.0);
                     }
+                    for (t, start) in &exits {
+                        let a = 1.0 - motion_ease(((now - start) as f32) / MOTION_SECS);
+                        egui::Frame::new()
+                            .fill(ui.visuals().window_fill.gamma_multiply(a))
+                            .stroke(Stroke::new(
+                                1.0,
+                                ui.visuals().window_stroke.color.gamma_multiply(a),
+                            ))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.multiply_opacity(a);
+                                ui.label(&t.message);
+                            });
+                        ui.add_space(6.0);
+                    }
                 });
             });
         if let Some(id) = dismiss {
             self.toasts.retain(|t| t.id != id);
         }
+        self.retire_toasts(&shown_before, now);
         if let Some(entry_id) = undo_entry {
             self.undo_entry_by_id(ctx, entry_id);
         }
@@ -8980,10 +9085,18 @@ impl PdfViewerApp {
     /// the panel. Typing searches live (ADR-060); Enter steps.
     fn show_find_bar(&mut self, ctx: &egui::Context) {
         self.selftest_find_bar_shown = false;
-        if self.tabs.is_empty() || !self.find.bar_shown(self.fullscreen) {
+        // ADR-067: the bar fades and rises on open, fades on close.
+        // While closing it draws inert: no input, no hit rects.
+        let open = !self.tabs.is_empty() && self.find.bar_shown(self.fullscreen);
+        let fade = motion_fade(ctx, egui::Id::unique("find-bar-fade"), open, MOTION_SECS);
+        if self.tabs.is_empty() || (!open && fade <= 0.001) {
             self.find_bar_rect = None;
             self.find_options_rect = None;
             return;
+        }
+        if !open {
+            self.find_bar_rect = None;
+            self.find_options_rect = None;
         }
         // Options click-away closes only the dropdown.
         if self.find.ui == FindUi::Options {
@@ -9039,6 +9152,7 @@ impl PdfViewerApp {
             // row (ADR-061/063).
             -(STATUS_H + SCRUB_BAR_H + 12.0)
         };
+        let bottom = bottom + (1.0 - fade) * 8.0;
         let mut action = SearchAction::None;
         let mut query_changed = false;
         let mut toggle_options = false;
@@ -9056,7 +9170,9 @@ impl PdfViewerApp {
         let bar_resp = egui::Area::new(egui::Id::unique("find_bar"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, bottom))
             .order(egui::Order::Foreground)
+            .interactable(open)
             .show(ctx, |ui| {
+                ui.multiply_opacity(fade);
                 frame.show(ui, |ui| {
                     ui.set_width(bar_w - 16.0);
                     ui.horizontal(|ui| {
@@ -9134,8 +9250,8 @@ impl PdfViewerApp {
                     });
                 });
             });
-        self.find_bar_rect = Some(bar_resp.response.rect);
-        self.selftest_find_bar_shown = true;
+        self.find_bar_rect = if open { Some(bar_resp.response.rect) } else { None };
+        self.selftest_find_bar_shown = open;
         if toggle_options {
             self.find.toggle_options();
         }
@@ -10340,6 +10456,37 @@ impl eframe::App for PdfViewerApp {
         // from it (cheap — Arc-backed). Panels are shown in order on this
         // root Ui: top panels, bottom panel, side panel, central last.
         let ctx = ui.ctx().clone();
+        // ADR-067: tab switch, theme toggle and split toggle fade
+        // through a canvas-coloured wash (content cut hidden under it).
+        {
+            let now = ctx.input(|i| i.time);
+            if let Some(tab) = self.tabs.get(self.active) {
+                let key = (tab.id, self.dark_mode, self.split.is_some());
+                if self.wash_key.is_some_and(|prev| prev != key) {
+                    self.wash_start = Some(now);
+                }
+                self.wash_key = Some(key);
+            }
+            if let Some(start) = self.wash_start {
+                let p = ((now - start) as f32 / MOTION_SECS).clamp(0.0, 1.0);
+                if p >= 1.0 {
+                    self.wash_start = None;
+                } else {
+                    let a = ((1.0 - (2.0 * p - 1.0).abs()) * 0.9 * 255.0) as u8;
+                    let c = canvas_color(self.dark_mode);
+                    ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::unique("motion-wash"),
+                    ))
+                    .rect_filled(
+                        ctx.content_rect(),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a),
+                    );
+                    ctx.request_repaint();
+                }
+            }
+        }
         // ADR-015 (bug 1): paint the whole window background first, so
         // no region — in particular the strip the left rail vacates
         // while it is resized — ever depends on the GPU clear color.
@@ -25613,6 +25760,7 @@ impl eframe::App for PdfViewerApp {
             };
             let mut rail_click: Option<LeftTab> = None;
             let mut chevron = false;
+            let mut rail_btn_rects: Vec<(LeftTab, egui::Rect)> = Vec::new();
             let resp = egui::Panel::left("icon_rail")
                 .resizable(false)
                 .exact_size(ICON_RAIL_W)
@@ -25641,17 +25789,7 @@ impl eframe::App for PdfViewerApp {
                                         .min_size(egui::vec2(36.0, 36.0)),
                                 )
                                 .on_hover_text(label);
-                            if cur == tab {
-                                // Pine 3px left bar = active rail tab.
-                                ui.painter().rect_filled(
-                                    egui::Rect::from_min_size(
-                                        egui::pos2(btn_resp.rect.left() - 4.0, btn_resp.rect.top()),
-                                        egui::vec2(3.0, btn_resp.rect.height()),
-                                    ),
-                                    0.0,
-                                    accent_color(self.dark_mode),
-                                );
-                            }
+                            rail_btn_rects.push((tab, btn_resp.rect));
                             if btn_resp.clicked() {
                                 rail_click = Some(tab);
                             }
@@ -25674,6 +25812,26 @@ impl eframe::App for PdfViewerApp {
                     });
                 });
             rail_rect = resp.response.rect;
+            // ADR-067: one pine 3px bar slides to the active rail tab
+            // (shared curve, 120 ms) instead of appearing per button.
+            if let Some((_, r)) = rail_btn_rects.iter().find(|(t, _)| *t == cur) {
+                let now = ctx.input(|i| i.time);
+                let target = r.top();
+                let tw = self.rail_slide.get_or_insert(Tween::new(target, now, MOTION_RAIL_SECS));
+                tw.retarget(target, now);
+                let y = tw.value(now);
+                if !tw.settled(now) {
+                    ctx.request_repaint();
+                }
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(r.left() - 4.0, y),
+                        egui::vec2(3.0, r.height()),
+                    ),
+                    0.0,
+                    accent_color(self.dark_mode),
+                );
+            }
             if let Some(tab) = rail_click {
                 if tab == cur && !self.sidebar_collapsed {
                     self.set_sidebar_collapsed(true);
@@ -29672,5 +29830,23 @@ mod tests {
         let (_, edge) = page_edge_colors(true);
         assert!(ratio(edge, canvas_color(true)) >= 2.0, "dark edge vs canvas");
         assert!(ratio(edge, page_slab_color(true)) >= 1.3, "dark edge vs page");
+    }
+
+    #[test]
+    fn motion_curve_and_tween_adr067() {
+        assert_eq!(motion_ease(0.0), 0.0);
+        assert_eq!(motion_ease(1.0), 1.0);
+        assert!(motion_ease(0.5) > 0.5, "ease-out is front-loaded");
+        assert_eq!(motion_ease(-1.0), 0.0);
+        assert_eq!(motion_ease(2.0), 1.0);
+        let mut tw = Tween::new(100.0, 0.0, 0.15);
+        tw.retarget(200.0, 0.0);
+        assert_eq!(tw.value(0.0), 100.0);
+        assert!((tw.value(0.15) - 200.0).abs() < 1e-3);
+        assert!(tw.settled(0.15) && !tw.settled(0.05));
+        // Mid-flight retarget starts from the current value: no jump.
+        let mid = tw.value(0.05);
+        tw.retarget(50.0, 0.05);
+        assert!((tw.value(0.05) - mid).abs() < 1e-3);
     }
 }
