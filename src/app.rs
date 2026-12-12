@@ -8593,6 +8593,12 @@ impl PdfViewerApp {
     /// texture in. Scrolling the rail never renders on the UI
     /// thread. The only synchronous path left is the worker-dead /
     /// worker-failed fallback, exactly like page textures.
+    /// True while a scrub drag is in progress (ADR-063); hover
+    /// previews stay down so they never sit on the scrub gesture.
+    fn dragging_scrub_active(&self) -> bool {
+        self.scrub_drag_page.is_some()
+    }
+
     fn thumb_texture(
         tab: &mut Tab,
         ctx: &egui::Context,
@@ -26287,6 +26293,44 @@ impl eframe::App for PdfViewerApp {
                                                 if !vis.intersects(rect) {
                                                     continue;
                                                 }
+                                                // ADR-081: hover preview — the page magnified
+                                                // beside the pointer, rendered at preview width
+                                                // (not the thumbnail's bitmap, so it stays sharp).
+                                                if resp.hovered() && !self.dragging_scrub_active() {
+                                                    if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                                                        let pv_w = 320.0_f32;
+                                                        let (w_pt, h_pt) =
+                                                            self.tabs[self.active].page_size(i);
+                                                        let ppp = ctx.pixels_per_point();
+                                                        let scale = (pv_w as f64 / w_pt.max(1.0)) * ppp as f64;
+                                                        let pv_h = pv_w * (h_pt / w_pt.max(1.0)) as f32;
+                                                        let pw = Self::page_texture(
+                                                            &mut self.tabs[self.active],
+                                                            &ctx,
+                                                            i,
+                                                            scale,
+                                                        );
+                                                        egui::Area::new(egui::Id::unique("thumb-hover"))
+                                                            .fixed_pos(pos + egui::vec2(18.0, -pv_h * 0.3))
+                                                            .order(egui::Order::Tooltip)
+                                                            .interactable(false)
+                                                            .show(&ctx, |ui| {
+                                                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                                                    match pw {
+                                                                        PageTexture::Ready(tex) => {
+                                                                            ui.add(egui::Image::new((tex.id(), egui::vec2(pv_w, pv_h))));
+                                                                        }
+                                                                        _ => {
+                                                                            ui.add_sized(
+                                                                                egui::vec2(pv_w, pv_h),
+                                                                                egui::Label::new(format!("Page {} rendering\u{2026}", i + 1)),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                });
+                                                            });
+                                                    }
+                                                }
                                                 let painter = ui.painter();
                                                 if let Some(tex) = Self::thumb_texture(
                                                     &mut self.tabs[self.active],
@@ -27001,6 +27045,24 @@ impl eframe::App for PdfViewerApp {
         // active tab — split focus swaps re-target it. The find
         // bar floats above this row when open (ADR-061).
         if !self.fullscreen && !self.tabs.is_empty() {
+            // ADR-080: scrub ticks — bookmarks (accent), highlights
+            // (yellow), search hits (orange) at their page's position.
+            let scrub_ticks: Vec<(f32, u8)> = {
+                let tab = &self.tabs[self.active];
+                let n = tab.n_pages().max(1) as f32;
+                let at = |p: usize| (p as f32 + 0.5) / n;
+                let mut v: Vec<(f32, u8)> = Vec::new();
+                for b in self.store.get(&tab.path) {
+                    v.push((at(b.page), 0));
+                }
+                for h in &tab.highlights {
+                    v.push((at(h.page), 1));
+                }
+                for (p, _) in &tab.search.matches {
+                    v.push((at(*p), 2));
+                }
+                v
+            };
             let (frac, label, dragging) = {
                 let tab = &self.tabs[self.active];
                 let dragging = self.scrub_drag_page.is_some();
@@ -27060,6 +27122,21 @@ impl eframe::App for PdfViewerApp {
                                 fill,
                                 SCRUB_TRACK_H / 2.0,
                                 accent_color(self.dark_mode),
+                            );
+                        }
+                        for (t, kind) in &scrub_ticks {
+                            let x = track.left() + t * track.width();
+                            let color = match kind {
+                                0 => accent_color(self.dark_mode),
+                                1 => Color32::from_rgb(0xff, 0xd7, 0x5e),
+                                _ => Color32::from_rgb(0xff, 0x9f, 0x1c),
+                            };
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x, track.top() - 3.0),
+                                    egui::pos2(x, track.bottom() + 3.0),
+                                ],
+                                Stroke::new(2.0, color),
                             );
                         }
                         let thumb = egui::Rect::from_center_size(
