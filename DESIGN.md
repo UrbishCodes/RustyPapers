@@ -165,4 +165,7 @@ placeholder `#2e2e31`; dark viewport wash alpha 36.
 - One-click OCR on the scanned-page banner, via ocrmypdf (ADR-083).
 - Find expands glossary abbreviations both ways (ADR-084).
 - Ctrl+P opens the OS print dialog (evince or okular) (ADR-085).
-- Figure pins: storage layer only; UI pending (ADR-086).
+- Figure pins: Alt+K (or menu) crops a dragged figure to a PNG;
+  "Figure pins" lists them with Delete (ADR-086).
+- Zoom ladder tops out at 800%; large pages clamp to the GPU
+  texture limit (ADR-087).

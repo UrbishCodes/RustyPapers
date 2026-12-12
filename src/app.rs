@@ -767,15 +767,48 @@ fn chars_in_rect(rects: &[Rect], sel: Rect) -> (usize, usize) {
         (start, end)
     }
 }
+/// ADR-087: the largest texture side the GPU backend accepts (wgpu
+/// validation limit on the test machine; 8192 is the common minimum).
+pub const MAX_TEXTURE_DIM: f64 = 8192.0;
+
+/// ADR-087: clamp a render scale so the page's longer side, in points,
+/// stays within `MAX_TEXTURE_DIM` pixels. Pure, unit-tested.
+pub fn clamp_texture_scale(scale: f64, longest_pt: f64) -> f64 {
+    if longest_pt <= 0.0 {
+        return scale;
+    }
+    scale.min(MAX_TEXTURE_DIM / longest_pt)
+}
+
+/// ADR-086: map a screen-space selection inside `draw` (the page's
+/// on-screen rect) to pixel coordinates of a `w x h` page image.
+/// Returns `(x, y, w, h)`, rounded and clamped to the image.
+pub fn pin_crop_pixels(sel: egui::Rect, draw: egui::Rect, w: usize, h: usize) -> (usize, usize, usize, usize) {
+    if draw.width() <= 0.0 || draw.height() <= 0.0 {
+        return (0, 0, 0, 0);
+    }
+    let sx = w as f32 / draw.width();
+    let sy = h as f32 / draw.height();
+    let x0 = ((sel.min.x - draw.min.x) * sx).round().clamp(0.0, w as f32) as usize;
+    let y0 = ((sel.min.y - draw.min.y) * sy).round().clamp(0.0, h as f32) as usize;
+    let x1 = ((sel.max.x - draw.min.x) * sx).round().clamp(0.0, w as f32) as usize;
+    let y1 = ((sel.max.y - draw.min.y) * sy).round().clamp(0.0, h as f32) as usize;
+    (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+}
+
 /// Zoom ladder (percent). Finer than the old ±25% jumps: zooming out from
 /// FitWidth goes to the ladder step below the ACTUAL fit zoom, never
-/// blindly to 75% (2026-12-09 user report). Range 25–400% (ADR-024):
-/// 25% is the low end of Mistral's 25–6400% display range; the high
-/// end stays 400% — a full page rasterised at 6400% would be ~8 GB of
-/// RGBA per page (595pt × 64 ≈ 38k px wide), which no LRU can hold,
-/// so 6400% waits on progressive rendering (Mistral Tier 0, not built).
-const ZOOM_LADDER: [f32; 14] = [
+/// blindly to 75% (2026-12-09 user report). Range 25–800% (ADR-087):
+/// the top was 400% (ADR-024). 800% is the ceiling for whole-page
+/// textures: a Letter page is ~4760 x 6736 px (~128 MB RGBA), which the
+/// render cache holds two of (see `render::capacity_for`). A page whose
+/// longer side times the scale exceeds `MAX_TEXTURE_DIM` is clamped
+/// (`clamp_texture_scale`), so the displayed zoom stops short of the
+/// ladder value for large pages. Real zoom past that needs tiled
+/// rendering, which is not built.
+const ZOOM_LADDER: [f32; 16] = [
     25.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 125.0, 150.0, 175.0, 200.0, 300.0, 400.0,
+    600.0, 800.0,
 ];
 
 fn zoom_step_in(pct: f32) -> f32 {
@@ -783,7 +816,7 @@ fn zoom_step_in(pct: f32) -> f32 {
         .iter()
         .copied()
         .find(|&s| s > pct + 0.5)
-        .unwrap_or(400.0)
+        .unwrap_or(800.0)
 }
 
 fn zoom_step_out(pct: f32) -> f32 {
@@ -4955,6 +4988,16 @@ pub struct PdfViewerApp {
     toast_exit: Vec<(Toast, f64)>,
     /// ADR-083: the one running OCR job: source path and result channel.
     ocr_job: Option<(PathBuf, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
+    /// ADR-086: saved figure pins (index loaded from `pins_dir()`).
+    pins: Vec<crate::pins::PinRecord>,
+    /// ADR-086: decoded pin thumbnails, keyed by pin id (lazy).
+    pin_textures: HashMap<u64, egui::TextureHandle>,
+    /// ADR-086: the "Figure pins" window is open.
+    pins_open: bool,
+    /// ADR-086: crop mode armed (Alt+K / menu); the next drag is the crop.
+    pin_crop_armed: bool,
+    /// ADR-086: drag in progress (start, current) in screen points.
+    pin_drag: Option<(egui::Pos2, egui::Pos2)>,
     /// ADR-067: rail indicator slide (y of the active rail button).
     rail_slide: Option<Tween>,
     /// ADR-067: (tab id, dark, split) last frame, and the wash start.
@@ -5533,6 +5576,11 @@ impl PdfViewerApp {
             toasts: Vec::new(),
             toast_exit: Vec::new(),
             ocr_job: None,
+            pins: crate::pins::load_records(&crate::pins::pins_dir()),
+            pin_textures: HashMap::new(),
+            pins_open: false,
+            pin_crop_armed: false,
+            pin_drag: None,
             rail_slide: None,
             wash_key: None,
             wash_start: None,
@@ -6980,6 +7028,188 @@ impl PdfViewerApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.ocr_job = None;
             }
+        }
+    }
+
+    /// ADR-086: arm crop mode; the next drag over a page is the figure.
+    fn arm_pin_crop(&mut self, ctx: &egui::Context) {
+        self.pin_crop_armed = true;
+        self.pin_drag = None;
+        self.push_toast(ctx, "Drag over a figure to pin it. Esc cancels.", false);
+    }
+
+    /// ADR-086: full-window drag layer while crop mode is armed.
+    fn show_pin_crop(&mut self, ctx: &egui::Context) {
+        if !self.pin_crop_armed {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pin_crop_armed = false;
+            self.pin_drag = None;
+            return;
+        }
+        let screen = ctx.content_rect();
+        let mut finished: Option<egui::Rect> = None;
+        egui::Area::new(egui::Id::unique("pin-crop-layer"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 0.0, Color32::from_black_alpha(70));
+                if resp.drag_started() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        self.pin_drag = Some((pos, pos));
+                    }
+                }
+                if resp.dragged() {
+                    if let (Some(d), Some(pos)) = (self.pin_drag.as_mut(), resp.interact_pointer_pos()) {
+                        d.1 = pos;
+                    }
+                }
+                if let Some((a, b)) = self.pin_drag {
+                    let r = egui::Rect::from_two_pos(a, b);
+                    painter.rect_stroke(
+                        r,
+                        0.0,
+                        Stroke::new(2.0, accent_color(false)),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if resp.drag_stopped() {
+                    if let Some((a, b)) = self.pin_drag.take() {
+                        finished = Some(egui::Rect::from_two_pos(a, b));
+                    }
+                }
+            });
+        if let Some(r) = finished {
+            self.pin_crop_armed = false;
+            self.finish_pin_crop(ctx, r);
+        }
+    }
+
+    /// ADR-086: crop the dragged rectangle out of the page it sits on,
+    /// rendered at 2x in the light palette (figures keep their colours),
+    /// save as PNG, and list it. A drag off any page cancels.
+    fn finish_pin_crop(&mut self, ctx: &egui::Context, drag: egui::Rect) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let best = tab
+            .page_draw_rects
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (i, drag.intersect(*d).area()))
+            .filter(|(_, a)| *a > 0.0)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+        let (Some(page), true) = (best, drag.width() >= 8.0 && drag.height() >= 8.0) else {
+            self.push_toast(ctx, "Pin cancelled: drag over a page", false);
+            return;
+        };
+        let draw = tab.page_draw_rects[page];
+        let sel = drag.intersect(draw);
+        let rotation = tab.rotation;
+        let source = tab
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(pg) = tab.doc.page(page) else {
+            self.push_toast(ctx, "Pin failed: page not readable", false);
+            return;
+        };
+        let Ok(img) = pg.render(2.0, rotation) else {
+            self.push_toast(ctx, "Pin failed: page did not render", false);
+            return;
+        };
+        let (x, y, w, h) = pin_crop_pixels(sel, draw, img.width, img.height);
+        if w == 0 || h == 0 {
+            self.push_toast(ctx, "Pin cancelled: empty selection", false);
+            return;
+        }
+        let (cw, ch, rgba) = crate::pins::crop_rgba(&img.rgba, img.width, img.height, x, y, w, h);
+        let id = self.pins.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        let png = format!("{id}.png");
+        let dir = crate::pins::pins_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|_| crate::pins::write_png(&dir.join(&png), cw, ch, &rgba))
+        {
+            self.push_toast(ctx, format!("Pin failed: {e}"), false);
+            return;
+        }
+        let rec = crate::pins::PinRecord {
+            id,
+            source,
+            page,
+            w: cw as u32,
+            h: ch as u32,
+            png,
+        };
+        self.pins.push(rec);
+        if let Err(e) = crate::pins::save_records(&dir, &self.pins) {
+            self.push_toast(ctx, format!("Pin saved for this session only: {e}"), false);
+        } else {
+            self.push_toast(ctx, format!("Pinned figure from page {}", page + 1), false);
+        }
+        self.pins_open = true;
+    }
+
+    /// ADR-086: the "Figure pins" list: thumbnail, source and page,
+    /// delete. Thumbnails decode from the PNGs on first show.
+    fn show_pins_window(&mut self, ctx: &egui::Context) {
+        if !self.pins_open {
+            return;
+        }
+        let dir = crate::pins::pins_dir();
+        for rec in &self.pins {
+            if self.pin_textures.contains_key(&rec.id) {
+                continue;
+            }
+            if let Ok((w, h, rgba)) = crate::pins::read_png(&dir.join(&rec.png)) {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                let tex = ctx.load_texture(format!("pin-{}", rec.id), img, egui::TextureOptions::LINEAR);
+                self.pin_textures.insert(rec.id, tex);
+            }
+        }
+        let mut open = true;
+        let mut delete: Option<u64> = None;
+        egui::Window::new("Figure pins")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(320.0)
+            .show(ctx, |ui| {
+                if self.pins.is_empty() {
+                    ui.label("No figure pins yet. Press Alt+K, then drag over a figure.");
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for rec in &self.pins {
+                        ui.horizontal_top(|ui| {
+                            if let Some(tex) = self.pin_textures.get(&rec.id) {
+                                ui.add(egui::Image::new(tex).max_width(200.0));
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(format!("{} \u{00b7} p.{}", rec.source, rec.page + 1));
+                                if ui.button("Delete").clicked() {
+                                    delete = Some(rec.id);
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+            });
+        self.pins_open = open;
+        if let Some(id) = delete {
+            self.pins.retain(|p| p.id != id);
+            self.pin_textures.remove(&id);
+            let dir = crate::pins::pins_dir();
+            if let Some(png) = dir.join(format!("{id}.png")).to_str() {
+                let _ = std::fs::remove_file(png);
+            }
+            let _ = crate::pins::save_records(&dir, &self.pins);
         }
     }
 
@@ -8598,7 +8828,15 @@ impl PdfViewerApp {
     /// The canvas matches on this — it never blocks waiting for a
     /// render. The cache key carries the rotation (ADR-016) and the
     /// mode (ADR-026): a rotated or dark page is a different texture.
-    fn page_texture(tab: &mut Tab, ctx: &egui::Context, page: usize, scale: f64) -> PageTexture {
+    fn page_texture(tab: &mut Tab, ctx: &egui::Context, page: usize, requested: f64) -> PageTexture {
+        // ADR-087: the texture side limit caps the render scale per page.
+        let scale = match tab.doc.page(page) {
+            Some(pg) => {
+                let (w, h) = pg.size();
+                clamp_texture_scale(requested, w.max(h))
+            }
+            None => requested,
+        };
         let key = (page, (scale * 32.0).round() as u32, tab.rotation, tab.dark);
         if let Some(h) = tab.render_cache.get(&key) {
             return PageTexture::Ready(h.clone());
@@ -17406,7 +17644,7 @@ impl eframe::App for PdfViewerApp {
                         // the scrollbar measurement.
                         let ti = self.selftest_v16_tab;
                         let tab = &mut self.tabs[ti];
-                        tab.set_zoom(ZoomMode::Fixed(400.0));
+                        tab.set_zoom(ZoomMode::Fixed(800.0));
                         tab.zoom_in();
                         let cap = tab.effective_zoom_pct();
                         tab.set_zoom(ZoomMode::Fixed(25.0));
@@ -17416,11 +17654,11 @@ impl eframe::App for PdfViewerApp {
                         let (eff_page, fitp, fitw) =
                             (tab.effective_zoom_pct(), tab.fit_page_pct, tab.fit_zoom_pct);
                         eprintln!(
-                            "[selftest] step110 clamps cap={cap:.1}% (expect 400) floor={floor:.1}% (expect 25) fitpage eff={eff_page:.1}% fit_page={fitp:.1}% fit_width={fitw:.1}%"
+                            "[selftest] step110 clamps cap={cap:.1}% (expect 800) floor={floor:.1}% (expect 25) fitpage eff={eff_page:.1}% fit_page={fitp:.1}% fit_width={fitw:.1}%"
                         );
-                        if (cap - 400.0).abs() > 0.5 {
+                        if (cap - 800.0).abs() > 0.5 {
                             eprintln!(
-                                "[selftest] step110 FAIL: zoom-in past 400% landed {cap:.1}%"
+                                "[selftest] step110 FAIL: zoom-in past 800% landed {cap:.1}%"
                             );
                         }
                         if (floor - 25.0).abs() > 0.5 {
@@ -24461,6 +24699,12 @@ impl eframe::App for PdfViewerApp {
         {
             self.print_current(&ctx);
         }
+        // ADR-086: Alt+K arms figure-pin crop (drag over a figure).
+        if !self.tabs.is_empty()
+            && ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift)
+        {
+            self.arm_pin_crop(&ctx);
+        }
         // ADR-057: reconcile the window find session (adopt
         // restored find, retarget on focus move) before keys.
         self.sync_find_session();
@@ -25300,6 +25544,8 @@ impl eframe::App for PdfViewerApp {
         self.show_settings_window(&ctx);
         self.show_help_window(&ctx);
         self.poll_ocr(&ctx);
+        self.show_pins_window(&ctx);
+        self.show_pin_crop(&ctx);
         self.show_toasts(&ctx);
 
         // --- tab strip ----------------------------------------------------
@@ -25676,6 +25922,8 @@ impl eframe::App for PdfViewerApp {
         // with the field focused.
         let mut action = ToolbarAction::None;
         let mut print_request = false;
+        let mut pin_request = false;
+        let mut pins_window_request = false;
         let mut toolbar_count = 0usize;
         if !self.fullscreen {
             let has_annotations = !self.tabs[self.active].highlights.is_empty();
@@ -25805,6 +26053,18 @@ impl eframe::App for PdfViewerApp {
                                 print_request = true;
                                 ui.close();
                             }
+                            if ui
+                                .button("Figure pin\u{2026} (Alt+K)")
+                                .on_hover_text("Drag a rectangle over a figure to pin it")
+                                .clicked()
+                            {
+                                pin_request = true;
+                                ui.close();
+                            }
+                            if ui.button("Figure pins").clicked() {
+                                pins_window_request = true;
+                                ui.close();
+                            }
                         })
                         .response
                         .on_hover_text("Menu");
@@ -25816,6 +26076,12 @@ impl eframe::App for PdfViewerApp {
         self.apply_toolbar_action(&ctx, action);
         if print_request {
             self.print_current(&ctx);
+        }
+        if pin_request && !self.tabs.is_empty() {
+            self.arm_pin_crop(&ctx);
+        }
+        if pins_window_request {
+            self.pins_open = true;
         }
 
         // --- results panel (ADR-057: only on explicit expand) --
@@ -28036,14 +28302,41 @@ mod tests {
     // --- Cursor-centered Ctrl+wheel zoom (ADR-024) ----------------------
 
     #[test]
-    fn zoom_ladder_range_is_25_to_400() {
-        // Ladder ends clamp: no step above 400, none below 25.
-        assert_eq!(zoom_step_in(400.0), 400.0);
+    fn texture_scale_is_capped_by_gpu_side_limit() {
+        // Letter page at 800%: 612pt * 8 = 4896 px, under the limit.
+        assert_eq!(clamp_texture_scale(8.0, 792.0), 8.0);
+        // 1200pt page at 800%: 9600 px would exceed 8192; cap to 8192/1200.
+        let capped = clamp_texture_scale(8.0, 1200.0);
+        assert!((1200.0 * capped - 8192.0).abs() < 1e-6);
+        assert_eq!(clamp_texture_scale(2.0, 0.0), 2.0);
+    }
+
+    #[test]
+    fn pin_crop_maps_screen_selection_to_pixels() {
+        let draw = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(200.0, 400.0));
+        // Image is 2x the on-screen page (render at 2.0 vs fit at 1.0).
+        let sel = egui::Rect::from_min_max(egui::pos2(150.0, 100.0), egui::pos2(200.0, 150.0));
+        assert_eq!(pin_crop_pixels(sel, draw, 400, 800), (100, 100, 100, 100));
+        // Selection hanging off the page is clamped to it.
+        let off = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 1000.0));
+        assert_eq!(pin_crop_pixels(off, draw, 400, 800), (0, 0, 400, 800));
+        // Degenerate draw rect never panics.
+        let zero = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(0.0, 0.0));
+        assert_eq!(pin_crop_pixels(sel, zero, 10, 10), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn zoom_ladder_range_is_25_to_800() {
+        // Ladder ends clamp: no step above 800, none below 25.
+        assert_eq!(zoom_step_in(400.0), 600.0);
+        assert_eq!(zoom_step_in(800.0), 800.0);
+        assert_eq!(zoom_step_out(600.0), 400.0);
         assert_eq!(zoom_step_out(25.0), 25.0);
         // The new low end is reachable from the old floor.
         assert_eq!(zoom_step_out(50.0), 25.0);
         assert_eq!(zoom_step_in(25.0), 50.0);
         assert_eq!(zoom_step_in(399.0), 400.0);
+        assert_eq!(zoom_step_in(799.0), 800.0);
         assert_eq!(zoom_step_out(26.0), 25.0);
     }
 

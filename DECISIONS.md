@@ -5209,6 +5209,29 @@ off-black grey as before.
   PNG name). Writes use a temp file and rename.
 - PNG I/O goes through cairo (`write_png`/`read_png`), already a
   dependency. Crop is a pure RGBA helper, clamped to the source.
-- NOT yet wired into the UI: no crop overlay, no menu item, no
-  "Figure pins" window. Those are the next step. Missing or corrupt
-  index reads as an empty list, never an error at startup.
+- Wired (2026-12-12): Alt+K or menu "Figure pin… (Alt+K)" arms crop
+  mode; a drag over a page is cropped from that page rendered at 2x
+  in the light palette (figures keep their colours), saved as PNG
+  and listed. Esc cancels. Drags off any page or under 8 px cancel.
+  Menu "Figure pins" opens the list: thumbnail, source and page,
+  Delete (removes the PNG and index entry). Missing or corrupt index
+  reads as an empty list, never an error at startup.
+- Crop math is pure (`pin_crop_pixels`), unit-tested.
+- Not done: pins are not yet reopenable into the source document, and
+  there is no export or drag-out.
+
+## ADR-087: Zoom to 800%, texture side clamp (2026-12-12)
+- Zoom ladder now tops out at 800% (was 400%). Above 400% the
+  whole-page texture is the constraint: a Letter page at 800% is
+  ~4760 x 6736 px (~128 MB RGBA).
+- Render cache floor drops from 8 to 2 for entries over 64 MiB, so
+  two such pages (~256 MB) stay resident, not eight (~1 GiB).
+- A wgpu texture side limit (8192 px) is enforced per page:
+  `clamp_texture_scale` caps the render scale so the longer side in
+  pixels stays within `MAX_TEXTURE_DIM`. Without it a 1200 pt page at
+  800% (9600 px) panicked the viewer on the test machine. Large pages
+  therefore show less than the ladder value. Verified under Xvfb:
+  800% on the test page no longer crashes.
+- Not done: tiled or progressive rendering. Real zoom beyond the
+  texture limit needs tiles. Cost at 800% is one full-page render per
+  visible page; no tiles, so zoom-in is slow on big pages.

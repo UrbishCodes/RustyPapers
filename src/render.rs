@@ -53,7 +53,9 @@ pub const TEXTURE_BUDGET: usize = 384 * 1024 * 1024;
 /// floor holds it at 8; at DPR 2 (~128 MB) likewise 8 — bounded,
 /// instead of 24 entries approaching 2.9 GiB. Pure, unit-tested.
 pub fn capacity_for(entry_bytes: usize) -> usize {
-    let floor = 8;
+    // ADR-087: above 64 MiB an entry (a whole page at ~800%) gets a
+    // floor of 2, not 8: 8 such pages would be ~1 GiB of textures.
+    let floor = if entry_bytes > 64 * 1024 * 1024 { 2 } else { 8 };
     let fit = TEXTURE_BUDGET / 2 / entry_bytes.max(1);
     fit.max(floor).min(MAX_RENDER_CACHE)
 }
@@ -795,11 +797,11 @@ mod tests {
         let zoom_400 = 2380 * 3368 * 4; // ~32 MB
         assert_eq!(capacity_for(zoom_400), 8, "raw fit 6, floor 8");
         let dpr2_400 = 4760 * 6736 * 4; // ~128 MB
-        assert_eq!(capacity_for(dpr2_400), 8, "floor, not 24 (~2.9 GiB)");
+        assert_eq!(capacity_for(dpr2_400), 2, "huge entries: floor 2 (ADR-087)");
         // Mid-size entries scale with the budget: 192 MiB / 16 MiB.
         assert_eq!(capacity_for(16 * 1024 * 1024), 12);
         assert_eq!(capacity_for(0), MAX_RENDER_CACHE);
-        assert_eq!(capacity_for(usize::MAX), 8);
+        assert_eq!(capacity_for(usize::MAX), 2);
     }
 
     #[test]
