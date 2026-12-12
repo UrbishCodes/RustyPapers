@@ -3172,6 +3172,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
         "Copy selection / copy as citation",
     ),
     ("System", "Ctrl+Shift+I", "Document info"),
+    ("System", "Ctrl+P", "Print (OS print dialog)"),
     ("System", "Ctrl+,", "Settings"),
     ("System", "Ctrl+/", "Keyboard shortcuts"),
     (
@@ -6980,6 +6981,37 @@ impl PdfViewerApp {
                 self.ocr_job = None;
             }
         }
+    }
+
+    /// ADR-085: print through the OS print dialog. Hands the file to an
+    /// installed viewer that owns a print dialog (evince, then okular).
+    /// Without one, say so: no silent print to a default queue.
+    fn print_current(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.tabs.get(self.active).map(|t| t.path.clone()) else {
+            return;
+        };
+        let candidates: [(&str, &[&str]); 2] = [
+            ("evince", &["--print-dialog"]),
+            ("okular", &["--print"]),
+        ];
+        for (bin, args) in candidates {
+            match std::process::Command::new(bin).args(args).arg(&path).spawn() {
+                Ok(_) => {
+                    self.push_toast(ctx, format!("Print dialog opened in {bin}"), false);
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    self.push_toast(ctx, format!("Print failed: {e}"), false);
+                    return;
+                }
+            }
+        }
+        self.push_toast(
+            ctx,
+            "No print dialog found: install evince or okular",
+            false,
+        );
     }
 
     fn set_dark_mode(&mut self, dark: bool, ctx: &egui::Context) {
@@ -24423,6 +24455,12 @@ impl eframe::App for PdfViewerApp {
         }
         let has_tabs = !self.tabs.is_empty();
         let focused = ctx.memory(|m| m.focused().is_some());
+        // ADR-085: Ctrl+P prints (OS print dialog, see print_current).
+        if !self.tabs.is_empty()
+            && ctx.input(|i| i.key_pressed(egui::Key::P) && i.modifiers.ctrl && !i.modifiers.shift)
+        {
+            self.print_current(&ctx);
+        }
         // ADR-057: reconcile the window find session (adopt
         // restored find, retarget on focus move) before keys.
         self.sync_find_session();
@@ -25637,6 +25675,7 @@ impl eframe::App for PdfViewerApp {
         // Highlight is Alt-drag/popover/H). Find opens the drawer
         // with the field focused.
         let mut action = ToolbarAction::None;
+        let mut print_request = false;
         let mut toolbar_count = 0usize;
         if !self.fullscreen {
             let has_annotations = !self.tabs[self.active].highlights.is_empty();
@@ -25758,9 +25797,14 @@ impl eframe::App for PdfViewerApp {
                                 ui.close();
                             }
                             ui.separator();
-                            // Honest absence: visible, greyed, "not yet".
-                            let _ =
-                                ui.add_enabled(false, egui::Button::new("Print \u{2014} not yet"));
+                            if ui
+                                .button("Print\u{2026} (Ctrl+P)")
+                                .on_hover_text("OS print dialog (via evince or okular)")
+                                .clicked()
+                            {
+                                print_request = true;
+                                ui.close();
+                            }
                         })
                         .response
                         .on_hover_text("Menu");
@@ -25770,6 +25814,9 @@ impl eframe::App for PdfViewerApp {
         self.toolbar_control_count = toolbar_count;
         self.selftest_dark_toggle_shown = toolbar_count == 7;
         self.apply_toolbar_action(&ctx, action);
+        if print_request {
+            self.print_current(&ctx);
+        }
 
         // --- results panel (ADR-057: only on explicit expand) --
         // One panel, both scopes: field + segmented scope +
