@@ -5588,3 +5588,25 @@ off-black grey as before.
   zoom. Newly opened PDFs in single view still open at 150%
   (ADR-101); Markdown/text tabs keep their font-size zoom across
   toggles, since 110/150 are page zooms.
+
+## ADR-104: Pages open centred, never clipped, v0.35.0 (2026-12-12)
+- Bug: in split view (and any zoom above fit) the page sat
+  left-aligned with its right edge clipped behind the horizontal
+  scrollbar — content is wider than the pane (page + symmetric
+  ADR-054 margins) and the default scroll offset x=0 shows the
+  left margin first. The canvas now feeds a centred horizontal
+  offset (`centered_scroll_x`) on open, on zoom change, on pane
+  resize and on split toggle (so the 110%/150% toggle zooms land
+  centred), staying armed through the zoom ease. Ctrl+wheel
+  cursor-anchored zoom still owns the offset; manual horizontal
+  panning via scrollbar/hand is preserved until the next zoom,
+  resize or toggle. Applies to single and split panes alike.
+- Root-cause refinement: the two split panes also rendered at
+  different effective widths at the same zoom — egui's default
+  side-panel frame insets the left split panel's content by 8pt
+  a side while the right CentralPanel frame was overridden to
+  zero margin, so the left canvas was 16pt narrower. The left
+  panel now uses the same zero-margin canvas frame, and entering
+  split resets the divider to exactly 50/50 (overwriting any
+  persisted position; dragging it afterwards still works), so
+  the same zoom is the same size in both panes.

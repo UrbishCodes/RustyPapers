@@ -113,7 +113,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 ## Testing
 
-- `cargo test --release` — 274 library tests + 4 binary tests +
+- `cargo test --release` — 275 library tests + 4 binary tests +
   17 render tests + 1 single-instance handoff test.
 - A scripted GUI self-test driver is built into the app
   (env-gated: `PDFVIEWER_SELFTEST=1`). The newest scripted suite
@@ -127,7 +127,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 Design and decision history live in the repo: `PRD.md`,
 `ARCHITECTURE.md`, `DESIGN.md`, `PRODUCT.md`, `DECISIONS.md`
-(103 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
+(104 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
 
 ## Status
 

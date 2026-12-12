@@ -1350,6 +1350,22 @@ fn fit_width_pct(avail_w: f32, page_w_pt: f64) -> f32 {
 /// both margins are inside the horizontal scroll range. At fit
 /// the page is narrower than the viewport and centring alone
 /// gives symmetric margins, so no extra content width is added.
+/// Horizontal scroll offset that centres the page in the pane
+/// (ADR-104): content wider than the viewport (zoom above fit,
+/// split panes at 110%) must open centred, not left-aligned with
+/// the right edge clipped. Zero when the page fits.
+fn centered_scroll_x(content_w: f32, viewport_w: f32) -> f32 {
+    ((content_w - viewport_w) / 2.0).max(0.0)
+}
+
+/// Equal split pane widths (ADR-104): entering split view always
+/// starts 50/50, so the same zoom renders the same size in both
+/// panes. The divider can still be dragged afterwards.
+fn split_equal_widths(total_w: f32) -> (f32, f32) {
+    let half = (total_w / 2.0).max(0.0);
+    (half, (total_w - half).max(0.0))
+}
+
 fn canvas_content_width(viewport_w: f32, max_page_w: f32) -> (f32, f32) {
     if max_page_w <= viewport_w {
         (viewport_w, (viewport_w - max_page_w) / 2.0)
@@ -4621,6 +4637,13 @@ struct Tab {
     canvas_content_w: f32,
     canvas_margin: f32,
     canvas_viewport_w: f32,
+    /// ADR-104: centre the page horizontally on the next canvas
+    /// frame(s) — set on open, zoom change (except Ctrl+wheel
+    /// cursor-anchored zoom), pane resize and split toggle.
+    /// Manual horizontal panning afterwards is preserved until
+    /// the next such change.
+    pending_center_x: bool,
+    last_canvas_w: f32,
     /// Left-rail collapsible sections (ADR-015): the Thumbnails view
     /// shows Bookmarks and Pages as sections with their own headers
     /// instead of bookmarks buried at the top of the rail. Per tab.
@@ -4818,6 +4841,8 @@ impl Tab {
             canvas_content_w: 0.0,
             canvas_margin: 0.0,
             canvas_viewport_w: 0.0,
+            pending_center_x: true,
+            last_canvas_w: 0.0,
             bookmarks_open: true,
             pages_open: true,
             scrub: None,
@@ -4917,6 +4942,8 @@ impl Tab {
             canvas_content_w: 0.0,
             canvas_margin: 0.0,
             canvas_viewport_w: 0.0,
+            pending_center_x: true,
+            last_canvas_w: 0.0,
             bookmarks_open: true,
             pages_open: true,
             scrub: None,
@@ -5231,6 +5258,12 @@ impl Tab {
     /// before the first layout (no draw rects yet).
     fn set_zoom(&mut self, mode: ZoomMode) {
         if self.zoom != mode {
+            // ADR-104: a zoom change re-centres the page
+            // horizontally — unless Ctrl+wheel already planted a
+            // cursor anchor, which owns the offset instead.
+            if self.zoom_anchor.is_none() {
+                self.pending_center_x = true;
+            }
             if self.zoom_anchor.is_none()
                 && self.pending_scroll_to_page.is_none()
                 && !self.pending_scroll_to_match
@@ -6273,6 +6306,9 @@ pub struct RustyPapersApp {
     sidebar_collapsed: bool,
     split_collapsed_sidebar: bool,
     split_age_frames: u8,
+    /// ADR-104: reset split-left width to exactly half on the
+    /// next layout (set when split view opens).
+    split_reset_width: bool,
     /// Split pane widths (panel rects, not canvas rects) for the
     /// 320px auto-unsplit guard.
     split_pane_widths: (f32, f32),
@@ -6913,6 +6949,7 @@ impl RustyPapersApp {
             sidebar_collapsed,
             split_collapsed_sidebar: false,
             split_age_frames: 0,
+            split_reset_width: false,
             split_pane_widths: (0.0, 0.0),
             scroll_acceleration,
             autoscroll_speed,
@@ -8392,6 +8429,7 @@ impl RustyPapersApp {
         // collapsed strip).
         let canvas_w = self.last_pane_rect[0].width();
         self.split_age_frames = 0;
+        self.split_reset_width = true;
         if canvas_w < 900.0 && !self.sidebar_collapsed {
             // Temporary, not persisted: unsplit restores the rail.
             self.sidebar_collapsed = true;
@@ -12720,10 +12758,31 @@ impl RustyPapersApp {
             tab.hand_pan_target = None;
             tab.hand_pan_settle = 0;
         }
+        // ADR-104 centering: pane resize re-centres; the feed
+        // below overrides only x (y still comes from the anchor /
+        // current offset), and stays armed through the zoom ease
+        // so the settled frame is centred too.
+        if tab.last_canvas_w > 0.0 && (avail_w - tab.last_canvas_w).abs() > 1.0 {
+            tab.pending_center_x = true;
+        }
+        tab.last_canvas_w = avail_w;
+        let center_feed = if tab.pending_center_x && tab.scrub_target.is_none() {
+            let max_page_w = sizes.iter().map(|s| s.0).fold(0.0f32, f32::max);
+            let (content_w, _) = canvas_content_width(avail_w, max_page_w);
+            let y = anchor_offset.map(|o| o.y).unwrap_or(tab.scroll_offset.y);
+            if (anim_pct - tab.effective_zoom_pct()).abs() < 0.01 {
+                tab.pending_center_x = false;
+            }
+            Some(egui::vec2(centered_scroll_x(content_w, avail_w), y))
+        } else {
+            None
+        };
         let mut area = egui::ScrollArea::new([true, true])
             .auto_shrink([false, false])
             .id_salt(canvas_salt(pane, tab.id));
-        if let Some(off) = anchor_offset {
+        if let Some(off) = center_feed {
+            area = area.scroll_offset(off);
+        } else if let Some(off) = anchor_offset {
             // Cursor-anchored zoom owns the offset this frame
             // (ADR-024) — see the feed computation above.
             area = area.scroll_offset(off);
@@ -30299,10 +30358,23 @@ impl eframe::App for RustyPapersApp {
                 } else {
                     total_w
                 });
+                if self.split_reset_width {
+                    // ADR-104: equal panes on entry — overwrite any
+                    // persisted divider position with exactly half.
+                    self.split_reset_width = false;
+                    let (half, _) = split_equal_widths(total_w);
+                    Self::drive_split_panel_width(&ctx, ui, half);
+                }
                 let left_resp = egui::Panel::left("split_left")
                     .resizable(true)
                     .default_size(total_w * 0.5)
                     .size_range(egui::Rangef::new(lo, hi.max(lo)))
+                    // ADR-104: zero inner margin, matching the
+                    // right CentralPanel. egui's default side-panel
+                    // frame insets content by 8pt a side, which
+                    // made the left canvas 16pt narrower than the
+                    // right — same zoom, visibly different widths.
+                    .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
                     .show(ui, |ui| {
                         self.show_pane(ui, &ctx, sp.left, PaneSide::Left);
                     });
@@ -30725,6 +30797,26 @@ mod tests {
         assert_eq!(resolve_zoom(ZoomMode::FitWidth, 130.0, 90.0), 130.0);
         assert_eq!(resolve_zoom(ZoomMode::FitPage, 130.0, 90.0), 90.0);
         assert_eq!(resolve_zoom(ZoomMode::Fixed(150.0), 130.0, 90.0), 150.0);
+    }
+
+    #[test]
+    fn centered_scroll_x_centres_overwide_page() {
+        // ADR-104: split pane 500 wide, page 800 at 110% with
+        // symmetric margins: content 880, offset 190 puts the
+        // page centre on the pane centre (190 + 250 = 440).
+        let (content_w, margin) = canvas_content_width(500.0, 800.0);
+        let x = centered_scroll_x(content_w, 500.0);
+        assert_eq!(x, (content_w - 500.0) / 2.0);
+        assert!((x + 250.0 - (margin + 400.0)).abs() < 0.01);
+        // Page fits: no offset, no clipping either side.
+        assert_eq!(centered_scroll_x(500.0, 500.0), 0.0);
+        assert_eq!(centered_scroll_x(400.0, 500.0), 0.0);
+        // Equal split widths at any window size (ADR-104).
+        for total in [700.0, 1280.0, 1920.0] {
+            let (l, r) = split_equal_widths(total);
+            assert_eq!(l, r);
+            assert_eq!(l + r, total);
+        }
     }
 
     #[test]
