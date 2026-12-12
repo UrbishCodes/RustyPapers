@@ -1,0 +1,17 @@
+Package: rustypapers
+Version: @VERSION@
+Section: text
+Priority: optional
+Architecture: amd64
+Maintainer: Urbish Ghimire <ghimireurbish@gmail.com>
+Installed-Size: @INSTALLED_SIZE@
+Depends: libc6 (>= 2.44), libpoppler-glib8, libglib2.0-0t64 | libglib2.0-0, libcairo2, libegl1, libwayland-client0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxi6, libxcursor1, libdbus-1-3, libfontconfig1
+Homepage: https://github.com/UrbishCodes/RustyPapers
+Description: Minimal tabbed PDF, Markdown and text viewer
+ RustyPapers is a fast, native PDF, Markdown and plain-text viewer
+ for Linux: many documents as tabs in a single window, sharp
+ Poppler rendering, and search across all open documents at once.
+ .
+ Built with Rust, egui/eframe and Poppler (libpoppler-glib).
+ Installing this package does not change the default handler for
+ PDF, Markdown or text files.

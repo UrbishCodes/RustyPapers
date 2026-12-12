@@ -14,17 +14,33 @@
 //! `read_to_string` silently dropped such handoffs); and a failed
 //! send is an error the caller reports with a non-zero exit, never a
 //! silent "file just never opens".
+//!
+//! On non-Unix platforms (Windows) there is no handoff yet: every
+//! launch runs standalone. `try_become_primary` reports that as a
+//! `BindFailed`, which `main` already handles by running without a
+//! handoff channel — so a second launch simply opens a second
+//! window instead of handing its files to the first.
 
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
+use std::sync::mpsc::Receiver;
+#[cfg(unix)]
 use std::sync::mpsc::{channel, Receiver, Sender};
+#[cfg(unix)]
 use std::time::Duration;
 
 /// Socket location, or `None` when neither XDG_RUNTIME_DIR nor a
-/// data dir is available (never a predictable /tmp path).
+/// data dir is available (never a predictable /tmp path). Always
+/// `None` on non-Unix platforms, where there is no socket handoff.
+#[cfg(unix)]
 pub fn socket_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
@@ -36,6 +52,11 @@ pub fn socket_path() -> Option<PathBuf> {
     Some(base.join("rustypapers.sock"))
 }
 
+#[cfg(not(unix))]
+pub fn socket_path() -> Option<PathBuf> {
+    None
+}
+
 pub enum PrimaryError {
     AlreadyRunning,
     BindFailed(String),
@@ -43,6 +64,7 @@ pub enum PrimaryError {
 
 /// Try to become the primary instance. On success the caller owns the
 /// listener thread and receives handed-off paths on `rx`.
+#[cfg(unix)]
 pub fn try_become_primary() -> Result<(Receiver<PathBuf>, PathBuf), PrimaryError> {
     let Some(path) = socket_path() else {
         return Err(PrimaryError::BindFailed(
@@ -107,9 +129,17 @@ pub fn try_become_primary() -> Result<(Receiver<PathBuf>, PathBuf), PrimaryError
     Ok((rx, path))
 }
 
+#[cfg(not(unix))]
+pub fn try_become_primary() -> Result<(Receiver<PathBuf>, PathBuf), PrimaryError> {
+    Err(PrimaryError::BindFailed(
+        "single-instance handoff is not implemented on this platform yet".to_string(),
+    ))
+}
+
 /// Send a path to the running primary instance. `Err` (with a
 /// human-readable message) when no primary is listening or the send
 /// fails — the caller warns and exits non-zero (L16).
+#[cfg(unix)]
 pub fn send_to_primary(path: &Path) -> Result<(), String> {
     let sock = socket_path().ok_or_else(|| {
         "no single-instance socket location (no XDG_RUNTIME_DIR or data dir)".to_string()
@@ -121,6 +151,11 @@ pub fn send_to_primary(path: &Path) -> Result<(), String> {
     s.write_all(abs.as_os_str().as_bytes())
         .and_then(|()| s.write_all(b"\n"))
         .map_err(|e| format!("handoff of {} failed: {e}", abs.display()))
+}
+
+#[cfg(not(unix))]
+pub fn send_to_primary(_path: &Path) -> Result<(), String> {
+    Err("single-instance handoff is not implemented on this platform yet".to_string())
 }
 
 #[cfg(test)]

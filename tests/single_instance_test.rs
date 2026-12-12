@@ -2,6 +2,8 @@
 //! runtime dir, a second client sends a path, the primary receives
 //! it; a second primary attempt is refused while the first lives.
 
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;

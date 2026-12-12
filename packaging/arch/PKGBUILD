@@ -1,0 +1,58 @@
+# Maintainer: Urbish Ghimire <ghimireurbish@gmail.com>
+#
+# Binary package: installs the prebuilt release tarball published
+# with each GitHub release (the same tarball that carries the
+# per-user install.sh). For a from-source build, clone the repo
+# and run `cargo build --release` instead.
+#
+# Local build (tarball next to this file, or let makepkg fetch it):
+#   makepkg -f
+# Install:
+#   sudo pacman -U rustypapers-bin-<version>-1-x86_64.pkg.tar.zst
+#
+# Installing never changes the default PDF/Markdown/text handler;
+# pacman hooks refresh the desktop and icon caches.
+
+pkgname=rustypapers-bin
+pkgver=0.35.1
+pkgrel=1
+pkgdesc="Minimal tabbed PDF, Markdown and text viewer (Poppler + egui)"
+arch=('x86_64')
+url="https://github.com/UrbishCodes/RustyPapers"
+license=('GPL-2.0-or-later')
+depends=(
+    'poppler-glib'
+    'glib2'
+    'cairo'
+    'libglvnd'
+    'wayland'
+    'libxkbcommon'
+    'libxkbcommon-x11'
+    'libx11'
+    'libxi'
+    'libxcursor'
+    'dbus'
+    'fontconfig'
+)
+provides=('rustypapers')
+conflicts=('rustypapers')
+# The tarball binary is already stripped by the release builder.
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/rustypapers-$pkgver-x86_64.tar.gz")
+sha256sums=('90f62a7134c34193500b0e373eea4ae7f58321457af1924e3b0cc14b1e028857')
+
+package() {
+    cd "$srcdir/rustypapers-$pkgver-x86_64"
+
+    install -Dm755 rustypapers "$pkgdir/usr/bin/rustypapers"
+    install -Dm644 rustypapers.desktop \
+        "$pkgdir/usr/share/applications/rustypapers.desktop"
+
+    local size
+    for size in 16 32 48 64 128 256; do
+        install -Dm644 "icons/rustypapers-$size.png" \
+            "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/rustypapers.png"
+    done
+    install -Dm644 rustypapers.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/rustypapers.svg"
+}

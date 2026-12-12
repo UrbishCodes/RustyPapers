@@ -1425,6 +1425,42 @@ impl RenderedImage {
     }
 }
 
+/// Normalise a Windows path into the part of a `file://` URI that
+/// follows the scheme, before percent-encoding:
+///
+/// - `C:\Users\a b.pdf`      -> `/C:/Users/a b.pdf`
+///   (so the URI is `file:///C:/Users/a%20b.pdf`)
+/// - `\\?\C:\Users\a.pdf`    -> `/C:/Users/a.pdf`
+///   (the verbatim prefix `canonicalize` returns is stripped)
+/// - `\\server\share\a.pdf`  -> `server/share/a.pdf`
+///   (so the URI is `file://server/share/a.pdf`)
+/// - `\\?\UNC\server\share`  -> `server/share`
+///
+/// Pure string work, unit-tested on every platform; only called on
+/// non-Unix (hence the `test` arm of the cfg).
+#[cfg(any(not(unix), test))]
+fn windows_path_for_uri(path: &str) -> String {
+    let slashed = path.replace('\\', "/");
+    // Verbatim UNC: //?/UNC/server/share/... is the UNC path
+    // //server/share/... in disguise.
+    if let Some(rest) = slashed.strip_prefix("//?/UNC/") {
+        return rest.to_string();
+    }
+    // Verbatim drive path: //?/C:/... is just C:/... .
+    let stripped = slashed.strip_prefix("//?/").unwrap_or(&slashed);
+    // UNC: //server/share/... — the authority goes straight after
+    // "file://", so drop the leading slashes.
+    if let Some(rest) = stripped.strip_prefix("//") {
+        return rest.to_string();
+    }
+    // Drive letter: C:/... needs a leading slash in a file URI.
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("/{stripped}");
+    }
+    stripped.to_string()
+}
+
 /// Build a `file://` URI, percent-encoding everything except the safe set.
 /// (Poppler takes a URI, not a bare path — spaces and non-ASCII must be encoded.)
 fn path_to_file_uri(path: &Path) -> String {
@@ -1437,8 +1473,11 @@ fn path_to_file_uri(path: &Path) -> String {
         use std::os::unix::ffi::OsStrExt;
         path.as_os_str().as_bytes().to_vec()
     };
+    // Windows paths are UTF-16; the lossy UTF-8 form is what
+    // Poppler/GLib expect in a URI, once backslashes, the drive
+    // letter and any verbatim/UNC prefix are normalised.
     #[cfg(not(unix))]
-    let bytes: Vec<u8> = path.to_string_lossy().into_owned().into_bytes();
+    let bytes: Vec<u8> = windows_path_for_uri(&path.to_string_lossy()).into_bytes();
     let mut out = String::with_capacity(bytes.len() + 7);
     out.push_str("file://");
     for &b in &bytes {
@@ -1874,6 +1913,32 @@ mod tests {
         assert_eq!(
             path_to_file_uri(Path::new("/tmp/plain.pdf")),
             "file:///tmp/plain.pdf"
+        );
+    }
+
+    #[test]
+    fn windows_path_for_uri_normalises_drive_unc_and_verbatim() {
+        // Drive letter gains the leading slash a file URI needs;
+        // backslashes become slashes (spaces are percent-encoded
+        // later, by path_to_file_uri).
+        assert_eq!(
+            windows_path_for_uri(r"C:\Users\a b\notes.pdf"),
+            "/C:/Users/a b/notes.pdf"
+        );
+        // The verbatim prefix canonicalize() returns on Windows
+        // must not leak into the URI.
+        assert_eq!(
+            windows_path_for_uri(r"\\?\C:\Users\notes.pdf"),
+            "/C:/Users/notes.pdf"
+        );
+        // UNC: the server becomes the URI authority.
+        assert_eq!(
+            windows_path_for_uri(r"\\server\share\notes.pdf"),
+            "server/share/notes.pdf"
+        );
+        assert_eq!(
+            windows_path_for_uri(r"\\?\UNC\server\share\notes.pdf"),
+            "server/share/notes.pdf"
         );
     }
 
