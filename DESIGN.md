@@ -37,11 +37,13 @@ the pill and chrome modes are deleted.
   the default drag, Alt+drag highlights, H highlights the selection,
   N notes it (ADR-089).
   Rotate has no key (ADR-066).
-- Icon rail 64: captioned view targets (Thumbnails, Outline, Notes;
-  count as "Notes 3"), a divider, then the tool row above
-  (line icons with small captions, ADR-092). One accent 3px bar slides
-  to the active tab (ADR-067/071). Collapse chevron at the bottom.
-  The rail scrolls when the window is short, so nothing is clipped.
+- Icon rail 76 (ADR-103, widened from 64): the RustyPapers logo
+  menu button (48pt crab, "Menu" caption) first, then Bookmark,
+  Outline, Notes, Thumbnails, a divider, then Open, Find, Fit,
+  Dark, Split (line icons with small captions, ADR-092). One
+  accent 3px bar slides to the active tab (ADR-067/071). Collapse
+  chevron at the bottom. The rail scrolls when the window is
+  short, so nothing is clipped.
 - Side panel 240, collapsible to the rail, resizable 180-320
   (divider commits on release, double-click collapses), width
   persists. Outline auto-syncs and scrolls into view; Notes group

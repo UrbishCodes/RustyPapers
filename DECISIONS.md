@@ -5577,3 +5577,14 @@ off-black grey as before.
   all-documents. Find bar position, per-tab find state, results
   panel, match case, next/prev and mascot search moods are
   unchanged.
+
+## ADR-103: Wider rail, prominent logo, split zoom rule, v0.35.0 (2026-12-12)
+- Icon rail widened 64 → 76pt so the logo menu button carries a
+  properly prominent 48pt crab (was 36pt); captioned rail items
+  grow with it (50pt targets). DESIGN.md layout constants updated.
+- Split zoom rule (explicit): switching into split view sets both
+  PDF panes to 110%; closing split back to single sets the active
+  PDF to 150% — on every toggle, overriding current and saved
+  zoom. Newly opened PDFs in single view still open at 150%
+  (ADR-101); Markdown/text tabs keep their font-size zoom across
+  toggles, since 110/150 are page zooms.

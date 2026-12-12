@@ -425,7 +425,10 @@ const TAB_STRIP_H: f32 = 36.0;
 /// ADR-088: toolbar now shares the title row (TAB_STRIP_H); kept for the layout asserts.
 #[cfg(test)]
 const TOOLBAR_H: f32 = 36.0;
-const ICON_RAIL_W: f32 = 64.0;
+/// Icon rail width (ADR-103): widened from 64 so the logo menu
+/// button at the top carries a properly prominent 48pt crab;
+/// captioned items below scale with it.
+const ICON_RAIL_W: f32 = 76.0;
 const SIDE_PANEL_W: f32 = 240.0;
 const DRAWER_W: f32 = 320.0;
 const STATUS_H: f32 = 28.0;
@@ -687,7 +690,7 @@ fn rail_item(
     dark: bool,
 ) -> egui::Response {
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ICON_RAIL_W - 10.0, 46.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ICON_RAIL_W - 10.0, 50.0), egui::Sense::click());
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 8.0, accent_wash_color(dark));
@@ -701,7 +704,7 @@ fn rail_item(
     };
     paint_glyph(
         p,
-        rect.center_top() + egui::vec2(0.0, 15.0),
+        rect.center_top() + egui::vec2(0.0, 17.0),
         g,
         ink,
         surface_container_color(dark),
@@ -2084,6 +2087,16 @@ fn parse_custom_zoom(text: &str) -> Option<f32> {
 
 /// Text tabs cycle font-size presets only (fit modes mean 100%
 /// there, so they would stick).
+/// ADR-103: zoom applied on split toggle — 110% entering split,
+/// 150% returning to single view.
+fn split_toggle_zoom(entering_split: bool) -> f32 {
+    if entering_split {
+        110.0
+    } else {
+        150.0
+    }
+}
+
 fn next_text_zoom_preset(current: ZoomMode) -> ZoomMode {
     match current {
         ZoomMode::Fixed(p) if p < 112.5 => ZoomMode::Fixed(125.0),
@@ -8441,10 +8454,29 @@ impl RustyPapersApp {
 
     /// Toggle split view (Ctrl+\ / F6 / status-bar button).
     fn toggle_split(&mut self) {
+        // ADR-103 zoom rule (Urbish, explicit): switching INTO
+        // split sets both PDF panes to 110%; closing split back
+        // to single sets the active PDF to 150%. Every toggle,
+        // overriding current/saved zoom. Text tabs keep their
+        // font-size zoom (110/150 are page zooms).
         if self.split.is_some() {
             self.unsplit();
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if !tab.is_text() {
+                    tab.set_zoom(ZoomMode::Fixed(split_toggle_zoom(false)));
+                }
+            }
         } else {
             self.split_view();
+            if let Some(sp) = self.split {
+                for idx in [sp.left, sp.right] {
+                    if let Some(tab) = self.tabs.get_mut(idx) {
+                        if !tab.is_text() {
+                            tab.set_zoom(ZoomMode::Fixed(split_toggle_zoom(true)));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -28844,7 +28876,7 @@ impl eframe::App for RustyPapersApp {
                                         .add(
                                             egui::Button::image(
                                                 egui::Image::new(tex)
-                                                    .fit_to_exact_size(egui::vec2(36.0, 36.0))
+                                                    .fit_to_exact_size(egui::vec2(48.0, 48.0))
                                                     .alt_text("Menu"),
                                             )
                                             .frame(false),
@@ -30914,6 +30946,9 @@ mod tests {
         assert_eq!(parse_custom_zoom("5"), Some(25.0));
         assert_eq!(parse_custom_zoom("abc"), None);
         assert_eq!(parse_custom_zoom(""), None);
+        // Split toggle zoom rule (ADR-103).
+        assert_eq!(split_toggle_zoom(true), 110.0);
+        assert_eq!(split_toggle_zoom(false), 150.0);
         // Text font presets.
         assert_eq!(
             next_text_zoom_preset(ZoomMode::FitWidth),
@@ -31819,7 +31854,7 @@ mod tests {
         // GLM layout zones are exact constants the panels use.
         assert_eq!(TAB_STRIP_H, 36.0);
         assert_eq!(TOOLBAR_H, 36.0);
-        assert_eq!(ICON_RAIL_W, 64.0);
+        assert_eq!(ICON_RAIL_W, 76.0);
         assert_eq!(SIDE_PANEL_W, 240.0);
         assert_eq!(DRAWER_W, 320.0);
         assert_eq!(STATUS_H, 28.0);
