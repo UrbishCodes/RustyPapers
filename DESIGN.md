@@ -2,7 +2,12 @@
 
 Synced 2026-12-12 to the GLM redesign (ADR-047..052), v29 fix
 round (ADR-054..056), find rework (ADR-057), v31 design
-fix round (ADR-059..063), and v31.1 colour match (ADR-064).
+fix round (ADR-059..063), v31.1 colour match (ADR-064), dark
+contrast (ADR-065), R-rotate removal (ADR-066), motion (ADR-067),
+tab identity (ADR-068), custom title bar (ADR-069), readouts
+(ADR-070), rail captions (ADR-071), window size (ADR-072), chips
+(ADR-073), split chrome (ADR-074), typed-text routing (ADR-075),
+find scope chip (ADR-076).
 One chrome;
 the pill and chrome modes are deleted.
 
@@ -10,28 +15,37 @@ the pill and chrome modes are deleted.
 - **Product:** a minimal PDF viewer — one window, tabs, sharp pages.
 - **Audience:** one user (Urbish), studying — many course PDFs, fast switching.
 - **Mood:** calm, precise, paper-like. Quiet chrome, the page is the hero.
-- **Motion:** functional only — 150ms drawer/panel/zoom, 120ms rail
-  collapse, instant everything else. No decorative animation.
+- **Motion:** functional only, one curve (ADR-067): 150ms fades,
+  toasts, wash, panel/zoom; 120ms rail collapse and rail slide.
+  Scrub, divider resize and text selection never animate.
 - **Platform:** Linux, GNOME Wayland. Theme Light/Dark/Auto (Auto
   follows the system); dark mode inverts page luminance only.
 
 ## Layout zones (exact)
-- Tab strip 36: tabs cap 180, middle ellipsis, overflow chevron,
-  drag reorder, `+` opens the file dialog.
+- Title bar = tab strip 36 (ADR-069): tabs cap 180, collision-
+  aware middle ellipsis (ADR-068), overflow chevron, drag reorder,
+  `+` opens the file dialog, then window controls at the right
+  (close, maximise, minimise); empty strip drags the window.
+  Edges and corners resize (6 px grips).
 - Toolbar 40, exactly 7 controls: Open / Find / Bookmark / Fit /
   Dark / Split / menu (Rotate, Export notes, Document info,
-  Shortcuts, Settings, Print greyed "not yet"). Tools are not
-  toolbar buttons: Select is the default drag, Alt+drag
-  highlights, H highlights the selection, N notes it.
-- Icon rail 44: T/O/N/B 36px targets, active pine 3px left bar,
-  collapse chevron at the bottom.
+  Shortcuts, Settings, Print greyed "not yet"). Dark and Split
+  show on/off as a pine chip (ADR-073). Tools are not toolbar
+  buttons: Select is the default drag, Alt+drag highlights,
+  Alt+H highlights the selection, Alt+N notes it (ADR-075).
+  Rotate has no key (ADR-066).
+- Icon rail 64: captioned targets (Pages, Outline, Notes, Marks;
+  count as "Notes 3"), one pine 3px bar that slides to the active
+  tab (ADR-067/071), collapse chevron at the bottom.
 - Side panel 240, collapsible to the rail, resizable 180-320
   (divider commits on release, double-click collapses), width
   persists. Outline auto-syncs and scrolls into view; Notes group
   by page; Bookmarks rename inline. Thumbnails are a single
   column at a fixed size (150pt, ADR-056 — no density setting),
   current page pine border + viewport overlay.
-- Find (ADR-057/060/061): compact floating bar at the BOTTOM
+- Find (ADR-057/060/061/076): scope chip "This document" /
+  "All documents" on the bar, compact floating bar at the BOTTOM
+  (fades and rises on open, inert while closing — ADR-067)
   of the window, clear of the scrub row + status strip
   (container-high, 8 radius, soft shadow; Options opens
   upward) — x, field, count, Next/Previous, Options (All
@@ -50,13 +64,16 @@ the pill and chrome modes are deleted.
   Closing the panel restores the prior split. Esc: Options,
   then scan-stop, then close. No click-away.
 - Bottom scrub bar 24 (ADR-063), its own row above the status
-  strip: `Page N / M` label (target page while dragging),
+  strip: target page label while dragging (ADR-070),
   visible track + 20x16 thumb, whole row is the hit area;
   click/drag jumps pages, history once per gesture. Targets
   the active pane in split, re-targets on focus swap.
 - Status strip 28: sole page/zoom readout — `p. N/M` (click =
-  go-to), zoom -/%/+, fit; right: document name + pages.
-- Split 50/50 (Ctrl+\), divider 25-75%, panes under 320px
+  go-to), zoom -/"Fit width 163%"/+; right: document name + pages
+  (ADR-070).
+- Split 50/50 (Ctrl+\), divider 25-75% with a visible 8 px handle
+  and a "Left · name" / "Right · name" chip on each pane (ADR-074),
+  panes under 320px
   auto-unsplit with a toast; NO title header above split
   pages (tabs name the PDF) — focus is a 2px accent ring
   inside the focused pane (ADR-062). The collapsed strip in
@@ -122,7 +139,8 @@ the pill and chrome modes are deleted.
 - Settings: one window — Theme, Rail, Reading (scroll
   acceleration, autoscroll speed), Advanced.
 - Keyboard: one binding table generates Ctrl+/ help; Ctrl+K
-  command palette; text-field focus suppresses single letters.
+  command palette. No plain letter is a command; typed text opens
+  Find seeded with the text (ADR-075).
 
 ## Never list
 - No gradients, no purple/blue identity colour, no italic-serif

@@ -5057,3 +5057,76 @@ off-black grey as before.
   the v28 bindings test entry. Rotate stays in the ☰ menu,
   unbound (`Rotate`). Reason: a typed or stray `r` must never
   change the page; keyboard leak fix (step 5) depends on this.
+
+## ADR-067: Motion — one curve, functional tweens only (2026-12-12)
+- `MOTION_SECS` 150 ms and `motion_ease` (ease-out cubic) are the
+  one curve for every new tween: `motion_fade` (bool presence),
+  `Tween` (value move, retargets without a jump).
+- Find bar: fades and rises 8 px on open, fades on close. While
+  closing it is inert (`interactable(false)`, no hit rects).
+- Toasts: fade in on show; expired or dismissed toasts fade out
+  for 150 ms (`toast_exit`).
+- Tab switch, theme toggle and split toggle: a canvas-coloured
+  wash fades up and down over 150 ms (peak alpha 0.9). The content
+  change is immediate under the wash.
+- Rail: one pine bar slides between rail tabs (120 ms) instead of
+  a bar per button.
+- Not animated: scrub drag, panel/divider resize, text selection
+  (must track the pointer 1:1). Panel width and zoom keep egui's
+  linear `animate_value_with_time`: ADR-020's zoom race depends on
+  its exact 0.0 duration, so they are left as they were.
+
+## ADR-068: Tab identity (2026-12-12)
+- `tab_labels`: middle-ellipsis as before; labels that still collide
+  get a wider budget (+12 chars), so "Lecture 01 …" and
+  "Lecture 02 …" stay distinct. Tooltip shows the full title and
+  the path.
+
+## ADR-069: Custom title bar, window controls, resize grips (2026-12-12)
+- OS decorations off (`with_decorations(false)`). The tab strip is
+  the title bar: window controls (close, maximise, minimise) at the
+  right, a drag region on the empty strip (`StartDrag`), double-
+  click toggles maximise.
+- A 6 px band on each edge/corner starts `BeginResize` on press
+  (`resize_direction_at`), with the matching resize cursor.
+- Result: two bars (title+tabs, toolbar) instead of three. The
+  toolbar is still a separate row (see delivery notes).
+
+## ADR-070: One readout per fact (2026-12-12)
+- Status strip is the sole page and zoom readout: `p. N/M`, then
+  the effective zoom ("Fit width 163%"). Fit modes live in the
+  toolbar Fit menu only; the status strip's second fit button is
+  gone.
+- Scrub row label shows only while dragging (target page).
+
+## ADR-071: Rail captions (2026-12-12)
+- Rail is 64 px wide with text captions: Pages, Outline, Notes,
+  Marks. Count badge reads "Notes 3" with the tooltip naming it.
+
+## ADR-072: Default window 1280x840 (was 1150x780) (2026-12-12)
+
+## ADR-073: Toggle chips (2026-12-12)
+- On/off toolbar state (Dark, Split) is a pine-wash fill with pine
+  text and pine outline. The stock `selected` fill was too close to
+  the toolbar to read.
+
+## ADR-074: Split chrome (2026-12-12)
+- Each split pane gets a name chip ("Left · file.pdf", pine when
+  focused). The divider gets an 8 px handle with a three-dot grip.
+  Painted after both panes so pane fills cannot cover it.
+
+## ADR-075: Typed text never reaches page commands (2026-12-12)
+- Word characters typed with no widget focused and no Ctrl/Alt are
+  typing. In that frame all single-key page commands are suppressed
+  (brackets, Space, Alt-less letters), and Find opens seeded with the
+  typed text, so "lexer" searches "lexer". A space counts as typing
+  only inside a burst (under 1 s after a word character), so Space
+  still pages down on its own.
+- Letter commands move to Alt+letter: Alt+G go to page, Alt+W fit
+  width, Alt+P fit page, Alt+H highlight, Alt+N note. Ctrl+G and
+  Ctrl+F stay. `/` is punctuation and stays plain.
+- Supersedes the single-letter rows in the shortcut table.
+
+## ADR-076: Find scope on the bar (2026-12-12)
+- The bar always names its scope: "This document" or "All
+  documents", as a chip. Clicking the chip switches scope.

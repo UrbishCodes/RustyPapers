@@ -26013,7 +26013,7 @@ impl eframe::App for PdfViewerApp {
                             };
                             let btn_resp = ui
                                 .add(
-                                    egui::Button::new(egui::RichText::new(text).strong())
+                                    egui::Button::new(egui::RichText::new(text).size(11.5))
                                         .selected(cur == tab && !self.sidebar_collapsed)
                                         .min_size(egui::vec2(ICON_RAIL_W - 10.0, 36.0)),
                                 )
