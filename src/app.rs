@@ -1104,6 +1104,14 @@ fn find_bar_count_text(
 /// (Shift+Enter on the last) and later Enters step. Pure.
 const LIVE_GLOBAL_DEBOUNCE_SECS: f64 = 0.25;
 
+/// ADR-090: per-document live find waits this long after the last
+/// keystroke. Each run walks every page of the ACTIVE document, so
+/// running it per character made fast typing stutter.
+const LIVE_LOCAL_DEBOUNCE_SECS: f64 = 0.15;
+
+/// ADR-091: height of the find row in the bottom panel stack.
+const FIND_BAR_H: f32 = 44.0;
+
 fn live_search_needed(
     committed: &str,
     query: &str,
@@ -4901,6 +4909,8 @@ pub struct PdfViewerApp {
     /// Global search mode: find searches all open PDFs at once
     /// (Ctrl+Shift+F); usable from the floating bar (ADR-057).
     global_open: bool,
+    /// ADR-090: time of the last per-document find keystroke (debounce).
+    find_local_changed_at: Option<f64>,
     global: GlobalSearchState,
     /// Fullscreen / distraction-free mode (ADR-016): all panels hidden
     /// (tab strip, toolbar, search bar, left rail, right panel, status
@@ -5543,6 +5553,7 @@ impl PdfViewerApp {
             find_pending_step: None,
             find_options_rect: None,
             global_open: false,
+            find_local_changed_at: None,
             global: GlobalSearchState::default(),
             fullscreen: false,
             tool: Tool::default(),
@@ -8730,6 +8741,40 @@ impl PdfViewerApp {
                 tab.live_search();
             }
             self.clear_other_emphasis(self.active);
+            self.find_local_changed_at = Some(ctx.input(|i| i.time));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                LIVE_LOCAL_DEBOUNCE_SECS,
+            ));
+        }
+    }
+
+    /// ADR-090: fire the debounced per-document live search, on the
+    /// ACTIVE tab only. Other documents are never scanned by typing.
+    fn pump_live_local(&mut self, ctx: &egui::Context) {
+        let Some(changed_at) = self.find_local_changed_at else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        if now - changed_at < LIVE_LOCAL_DEBOUNCE_SECS {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                LIVE_LOCAL_DEBOUNCE_SECS,
+            ));
+            return;
+        }
+        self.find_local_changed_at = None;
+        if self.tabs.is_empty() || self.global_open {
+            return;
+        }
+        let case = self.find.match_case;
+        let tab = &mut self.tabs[self.active];
+        tab.search.match_case = case;
+        if live_search_needed(
+            &tab.search.committed,
+            &tab.search.query,
+            tab.search.committed_case,
+            case,
+        ) {
+            tab.live_search();
         }
     }
 
@@ -9666,7 +9711,7 @@ impl PdfViewerApp {
     /// from the bar) carries All-documents + Match case + Show
     /// results panel, so global search is fully usable without
     /// the panel. Typing searches live (ADR-060); Enter steps.
-    fn show_find_bar(&mut self, ctx: &egui::Context) {
+    fn show_find_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.selftest_find_bar_shown = false;
         // ADR-067: the bar fades and rises on open, fades on close.
         // While closing it draws inert: no input, no hit rects.
@@ -9725,37 +9770,26 @@ impl PdfViewerApp {
         };
         self.selftest_find_bar_count = count.clone();
         let query_nonempty = !self.tabs[self.active].search.query.trim().is_empty();
-        let bar_w = (ctx.content_rect().width() - 24.0).clamp(340.0, 680.0);
-        // Bottom of the window, clear of the status strip
-        // (ADR-061); fullscreen has no strip to clear.
-        let bottom = if self.fullscreen {
-            -12.0
-        } else {
-            // Clear of the bottom stack: status strip + scrub
-            // row (ADR-061/063).
-            -(STATUS_H + SCRUB_BAR_H + 12.0)
-        };
-        let bottom = bottom + (1.0 - fade) * 8.0;
+        let bar_w = ctx.content_rect().width().max(340.0);
         let mut action = SearchAction::None;
         let mut query_changed = false;
         let mut toggle_options = false;
         let mut scope_toggle = false;
-        let frame = egui::Frame::new()
-            .fill(surface_container_high_color(self.dark_mode))
-            .stroke(Stroke::new(1.0, hairline_color(self.dark_mode)))
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .shadow(egui::Shadow {
-                offset: [0, 4],
-                blur: 16,
-                spread: 0,
-                color: Color32::from_black_alpha(48),
-            });
-        let bar_resp = egui::Area::new(egui::Id::unique("find_bar"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, bottom))
-            .order(egui::Order::Foreground)
-            .interactable(open)
-            .show(ctx, |ui| {
+        let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 6));
+        // ADR-091: the find bar is a bottom panel (between the status
+        // strip and the scrub row), not a floating Area. Pane clicks and
+        // Next/Prev can no longer land on the canvas underneath it.
+        let bar_resp = egui::Panel::bottom("find_bar")
+            .exact_size(FIND_BAR_H)
+            .frame(
+                egui::Frame::new()
+                    .fill(surface_container_color(self.dark_mode))
+                    .stroke(Stroke::new(1.0, hairline_color(self.dark_mode))),
+            )
+            .show(ui, |ui| {
+                if !open {
+                    ui.disable();
+                }
                 ui.multiply_opacity(fade);
                 frame.show(ui, |ui| {
                     ui.set_width(bar_w - 16.0);
@@ -9786,7 +9820,7 @@ impl PdfViewerApp {
                                 } else {
                                     "Search in document"
                                 })
-                                .desired_width((bar_w - 430.0).max(100.0))
+                                .desired_width((bar_w - 560.0).clamp(140.0, 480.0))
                                 .id_source("find_field"),
                         );
                         if self.focus_search {
@@ -10463,7 +10497,7 @@ impl PdfViewerApp {
         };
         let hl_color = self.highlight_color;
         let mut pending_highlight_undo: Option<UndoEntry> = None;
-        if over_canvas {
+        if over_canvas && !ctx.is_pointer_over_egui() {
             ctx.set_cursor_icon(match tool {
                 Tool::Hand => {
                     if ctx.input(|i| i.pointer.primary_down()) {
@@ -24661,6 +24695,7 @@ impl eframe::App for PdfViewerApp {
         }
         // --- global search: incremental scan, a few pages per frame ------
         self.pump_live_find(&ctx);
+        self.pump_live_local(&ctx);
         self.global_scan_step(&ctx);
         // --- background renders: drain finished worker results into the
         // texture cache (ADR-013) before the canvas runs, so textures
@@ -27614,6 +27649,8 @@ impl eframe::App for PdfViewerApp {
             self.selftest_scrub_label = label.clone();
             let mut scrub_jump: Option<(f32, bool)> = None;
             let mut scrub_released = false;
+            // ADR-091: find bar sits above the status strip, below scrub.
+            self.show_find_bar(ui, &ctx);
             let scrub_resp = egui::Panel::bottom("scrub_bar")
                 .exact_size(SCRUB_BAR_H)
                 .frame(
@@ -27872,9 +27909,6 @@ impl eframe::App for PdfViewerApp {
             }
         }
         self.show_selection_popover(&ctx);
-        // ADR-057: floating find bar floats over the canvas; it
-        // is drawn last so pane clicks/scrolls never dismiss it.
-        self.show_find_bar(&ctx);
         // The exit-fullscreen button draws above the has_tabs gate
         // (F9), so it exists in the empty state too.
         // Persist the session if anything changed this frame (open /
