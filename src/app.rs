@@ -10,6 +10,7 @@ use crate::session::{
     SessionStore,
 };
 use crate::store::{auto_label, Bookmark, BookmarkStore};
+use crate::textdoc::{self, DocKind, TextDocument};
 use egui::{Align, Align2, Color32, FontId, Stroke};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2053,6 +2054,62 @@ fn zoom_status_label(mode: ZoomMode, effective_pct: f32) -> String {
     }
 }
 
+/// ADR-101: clicking the status-strip zoom value cycles these
+/// presets in order, wrapping back to 100%.
+const ZOOM_PRESETS: [ZoomMode; 5] = [
+    ZoomMode::Fixed(100.0),
+    ZoomMode::FitWidth,
+    ZoomMode::Fixed(125.0),
+    ZoomMode::Fixed(150.0),
+    ZoomMode::FitPage,
+];
+
+/// Next zoom preset after `current`. An exact preset advances to
+/// the following one; a manual zoom (from +/- or Ctrl+wheel)
+/// advances from the nearest fixed preset, so the label keeps
+/// showing the actual percent until the click lands on a preset.
+fn next_zoom_preset(current: ZoomMode) -> ZoomMode {
+    let exact = ZOOM_PRESETS.iter().position(|p| match (p, current) {
+        (ZoomMode::Fixed(a), ZoomMode::Fixed(b)) => (a - b).abs() < 0.5,
+        (a, b) => *a == b,
+    });
+    let idx = match exact {
+        Some(i) => i,
+        None => match current {
+            ZoomMode::Fixed(p) => [0usize, 2, 3]
+                .into_iter()
+                .min_by_key(|&i| match ZOOM_PRESETS[i] {
+                    ZoomMode::Fixed(q) => ((q - p).abs() * 10.0) as i64,
+                    _ => i64::MAX,
+                })
+                .unwrap_or(0),
+            _ => 0,
+        },
+    };
+    ZOOM_PRESETS[(idx + 1) % ZOOM_PRESETS.len()]
+}
+
+/// Parse a custom zoom entry ("175", "175%") into a clamped
+/// percent (25–800, the zoom ladder's ends). None = not a number.
+fn parse_custom_zoom(text: &str) -> Option<f32> {
+    let cleaned = text.trim().trim_end_matches('%').trim();
+    cleaned
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(25.0, 800.0))
+}
+
+/// Text tabs cycle font-size presets only (fit modes mean 100%
+/// there, so they would stick).
+fn next_text_zoom_preset(current: ZoomMode) -> ZoomMode {
+    match current {
+        ZoomMode::Fixed(p) if p < 112.5 => ZoomMode::Fixed(125.0),
+        ZoomMode::Fixed(p) if p < 137.5 => ZoomMode::Fixed(150.0),
+        _ => ZoomMode::Fixed(100.0),
+    }
+}
+
 /// Self-test tolerance for the anchor check (steps 109–111,
 /// ADR-024), in rotated PDF points: the same document point must
 /// still be under the cursor after a Ctrl+wheel zoom within this.
@@ -2421,6 +2478,17 @@ fn scroll_frac_for(top: f32, bottom: f32, offset_y: f32) -> f32 {
 /// from both tops leaves pure content coordinates, and the bias
 /// cancels exactly, for live and stale viewports alike.
 fn tab_scroll_frac(tab: &Tab) -> f32 {
+    if tab.is_text() {
+        // ADR-100: the document fraction (see restore_state).
+        if let Some(frac) = tab.pending_text_scroll_frac {
+            return frac;
+        }
+        let max_off = tab.text_content_h - tab.text_view_h;
+        if max_off <= 0.0 {
+            return 0.0;
+        }
+        return (tab.scroll_offset.y / max_off).clamp(0.0, 1.0);
+    }
     if tab.pending_scroll_to_page.is_some() {
         return tab.pending_scroll_frac.unwrap_or(0.0);
     }
@@ -2471,6 +2539,9 @@ fn doc_progress_for(first_top: f32, last_bottom: f32, view_h: f32, offset_y: f32
 /// (each pane is a tab; `self.active` follows the focused pane,
 /// ADR-018) with no per-pane state of its own.
 fn doc_progress(tab: &Tab) -> f32 {
+    if tab.is_text() {
+        return tab_scroll_frac(tab);
+    }
     let n = tab.n_pages();
     if n == 0 {
         return 0.0;
@@ -3400,7 +3471,7 @@ struct FindRowStyle {
 /// fallback snippet) the row renders plain. Unit-tested on the text
 /// and the match span's colour.
 fn find_group_row_job(
-    page: usize,
+    header: &str,
     count: usize,
     snippet: &str,
     query: &str,
@@ -3409,8 +3480,8 @@ fn find_group_row_job(
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &format!(
-            "Page {} · {} match{}",
-            page + 1,
+            "{} · {} match{}",
+            header,
             count,
             if count == 1 { "" } else { "es" }
         ),
@@ -3450,11 +3521,26 @@ fn find_group_row_job(
     job
 }
 
-/// Tab-strip layout: each visible tab is capped at 180pt
-/// (including its close button), middle-ellipsis for the title.
+/// Fixed width of the three window controls (3 × 32pt buttons +
+/// gaps). The tab strip reserves this zone on the right and tabs
+/// are laid out in a separate rect that ends before it, so no
+/// number of tabs can squeeze minimise/maximise/close (the
+/// 6-PDF crowding bug, v0.35.0).
+const WINDOW_CONTROLS_W: f32 = 3.0 * 32.0 + 8.0;
+/// Width reserved inside the tab zone for the overflow menu and
+/// the "+" open button, whether or not overflow is showing.
+const TAB_STRIP_ACTIONS_W: f32 = 80.0;
+
+/// Tab-strip layout: each visible tab is capped at 180pt TOTAL
+/// (title button + close button + gaps — the strip draws exactly
+/// `tab_w` points per tab), middle-ellipsis for the title.
 /// Returns (tab width, visible count); overflow goes to the
 /// chevron menu. The active tab is always kept visible.
+/// Guarantee: `visible * tab_w + reserve <= available` whenever
+/// at least one tab is visible, so the reserve (window controls
+/// + actions) is never invaded.
 fn tab_layout(available: f32, n_tabs: usize, reserve: f32) -> (f32, usize) {
+    // (see the guarantee above)
     if n_tabs == 0 {
         return (180.0, 0);
     }
@@ -3693,13 +3779,18 @@ const BINDINGS: &[(&str, &str, &str)] = &[
         "Ctrl+W / Ctrl+Shift+T",
         "Close tab / reopen closed tab",
     ),
-    ("Tabs", "Ctrl+O / Ctrl+T", "Open PDF in a new tab"),
+    ("Tabs", "Ctrl+O / Ctrl+T", "Open file in a new tab"),
     (
         "Tabs",
         "Ctrl+1 / 2 / 3 / 4",
         "Thumbnails / Outline / Notes / Bookmarks",
     ),
     ("Tabs", "Ctrl+Shift+N", "Notes panel"),
+    (
+        "Tabs",
+        "Ctrl+Shift+PageUp / PageDown",
+        "Move tab left / right (or drag tabs to reorder)",
+    ),
     ("View", "Ctrl+\\ or F6", "Split view"),
     ("View", "F11", "Fullscreen"),
     ("View", "Ctrl+Shift+D", "Dark mode"),
@@ -3743,6 +3834,8 @@ enum PaletteAction {
     GotoPage(usize),
     SwitchTab(usize),
     OutlineJump(usize),
+    /// Jump to a Markdown block (heading) in a text tab.
+    TextBlockJump(usize),
     OpenRecent(PathBuf),
 }
 
@@ -3973,6 +4066,398 @@ fn last_leaf_path(entries: &[OutlineEntry]) -> Option<Vec<usize>> {
     }
 }
 
+// --- Markdown / plain-text rendering (ADR-100) -----------------------
+
+/// Style inputs for one text-pane frame: theme, font scale
+/// (zoom), and the find state whose matches highlight inline.
+struct TextPaneStyle {
+    dark: bool,
+    scale: f32,
+    query: String,
+    match_case: bool,
+    current: Option<usize>,
+}
+
+/// GitHub-style heading anchor slug: lowercase, spaces to
+/// hyphens, punctuation dropped.
+fn heading_slug(title: &str) -> String {
+    let mut slug = String::new();
+    for c in title.chars() {
+        if c.is_alphanumeric() {
+            slug.extend(c.to_lowercase());
+        } else if c.is_whitespace() || c == '-' || c == '_' {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
+/// Register real bold/italic font families from the system
+/// fonts, when present (ADR-100). egui's bundled proportional
+/// font has no bold/italic faces — `RichText::strong` only
+/// changes colour — so Markdown emphasis needs actual faces.
+/// DejaVu / Liberation / Noto candidates are tried in order;
+/// when none exists the families fall back to proportional and
+/// emphasis renders as colour + synthetic italics only.
+fn install_text_fonts(ctx: &egui::Context) {
+    let candidates: [(&str, &[&str]); 3] = [
+        (
+            "rp-bold",
+            &[
+                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+            ],
+        ),
+        (
+            "rp-italic",
+            &[
+                "/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-Italic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+                "/usr/share/fonts/noto/NotoSans-Italic.ttf",
+            ],
+        ),
+        (
+            "rp-bold-italic",
+            &[
+                "/usr/share/fonts/TTF/DejaVuSans-BoldOblique.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+                "/usr/share/fonts/liberation/LiberationSans-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+                "/usr/share/fonts/noto/NotoSans-BoldItalic.ttf",
+            ],
+        ),
+    ];
+    let mut fonts = egui::FontDefinitions::default();
+    let proportional = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for (family, paths) in candidates {
+        let loaded = paths.iter().find_map(|path| std::fs::read(path).ok());
+        if let Some(bytes) = loaded {
+            fonts.font_data.insert(
+                family.to_string(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            let mut members = vec![family.to_string()];
+            members.extend(proportional.iter().cloned());
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(family.into()), members);
+        } else {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(family.into()), proportional.clone());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// Font for a span at `size`: monospace for code, the registered
+/// bold/italic families for emphasis, proportional otherwise.
+fn span_font(span: &textdoc::Span, size: f32, mono: bool, force_bold: bool) -> FontId {
+    if mono || span.code {
+        return FontId::monospace(size * 0.92);
+    }
+    let bold = force_bold || span.bold;
+    let family = match (bold, span.italic) {
+        (true, true) => egui::FontFamily::Name("rp-bold-italic".into()),
+        (true, false) => egui::FontFamily::Name("rp-bold".into()),
+        (false, true) => egui::FontFamily::Name("rp-italic".into()),
+        (false, false) => egui::FontFamily::Proportional,
+    };
+    FontId::new(size, family)
+}
+
+/// Draw inline spans as a wrapped flow of labels, with find
+/// matches highlighted (current match stronger) and links
+/// clickable. `ordinal` counts matches in reading order across
+/// the whole document so the current match can be marked.
+#[allow(clippy::too_many_arguments)]
+fn show_spans(
+    ui: &mut egui::Ui,
+    spans: &[textdoc::Span],
+    size: f32,
+    mono: bool,
+    force_bold: bool,
+    style: &TextPaneStyle,
+    ordinal: &mut usize,
+    clicked_link: &mut Option<String>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+        for span in spans {
+            let segments =
+                textdoc::highlight_segments(&span.text, &style.query, style.match_case, *ordinal);
+            for (text, is_match, seg_ordinal) in segments {
+                if is_match {
+                    *ordinal = seg_ordinal + 1;
+                }
+                if text.is_empty() {
+                    continue;
+                }
+                let mut rich = egui::RichText::new(text)
+                    .font(span_font(span, size, mono, force_bold))
+                    .color(if span.link.is_some() {
+                        accent_text_color(style.dark)
+                    } else {
+                        ink_color(style.dark)
+                    });
+                if span.italic && !mono && !span.code {
+                    // The italic family already slants; egui's
+                    // synthetic italics would double-slant.
+                }
+                if span.strikethrough {
+                    rich = rich.strikethrough();
+                }
+                if span.link.is_some() {
+                    rich = rich.underline();
+                }
+                if span.code && !mono {
+                    rich = rich.background_color(surface_container_color(style.dark));
+                }
+                if is_match {
+                    rich = rich.background_color(if style.current == Some(seg_ordinal) {
+                        match_current_color(style.dark)
+                    } else {
+                        match_all_color()
+                    });
+                }
+                let label = egui::Label::new(rich).wrap_mode(egui::TextWrapMode::Wrap);
+                if let Some(dest) = &span.link {
+                    let resp = ui
+                        .add(label.sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(dest.clone());
+                    if resp.clicked() {
+                        *clicked_link = Some(dest.clone());
+                    }
+                } else {
+                    ui.add(label);
+                }
+            }
+        }
+    });
+}
+
+/// Draw one Markdown block. Blockquote depth draws a left accent
+/// rule + indent; headings scale by level with a rule under
+/// H1/H2; code sits in a framed monospace block; tables are a
+/// striped grid with a bold header row.
+fn show_md_block(
+    ui: &mut egui::Ui,
+    block: &textdoc::Block,
+    style: &TextPaneStyle,
+    ordinal: &mut usize,
+    clicked_link: &mut Option<String>,
+) {
+    let scale = style.scale;
+    let body = 15.0 * scale;
+    let quote = match block {
+        textdoc::Block::Heading { quote, .. }
+        | textdoc::Block::Paragraph { quote, .. }
+        | textdoc::Block::List { quote, .. }
+        | textdoc::Block::Code { quote, .. }
+        | textdoc::Block::Table { quote, .. } => *quote,
+        textdoc::Block::Rule => 0,
+    };
+    if quote > 0 {
+        let frame = egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 0,
+                top: 2,
+                bottom: 2,
+            })
+            .show(ui, |ui| {
+                show_md_block_inner(ui, block, style, ordinal, clicked_link, body);
+            });
+        let rect = frame.response.rect;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 2.0, rect.top()),
+                egui::pos2(rect.left() + 2.0, rect.bottom()),
+            ],
+            Stroke::new(3.0, accent_color(style.dark)),
+        );
+        return;
+    }
+    show_md_block_inner(ui, block, style, ordinal, clicked_link, body);
+}
+
+fn show_md_block_inner(
+    ui: &mut egui::Ui,
+    block: &textdoc::Block,
+    style: &TextPaneStyle,
+    ordinal: &mut usize,
+    clicked_link: &mut Option<String>,
+    body: f32,
+) {
+    let scale = style.scale;
+    match block {
+        textdoc::Block::Heading { level, spans, .. } => {
+            let size = match level {
+                1 => 26.0,
+                2 => 21.0,
+                3 => 17.5,
+                4 => 15.5,
+                5 => 14.0,
+                _ => 13.0,
+            } * scale;
+            ui.add_space(if *level <= 2 { 14.0 } else { 10.0 });
+            show_spans(ui, spans, size, false, true, style, ordinal, clicked_link);
+            if *level <= 2 {
+                ui.add_space(4.0);
+                ui.separator();
+            }
+            ui.add_space(4.0);
+        }
+        textdoc::Block::Paragraph { spans, .. } => {
+            show_spans(ui, spans, body, false, false, style, ordinal, clicked_link);
+            ui.add_space(6.0);
+        }
+        textdoc::Block::List { items, .. } => {
+            for item in items {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(item.depth as f32 * 20.0 * scale);
+                    let marker = match item.checked {
+                        Some(true) => "[x]".to_string(),
+                        Some(false) => "[ ]".to_string(),
+                        None => item.marker.clone(),
+                    };
+                    ui.add_sized(
+                        [30.0 * scale, body * 1.3],
+                        egui::Label::new(
+                            egui::RichText::new(marker)
+                                .font(FontId::monospace(body * 0.85))
+                                .color(if item.checked == Some(true) {
+                                    accent_text_color(style.dark)
+                                } else {
+                                    ink2_color(style.dark)
+                                }),
+                        ),
+                    );
+                    ui.vertical(|ui| {
+                        show_spans(
+                            ui,
+                            &item.spans,
+                            body,
+                            false,
+                            false,
+                            style,
+                            ordinal,
+                            clicked_link,
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+            }
+            ui.add_space(6.0);
+        }
+        textdoc::Block::Code { lang, text, .. } => {
+            egui::Frame::new()
+                .fill(surface_container_low_color(style.dark))
+                .stroke(Stroke::new(1.0, hairline_color(style.dark)))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    if !lang.is_empty() {
+                        ui.label(
+                            egui::RichText::new(lang.clone())
+                                .size(11.0 * scale)
+                                .color(ink2_color(style.dark)),
+                        );
+                        ui.add_space(2.0);
+                    }
+                    for line in text.trim_end_matches('\n').lines() {
+                        if line.is_empty() {
+                            ui.allocate_exact_size(
+                                egui::vec2(1.0, body * 1.15),
+                                egui::Sense::hover(),
+                            );
+                        } else {
+                            let span = textdoc::Span {
+                                text: line.to_string(),
+                                ..Default::default()
+                            };
+                            show_spans(
+                                ui,
+                                &[span],
+                                body * 0.9,
+                                true,
+                                false,
+                                style,
+                                ordinal,
+                                clicked_link,
+                            );
+                        }
+                    }
+                });
+            ui.add_space(8.0);
+        }
+        textdoc::Block::Table { head, rows, .. } => {
+            let cols = head
+                .len()
+                .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+            if cols > 0 {
+                egui::Grid::new(ui.next_auto_id())
+                    .num_columns(cols)
+                    .striped(true)
+                    .spacing([14.0 * scale, 6.0])
+                    .show(ui, |ui| {
+                        for cell in head {
+                            ui.vertical(|ui| {
+                                ui.set_max_width(240.0 * scale);
+                                show_spans(
+                                    ui,
+                                    cell,
+                                    body * 0.95,
+                                    false,
+                                    true,
+                                    style,
+                                    ordinal,
+                                    clicked_link,
+                                );
+                            });
+                        }
+                        ui.end_row();
+                        for row in rows {
+                            for cell in row {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width(240.0 * scale);
+                                    show_spans(
+                                        ui,
+                                        cell,
+                                        body * 0.95,
+                                        false,
+                                        false,
+                                        style,
+                                        ordinal,
+                                        clicked_link,
+                                    );
+                                });
+                            }
+                            ui.end_row();
+                        }
+                    });
+            }
+            ui.add_space(8.0);
+        }
+        textdoc::Block::Rule => {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+        }
+    }
+}
+
 struct Tab {
     /// Process-wide unique identity (ADR-021): every Tab gets one at
     /// construction, so per-tab egui state (the canvas ScrollArea
@@ -3998,7 +4483,30 @@ struct Tab {
     /// the status-bar title read it from here; the tab strip keeps
     /// the filename (two documents can share a metadata title).
     metadata: pdf::DocumentMetadata,
-    doc: pdf::Document,
+    /// Which kind of document this tab holds (ADR-100): PDF,
+    /// Markdown (rendered preview), or plain text. Exactly one of
+    /// `doc` / `text` is `Some`, matching the kind.
+    kind: DocKind,
+    doc: Option<pdf::Document>,
+    /// Parsed Markdown / plain-text document (ADR-100); `None`
+    /// for PDF tabs.
+    text: Option<TextDocument>,
+    /// Find matches for a text tab, parallel to
+    /// `search.matches` (which carries the count/cursor the find
+    /// UI already drives): byte ranges + block/line jump targets.
+    text_matches: Vec<textdoc::TextMatch>,
+    /// Scroll the text canvas to this block (Markdown) or line
+    /// (plain text) — outline clicks and match jumps set it, the
+    /// text canvas consumes it.
+    pending_scroll_to_block: Option<usize>,
+    /// Scroll the text canvas to this fraction of the document
+    /// (session restore, Home/End, scrub) — consumed by the text
+    /// canvas once it knows the content height.
+    pending_text_scroll_frac: Option<f32>,
+    /// Last laid-out text content/viewport heights, for the
+    /// scroll fraction the session and scrub bar read.
+    text_content_h: f32,
+    text_view_h: f32,
     page: usize,
     zoom: ZoomMode,
     /// View rotation, quarter-turns clockwise (ADR-016): 0 = upright,
@@ -4226,7 +4734,7 @@ struct Tab {
 }
 
 impl Tab {
-    fn new(path: PathBuf, doc: pdf::Document, password: Option<String>, dark: bool) -> Tab {
+    fn new_pdf(path: PathBuf, doc: pdf::Document, password: Option<String>, dark: bool) -> Tab {
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -4273,9 +4781,16 @@ impl Tab {
             path,
             title,
             metadata,
-            doc,
+            kind: DocKind::Pdf,
+            doc: Some(doc),
+            text: None,
+            text_matches: Vec::new(),
+            pending_scroll_to_block: None,
+            pending_text_scroll_frac: None,
+            text_content_h: 0.0,
+            text_view_h: 0.0,
             page: 0,
-            zoom: ZoomMode::FitWidth,
+            zoom: ZoomMode::Fixed(150.0), // ADR-101: new PDFs open at 150%
             rotation: 0,
             dark,
             page_text: "1".to_string(),
@@ -4343,8 +4858,127 @@ impl Tab {
         }
     }
 
+    /// A Markdown / plain-text tab (ADR-100): no Poppler document,
+    /// no render worker thread (a disabled handle), no annotation
+    /// sidecar — bookmarks/highlights/notes are PDF-only and the
+    /// UI hides them for text tabs. Markdown starts on the
+    /// Outline rail view (its headings are the navigation);
+    /// plain text starts on Thumbnails, which shows the graceful
+    /// no-pages state.
+    fn new_text(path: PathBuf, text: TextDocument, dark: bool) -> Tab {
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let kind = text.kind;
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let identity = crate::pathkey::identity(&canonical);
+        Tab {
+            id: next_tab_id(),
+            canonical,
+            identity,
+            path,
+            title,
+            metadata: pdf::DocumentMetadata::default(),
+            kind,
+            doc: None,
+            text: Some(text),
+            text_matches: Vec::new(),
+            pending_scroll_to_block: None,
+            pending_text_scroll_frac: None,
+            text_content_h: 0.0,
+            text_view_h: 0.0,
+            page: 0,
+            zoom: ZoomMode::FitWidth,
+            rotation: 0,
+            dark,
+            page_text: "1".to_string(),
+            search: SearchState::default(),
+            find_open: false,
+            outline_follow: None,
+            no_text_banner_dismissed: true,
+            find_page_groups: Vec::new(),
+            find_page_groups_key: (String::new(), 0, false),
+            render_cache: LruCache::new(render::MAX_RENDER_CACHE),
+            render_worker: RenderWorker::disabled(render::next_doc_id()),
+            render_requested: 0,
+            render_arrived: 0,
+            render_stale: 0,
+            render_skipped: 0,
+            render_fallback: 0,
+            thumb_cache: LruCache::new(render::THUMB_CACHE_CAPACITY),
+            pending_notice: None,
+            text_cache: LruCache::new(MAX_TEXT_CACHE_PAGES),
+            text_cache_hits: 0,
+            text_cache_misses: 0,
+            pending_scroll_to_match: false,
+            pending_scroll_to_page: None,
+            pending_scroll_frac: None,
+            fit_zoom_pct: 100.0,
+            fit_page_pct: 100.0,
+            zoom_wheel_remainder: 0.0,
+            zoom_anchor: None,
+            canvas_inner_rect: egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO),
+            canvas_content_w: 0.0,
+            canvas_margin: 0.0,
+            canvas_viewport_w: 0.0,
+            bookmarks_open: true,
+            pages_open: true,
+            scrub: None,
+            scrub_target: None,
+            hand_pan_target: None,
+            hand_pan_settle: 0,
+            thumb_rects: Vec::new(),
+            rail_follow_page: None,
+            rail_scroll_y: 0.0,
+            scroll_snap: None,
+            scroll_gain: ScrollGain::default(),
+            autoscroll: Autoscroll::default(),
+            autoscroll_vel: 0.0,
+            scroll_offset: egui::Vec2::ZERO,
+            scroll_vel_y: 0.0,
+            scroll_nudge: 0.0,
+            scroll_anim: 0,
+            viewport: None,
+            selection: None,
+            sel_drag: None,
+            layout_cache: None,
+            page_draw_rects: Vec::new(),
+            page_zfs: Vec::new(),
+            outline: Vec::new(),
+            outline_page_map: Vec::new(),
+            left_tab: if kind == DocKind::Markdown {
+                LeftTab::Contents
+            } else {
+                LeftTab::Thumbnails
+            },
+            outline_expanded: HashSet::new(),
+            match_snippet_cache: None,
+            highlights: Vec::new(),
+            hl_layouts: HashMap::new(),
+            pending_highlight: None,
+            link_cache: HashMap::new(),
+        }
+    }
+
+    fn is_text(&self) -> bool {
+        self.kind.is_text()
+    }
+
+    /// The Poppler page, for PDF tabs; `None` for text tabs
+    /// (and for an out-of-range page).
+    fn pdf_page(&self, index: usize) -> Option<pdf::Page> {
+        self.doc.as_ref().and_then(|doc| doc.page(index))
+    }
+
+    /// Pages for PDF; text documents are one continuous "page"
+    /// (page 0) so page-keyed machinery — find groups, global
+    /// scan cursors, nav history — keeps working unchanged.
     fn n_pages(&self) -> usize {
-        self.doc.n_pages()
+        match &self.doc {
+            Some(doc) => doc.n_pages(),
+            None => 1,
+        }
     }
 
     /// Page size in PDF points — in the ROTATED frame (ADR-016): at
@@ -4353,8 +4987,7 @@ impl Tab {
     /// caller that needs true PDF points uses `unrotated_size`.
     fn page_size(&self, index: usize) -> (f64, f64) {
         let (w, h) = self
-            .doc
-            .page(index)
+            .pdf_page(index)
             .map(|p| p.size())
             .unwrap_or((612.0, 792.0));
         pdf::rotated_page_size(w, h, self.rotation)
@@ -4415,6 +5048,12 @@ impl Tab {
     /// returns the stored copy. Text never changes for a document,
     /// so there is no invalidation except the tab closing.
     fn page_text_cached(&mut self, page: usize) -> String {
+        if let Some(text) = &self.text {
+            // ADR-100: the one "page" of a text tab is the whole
+            // document's plain projection (snippets, bookmarks
+            // labels, global search all read it from here).
+            return text.plain.clone();
+        }
         if let Some(text) = self.text_cache.get(&page) {
             self.text_cache_hits += 1;
             return text.clone();
@@ -4423,7 +5062,7 @@ impl Tab {
         // Only cache a successful extraction (L9): a failed page
         // lookup cached as authoritative "" poisoned snippets and
         // match counts until eviction.
-        match self.doc.page(page) {
+        match self.pdf_page(page) {
             Some(pg) => {
                 let text = pg.text();
                 self.text_cache.insert(page, text.clone());
@@ -4434,6 +5073,18 @@ impl Tab {
     }
 
     fn goto_page(&mut self, page: usize) {
+        if self.is_text() {
+            self.page = 0;
+            self.page_text = "1".to_string();
+            self.pending_scroll_to_block = None;
+            self.pending_text_scroll_frac = None;
+            self.pending_scroll_to_match = false;
+            self.pending_scroll_frac = None;
+            self.autoscroll.exit();
+            self.autoscroll_vel = 0.0;
+            self.end_scrub();
+            return;
+        }
         let n = self.n_pages();
         if n == 0 {
             return;
@@ -4479,6 +5130,13 @@ impl Tab {
     /// the restore path uses, ADR-021) so a mid-document click
     /// lands mid-page instead of at the page top.
     fn jump_to_doc_frac(&mut self, frac: f32) {
+        if self.is_text() {
+            self.pending_scroll_to_block = None;
+            self.pending_text_scroll_frac = Some(frac.clamp(0.0, 1.0));
+            self.autoscroll.exit();
+            self.autoscroll_vel = 0.0;
+            return;
+        }
         let n = self.n_pages();
         if n == 0 {
             return;
@@ -4541,7 +5199,21 @@ impl Tab {
     /// Effective zoom in percent (FitWidth / FitPage resolve via the
     /// per-frame fits).
     fn effective_zoom_pct(&self) -> f32 {
+        if self.is_text() {
+            // ADR-100: zoom is font size. Fit modes are the
+            // natural reading size (100%); Fixed scales it.
+            return match self.zoom {
+                ZoomMode::Fixed(p) => p,
+                ZoomMode::FitWidth | ZoomMode::FitPage => 100.0,
+            };
+        }
         resolve_zoom(self.zoom, self.fit_zoom_pct, self.fit_page_pct)
+    }
+
+    /// Font scale for a text tab (1.0 at 100% zoom), clamped so
+    /// the 25–800% ladder stays readable at both ends.
+    fn text_font_scale(&self) -> f32 {
+        (self.effective_zoom_pct() / 100.0).clamp(0.5, 3.0)
     }
 
     /// Set the zoom mode, bumping the render epoch when it changes
@@ -4610,7 +5282,15 @@ impl Tab {
         }
         self.page = saved.page.min(n - 1);
         self.page_text = (self.page + 1).to_string();
-        self.pending_scroll_to_page = Some(self.page);
+        if self.is_text() {
+            // ADR-100: `scroll_frac` is the document fraction for
+            // a text tab (there is no page to be within).
+            if saved.scroll_frac != 0.0 {
+                self.pending_text_scroll_frac = Some(saved.scroll_frac.clamp(0.0, 1.0));
+            }
+        } else {
+            self.pending_scroll_to_page = Some(self.page);
+        }
         // A zero fraction is the page top either way — store it only
         // when it moves the landing, so the canvas's plain page-top
         // path stays the default.
@@ -4633,6 +5313,7 @@ impl Tab {
                     self.search.query = find.query.clone();
                     self.search.committed = find.query.clone();
                     self.search.matches = matches;
+                    self.refresh_text_matches();
                     self.search.current = Some(current);
                     self.search.emphasis = Some(current);
                     self.find_open = true;
@@ -4640,7 +5321,9 @@ impl Tab {
             }
         }
         if let Some(sel) = &saved.selection {
-            self.select_range(sel.page, sel.start, sel.end);
+            if !self.is_text() {
+                self.select_range(sel.page, sel.start, sel.end);
+            }
         }
     }
 
@@ -4665,12 +5348,32 @@ impl Tab {
         if q.is_empty() {
             return Vec::new();
         }
+        if let Some(text) = &self.text {
+            // ADR-100: one (page 0, dummy rect) entry per match,
+            // so count/cursor/mascot machinery is shared; the
+            // real ranges live in `text_matches` (refreshed by
+            // `refresh_text_matches` wherever matches commit).
+            return textdoc::find_matches(text, q, match_case)
+                .iter()
+                .map(|m| {
+                    (
+                        0,
+                        Rect {
+                            x1: m.start as f64,
+                            y1: 0.0,
+                            x2: m.end as f64,
+                            y2: 1.0,
+                        },
+                    )
+                })
+                .collect();
+        }
         // ADR-084: glossary-expanded — "DAG" also finds "directed
         // acyclic graph" and the reverse. Variants are unioned.
         let variants = glossary_variants(q);
         let mut matches = Vec::new();
         for i in 0..self.n_pages() {
-            if let Some(pg) = self.doc.page(i) {
+            if let Some(pg) = self.pdf_page(i) {
                 for v in &variants {
                     for r in pg.find_with_options(v, match_case) {
                         // Dedup only matters when a glossary alternate
@@ -4692,6 +5395,16 @@ impl Tab {
         matches
     }
 
+    /// Recompute `text_matches` for the committed query (text
+    /// tabs only; a no-op for PDF). Called wherever
+    /// `search.matches` commits, keeping the two parallel.
+    fn refresh_text_matches(&mut self) {
+        if let Some(text) = &self.text {
+            let q = self.search.committed.clone();
+            self.text_matches = textdoc::find_matches(text, &q, self.search.committed_case);
+        }
+    }
+
     fn run_search(&mut self) {
         let q = self.search.query.trim().to_string();
         self.search.committed = q.clone();
@@ -4708,6 +5421,7 @@ impl Tab {
             return;
         }
         self.search.matches = self.collect_matches(&q, self.search.match_case);
+        self.refresh_text_matches();
         if !self.search.matches.is_empty() {
             self.search.current = Some(0);
             // The first match is jumped to, so it carries the emphasis
@@ -4716,6 +5430,7 @@ impl Tab {
             let page = self.search.matches[0].0;
             self.goto_page(page);
             self.pending_scroll_to_match = true;
+            self.queue_text_match_scroll(0);
         }
     }
 
@@ -4734,6 +5449,7 @@ impl Tab {
         self.search.committed = q.to_string();
         self.search.committed_case = match_case;
         self.search.matches = self.collect_matches(q, match_case);
+        self.refresh_text_matches();
         self.search.current = None;
         self.search.emphasis = None;
     }
@@ -4749,8 +5465,23 @@ impl Tab {
         self.search.committed = q.clone();
         self.search.committed_case = self.search.match_case;
         self.search.matches = self.collect_matches(&q, self.search.match_case);
+        self.refresh_text_matches();
         self.search.current = None;
         self.search.emphasis = None;
+    }
+
+    /// Queue the text-canvas scroll for match `idx` (Markdown:
+    /// its block; plain text: its line). No-op for PDF tabs.
+    fn queue_text_match_scroll(&mut self, idx: usize) {
+        if self.kind == DocKind::Markdown {
+            if let Some(m) = self.text_matches.get(idx) {
+                self.pending_scroll_to_block = Some(m.block);
+            }
+        } else if self.kind == DocKind::Text {
+            if let Some(m) = self.text_matches.get(idx) {
+                self.pending_scroll_to_block = Some(m.line);
+            }
+        }
     }
 
     fn jump_to_match(&mut self, idx: usize) {
@@ -4764,6 +5495,7 @@ impl Tab {
         let page = self.search.matches[idx].0;
         self.goto_page(page);
         self.pending_scroll_to_match = true;
+        self.queue_text_match_scroll(idx);
     }
 
     fn next_match(&mut self) {
@@ -4826,6 +5558,22 @@ impl Tab {
                 let first_idx = idx;
                 idx += count;
                 let rect = matches[first_idx].1;
+                if self.is_text() {
+                    // ADR-100: one group (the whole document);
+                    // snippet around the first match in `plain`.
+                    let plain = self.page_text_cached(0);
+                    let snippet = match self.text_matches.get(first_idx) {
+                        Some(m) => make_snippet_around(&plain, m.start, m.end - m.start),
+                        None => make_snippet(&plain, &query),
+                    };
+                    groups.push(FindPageGroup {
+                        page,
+                        count,
+                        first_match_idx: first_idx,
+                        snippet,
+                    });
+                    continue;
+                }
                 let (text, layout) = match self.selection_layout(page) {
                     Some((t, l)) => (t.to_string(), Some(l.to_vec())),
                     None => (self.page_text_cached(page), None),
@@ -4860,7 +5608,7 @@ impl Tab {
             // a layout/char-count mismatch must not re-run Poppler
             // text_layout() every frame during a drag.
             let text = self.page_text_cached(page);
-            let layout = self.doc.page(page).and_then(|pg| pg.text_layout());
+            let layout = self.pdf_page(page).and_then(|pg| pg.text_layout());
             let layout = match layout {
                 Some(l) if l.len() == text.chars().count() => Some(l),
                 _ => None,
@@ -5077,7 +5825,7 @@ impl Tab {
             return cached.clone();
         }
         let layout = (|| {
-            let pg = self.doc.page(page)?;
+            let pg = self.pdf_page(page)?;
             let text = self.page_text_cached(page);
             let layout = pg.text_layout()?;
             if layout.len() != text.chars().count() {
@@ -5137,7 +5885,11 @@ impl Tab {
     /// and Poppler is never called for a link-less page twice.
     fn links_for_page(&mut self, page: usize) -> &[pdf::Link] {
         if !self.link_cache.contains_key(&page) {
-            let links = self.doc.page_links(page);
+            let links = self
+                .doc
+                .as_ref()
+                .map(|doc| doc.page_links(page))
+                .unwrap_or_default();
             self.link_cache.insert(page, links);
         }
         &self.link_cache[&page]
@@ -5245,6 +5997,9 @@ impl Tab {
     /// rotated frame first (ADR-016); `page_size` already returns the
     /// rotated height.
     fn match_content_rect(&self, idx: usize) -> Option<(f32, f32)> {
+        if self.is_text() {
+            return None;
+        }
         let (page, r) = self.search.matches.get(idx)?;
         let vp = self.viewport.as_ref()?;
         let (page_top, _) = *vp.pages.get(*page)?;
@@ -5290,6 +6045,15 @@ impl Tab {
                 return Some(s.clone());
             }
         }
+        if self.is_text() {
+            let plain = self.page_text_cached(0);
+            let snippet = match self.text_matches.get(idx) {
+                Some(m) => make_snippet_around(&plain, m.start, m.end - m.start),
+                None => make_snippet(&plain, &query),
+            };
+            self.match_snippet_cache = Some((page, idx, query, snippet.clone()));
+            return Some(snippet);
+        }
         let text = self.page_text_cached(page);
         // The layout borrow ends with this block — the snippet is an
         // owned String, so the cache assignment below is free to take
@@ -5321,6 +6085,35 @@ enum PageTexture {
 /// closed-tab capture (`ClosedTab::from_tab`, ADR-029) share it,
 /// so a closed tab restores exactly what the session save would
 /// have written — one function, no drift between the two.
+/// Document kind for a path (ADR-100): extension first, else
+/// sniff the head of the file. `None` = not PDF/Markdown/text.
+fn detect_kind(path: &Path) -> Option<DocKind> {
+    if let Some(kind) = textdoc::kind_for_path(path) {
+        return Some(kind);
+    }
+    use std::io::Read;
+    let mut head = [0u8; 8192];
+    let read = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    textdoc::sniff_kind(&head[..read])
+}
+
+/// The Open-file dialog (ADR-100): PDF, Markdown and plain text
+/// in one filter, plus per-kind filters. Every open site (rail,
+/// Ctrl+O/T, tab-strip +, empty state) uses this.
+fn pick_open_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter(
+            "Documents (PDF, Markdown, text)",
+            &["pdf", "md", "markdown", "txt"],
+        )
+        .add_filter("PDF files", &["pdf"])
+        .add_filter("Markdown", &["md", "markdown"])
+        .add_filter("Text files", &["txt"])
+        .pick_file()
+}
+
 fn saved_tab_for(t: &Tab) -> SavedTab {
     let mut outline_expanded: Vec<Vec<usize>> = t.outline_expanded.iter().cloned().collect();
     // A HashSet iterates in arbitrary order — sort, or the snapshot
@@ -5507,6 +6300,8 @@ pub struct RustyPapersApp {
     /// Empty-state logo texture, decoded lazily from the embedded
     /// PNG (assets/rustypapers-logo.png) on first empty frame.
     logo_texture: Option<egui::TextureHandle>,
+    /// Crab icon texture for the rail logo menu (ADR-101).
+    icon_texture: Option<egui::TextureHandle>,
     command_palette: Option<CommandPalette>,
     /// Drawer width animation target state is derived from
     /// find_open each frame; this records the drawn width for
@@ -5576,6 +6371,16 @@ pub struct RustyPapersApp {
     mascot_pets_last_save: Option<std::time::Instant>,
     /// Tab drag-reorder press origin (F8/M7).
     tab_drag_origin: Option<egui::Pos2>,
+    /// Tab being drag-reordered + live pointer position, for the
+    /// insertion indicator and drag ghost (ADR-101).
+    tab_drag_state: Option<(usize, egui::Pos2)>,
+    /// ADR-101 zoom click: a single click on the status zoom
+    /// value cycles presets, but only after a short delay so a
+    /// double click can cancel it and open the custom-value edit.
+    zoom_cycle_due: Option<f64>,
+    /// Custom zoom edit buffer while double-click editing.
+    zoom_edit: Option<String>,
+    zoom_edit_focus: bool,
     /// Self-test livelock guard (L17): (step, since when).
     selftest_step_since: Option<(u32, std::time::Instant)>,
     undo_stack: Vec<UndoEntry>,
@@ -6025,6 +6830,7 @@ impl RustyPapersApp {
             Ok(c) if annotations::HIGHLIGHT_COLORS.contains(&c) => c,
             _ => HighlightColor::Rust,
         };
+        install_text_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(app_visuals(dark_mode));
         apply_type_tokens(&cc.egui_ctx);
         // Self-test start step: the v6 restore run
@@ -6134,6 +6940,7 @@ impl RustyPapersApp {
             show_mascot,
             mascot_watch: MascotWatch::default(),
             logo_texture: None,
+            icon_texture: None,
             command_palette: None,
             drawer_drawn_width: 0.0,
             toolbar_control_count: 0,
@@ -6169,6 +6976,10 @@ impl RustyPapersApp {
             session_saved_fingerprint: None,
             mascot_pets_last_save: None,
             tab_drag_origin: None,
+            tab_drag_state: None,
+            zoom_cycle_due: None,
+            zoom_edit: None,
+            zoom_edit_focus: false,
             selftest_step_since: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -6356,7 +7167,7 @@ impl RustyPapersApp {
             app.restore_session();
         } else {
             for p in initial {
-                app.open_pdf(p);
+                app.open_file(p);
             }
         }
         // F1: surface a session/bookmarks recovery once, never hide it.
@@ -6407,7 +7218,7 @@ impl RustyPapersApp {
         let mut opened: Vec<usize> = Vec::new();
         for (i, t) in tabs.iter().enumerate() {
             let path = crate::pathkey::decode_stored(&t.path);
-            if self.open_pdf_with_state(path.clone(), t.clone(), false, false, true) {
+            if self.open_with_state(path.clone(), t.clone(), false, false, true) {
                 opened.push(i);
             } else {
                 eprintln!("[session] skipping unrestorable file: {}", t.path);
@@ -6628,22 +7439,22 @@ impl RustyPapersApp {
     }
 
     /// Open a PDF as a new tab, or activate the tab if already open.
-    pub fn open_pdf(&mut self, path: PathBuf) {
-        self.open_pdf_with_state(path, SavedTab::default(), true, true, false);
+    pub fn open_file(&mut self, path: PathBuf) {
+        self.open_with_state(path, SavedTab::default(), true, true, false);
         self.sync_split_after_open();
     }
 
     /// Open with a restored page/zoom/rotation (ADR-014, ADR-016).
     /// `touch_recent` is false for restores (reopening must not
     /// reorder the recent list) and true for every real open — CLI,
-    /// dialog, drag-drop, handoff all route through `open_pdf`, so all
+    /// dialog, drag-drop, handoff all route through `open_file`, so all
     /// of them update recent files. `allow_prompt` is false for
     /// restores — a launch must never block on a password dialog for
     /// a file the user did not just ask to open; a protected file in
     /// the session is skipped with a log line, and the user reopens it
     /// from the recent list (which prompts). Returns false when the
     /// file could not be opened.
-    fn open_pdf_with_state(
+    fn open_with_state(
         &mut self,
         path: PathBuf,
         state: SavedTab,
@@ -6662,6 +7473,32 @@ impl RustyPapersApp {
                     }
                 }
                 return true;
+            }
+        }
+        // ADR-100: kind by extension, else sniff the head of the
+        // file. Markdown/plain-text open as text tabs; anything
+        // that is neither PDF nor clean text is rejected politely
+        // instead of opening as a garbage tab.
+        let kind = detect_kind(&path);
+        match kind {
+            Some(DocKind::Markdown) | Some(DocKind::Text) => {
+                let kind = kind.unwrap();
+                let opened = self.open_text_with_state(path, kind, state, touch_recent, None);
+                if opened {
+                    self.closed_tabs.remove_newest_for_path(&canon);
+                }
+                return opened;
+            }
+            Some(DocKind::Pdf) => {}
+            None => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.error = Some(format!(
+                    "RustyPapers opens PDF, Markdown (.md) and text (.txt) files — {name} does not look like one of those."
+                ));
+                return false;
             }
         }
         match pdf::Document::open_with_password(&path, None) {
@@ -6713,6 +7550,78 @@ impl RustyPapersApp {
         }
     }
 
+    /// Open a Markdown / plain-text file as a text tab (ADR-100).
+    /// Reads the whole file (lossy UTF-8: a stray invalid byte
+    /// shows as U+FFFD rather than failing the open), parses it,
+    /// and inserts the tab like a PDF open — restored state,
+    /// recents, split sync. A file over 64 MiB is refused: the
+    /// preview model holds the document in memory, and a file
+    /// that size is a log dump, not reading matter.
+    fn open_text_with_state(
+        &mut self,
+        path: PathBuf,
+        kind: DocKind,
+        state: SavedTab,
+        touch_recent: bool,
+        at: Option<usize>,
+    ) -> bool {
+        const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_TEXT_BYTES => {
+                self.error = Some(format!(
+                    "{} is too large to preview as text (over 64 MiB)",
+                    path.display()
+                ));
+                return false;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.error = Some(format!("Could not open {}: {e}", path.display()));
+                return false;
+            }
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.error = Some(format!("Could not open {}: {e}", path.display()));
+                return false;
+            }
+        };
+        let source = String::from_utf8_lossy(&bytes).into_owned();
+        let text = TextDocument::from_source(kind, source);
+        let tab = Tab::new_text(path.clone(), text, self.dark_mode);
+        self.insert_tab(tab, &path, state, touch_recent, at)
+    }
+
+    /// Shared tail of every open (ADR-100): insert the built tab
+    /// at `at` (append when `None`), apply restored state, touch
+    /// recents, sync split panes.
+    fn insert_tab(
+        &mut self,
+        tab: Tab,
+        path: &Path,
+        state: SavedTab,
+        touch_recent: bool,
+        at: Option<usize>,
+    ) -> bool {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let at = at.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        if let Some(sp) = &mut self.split {
+            *sp = remap_split_after_insert(sp, at);
+        }
+        self.tabs.insert(at, tab);
+        self.active = at;
+        self.error = None;
+        self.tabs[at].restore_state(&state);
+        if touch_recent {
+            if let Err(e) = self.session.touch_recent(&canon) {
+                eprintln!("[session] recent save failed: {e}");
+            }
+        }
+        self.sync_split_after_open();
+        true
+    }
+
     /// Finish an open once the `Document` exists: page-count check,
     /// new tab (with the password when one was used — session-only,
     /// so the tab's render worker can open its own Document),
@@ -6756,25 +7665,8 @@ impl RustyPapersApp {
             self.error = Some(format!("{} has no pages", path.display()));
             return false;
         }
-        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let at = at.unwrap_or(self.tabs.len()).min(self.tabs.len());
-        if let Some(sp) = &mut self.split {
-            *sp = remap_split_after_insert(sp, at);
-        }
-        self.tabs
-            .insert(at, Tab::new(path, doc, password, self.dark_mode));
-        self.active = at;
-        self.error = None;
-        // Apply the restored state to the freshly opened tab.
-        let tab = &mut self.tabs[at];
-        tab.restore_state(&state);
-        if touch_recent {
-            if let Err(e) = self.session.touch_recent(&canon) {
-                eprintln!("[session] recent save failed: {e}");
-            }
-        }
-        self.sync_split_after_open();
-        true
+        let tab = Tab::new_pdf(path.clone(), doc, password, self.dark_mode);
+        self.insert_tab(tab, &path, state, touch_recent, at)
     }
 
     /// Try the entered password for the pending prompt (the dialog's
@@ -6791,7 +7683,7 @@ impl RustyPapersApp {
         let Some(prompt) = self.password_prompt.take() else {
             return false;
         };
-        // Dedup like open_pdf_with_state (F6/M5c): the same file may
+        // Dedup like open_with_state (F6/M5c): the same file may
         // have been opened while the prompt waited. A reopen is the
         // exception — it deliberately duplicates (ADR-029).
         if prompt.reopen.is_none() {
@@ -6919,6 +7811,18 @@ impl RustyPapersApp {
             );
             self.error = Some(format!("{} no longer exists", closed.path.display()));
             return false;
+        }
+        if let Some(kind @ (DocKind::Markdown | DocKind::Text)) = detect_kind(&closed.path) {
+            let at = reopen_insert_index(closed.index, self.tabs.len());
+            let opened =
+                self.open_text_with_state(closed.path.clone(), kind, closed.state, true, Some(at));
+            if opened {
+                eprintln!(
+                    "[closed-tab] reopened {} at index {at}",
+                    closed.path.display()
+                );
+            }
+            return opened;
         }
         match pdf::Document::open_with_password(&closed.path, None) {
             Ok(doc) => {
@@ -7057,7 +7961,7 @@ impl RustyPapersApp {
             let tab = &self.tabs[self.active];
             let n = tab.n_pages().min(20);
             for p in 0..n {
-                if let Some(pg) = tab.doc.page(p) {
+                if let Some(pg) = tab.pdf_page(p) {
                     if let Some(r) = pg.find(word).into_iter().next() {
                         target = Some((p, r));
                         break;
@@ -7661,7 +8565,7 @@ impl RustyPapersApp {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.push_toast(ctx, format!("OCR done: {name}"), false);
-                self.open_pdf(dst);
+                self.open_file(dst);
             }
             Ok(Err(msg)) => {
                 self.ocr_job = None;
@@ -7681,6 +8585,10 @@ impl RustyPapersApp {
 
     /// ADR-086: arm crop mode; the next drag over a page is the figure.
     fn arm_pin_crop(&mut self, ctx: &egui::Context) {
+        if self.tabs.get(self.active).is_some_and(|t| t.is_text()) {
+            self.push_toast(ctx, "Figure pins are for PDF pages", false);
+            return;
+        }
         self.pin_crop_armed = true;
         self.pin_drag = None;
         self.push_toast(ctx, "Drag over a figure to pin it. Esc cancels.", false);
@@ -7774,7 +8682,7 @@ impl RustyPapersApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let Some(pg) = tab.doc.page(page) else {
+        let Some(pg) = tab.pdf_page(page) else {
             self.push_toast(ctx, "Pin failed: page not readable", false);
             return;
         };
@@ -7885,6 +8793,10 @@ impl RustyPapersApp {
     /// installed viewer that owns a print dialog (evince, then okular).
     /// Without one, say so: no silent print to a default queue.
     fn print_current(&mut self, ctx: &egui::Context) {
+        if self.tabs.get(self.active).is_some_and(|t| t.is_text()) {
+            self.push_toast(ctx, "Printing is for PDF documents", false);
+            return;
+        }
         let Some(path) = self.tabs.get(self.active).map(|t| t.path.clone()) else {
             return;
         };
@@ -8360,6 +9272,10 @@ impl RustyPapersApp {
     }
 
     fn toggle_bookmark_current(&mut self, ctx: &egui::Context, label_override: Option<String>) {
+        if self.tabs.get(self.active).is_some_and(|t| t.is_text()) {
+            self.push_toast(ctx, "Bookmarks are for PDF pages", false);
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
         };
@@ -8640,6 +9556,11 @@ impl RustyPapersApp {
     /// prompt is never built twice. Typing a number + Enter jumps
     /// (out-of-range clamps, via `parse_goto_page`); Esc cancels.
     fn open_goto_prompt(&mut self) {
+        // Text documents have no pages to go to (ADR-100); the
+        // outline and scrub bar are their navigation.
+        if self.tabs.get(self.active).is_some_and(|t| t.is_text()) {
+            return;
+        }
         self.goto_prompt = Some(GotoPrompt {
             input: String::new(),
             error: None,
@@ -8779,6 +9700,22 @@ impl RustyPapersApp {
     /// document's notes; a pane reloads them from disk when it
     /// regains focus, so the other pane's edits are never clobbered.
     fn duplicate_tab(&mut self, src: usize) -> Option<usize> {
+        // ADR-100: a text duplicate clones the parsed document
+        // (no re-read) and lands at the same scroll fraction —
+        // there is no "next page" to advance to.
+        if self.tabs.get(src).is_some_and(|t| t.is_text()) {
+            let t = &self.tabs[src];
+            let (path, zoom, frac) = (t.path.clone(), t.zoom, tab_scroll_frac(t));
+            let text = t.text.clone()?;
+            let mut tab = Tab::new_text(path, text, self.dark_mode);
+            tab.restore_state(&SavedTab {
+                zoom: zoom_to_saved(zoom),
+                scroll_frac: frac,
+                ..SavedTab::default()
+            });
+            self.tabs.push(tab);
+            return Some(self.tabs.len() - 1);
+        }
         let (path, page, zoom, rotation) = {
             let t = self.tabs.get(src)?;
             (t.path.clone(), t.page, t.zoom, t.rotation)
@@ -8788,7 +9725,7 @@ impl RustyPapersApp {
         if n == 0 {
             return None;
         }
-        let mut tab = Tab::new(path, doc, None, self.dark_mode);
+        let mut tab = Tab::new_pdf(path, doc, None, self.dark_mode);
         // A duplicate is a fresh tab at page+1 (ADR-018): it takes
         // the source's page/zoom/rotation, but not its find,
         // selection or scroll fraction — those belong to the source
@@ -8974,6 +9911,7 @@ impl RustyPapersApp {
             t.search.match_case = self.find.match_case;
             t.search.committed_case = self.find.match_case;
             t.search.matches.clear();
+            t.text_matches.clear();
             t.search.current = None;
             // A new global search clears every tab's emphasis with its
             // matches (ADR-019) — no stale strong highlight survives
@@ -9032,7 +9970,54 @@ impl RustyPapersApp {
             let canonical = self.tabs[ti].canonical.clone();
             // Borrow the tab once for find + snippet + match bookkeeping.
             let tab = &mut self.tabs[ti];
-            let Some(page) = tab.doc.page(pg) else {
+            if tab.is_text() {
+                // ADR-100: a text tab is one global-scan "page";
+                // its matches join the same results list, with
+                // the byte range riding in the dummy rect.
+                let hits = match &tab.text {
+                    Some(text) => textdoc::find_matches(text, &query, self.global.committed_case),
+                    None => Vec::new(),
+                };
+                if hits.is_empty() {
+                    continue;
+                }
+                let plain = tab.page_text_cached(0);
+                tab.text_matches = hits.clone();
+                for m in &hits {
+                    let rect = Rect {
+                        x1: m.start as f64,
+                        y1: 0.0,
+                        x2: m.end as f64,
+                        y2: 1.0,
+                    };
+                    tab.search.matches.push((0, rect));
+                    if self.global.results.len() >= MAX_GLOBAL_RESULTS {
+                        self.global.truncated = true;
+                        self.global.scanning = false;
+                        self.global.done = true;
+                        break;
+                    }
+                    let char_start = plain[..m.start.min(plain.len())].chars().count();
+                    let snippet = make_snippet_around(
+                        &plain,
+                        char_start,
+                        plain[m.start..m.end.min(plain.len())].chars().count(),
+                    );
+                    self.global.results.push(GlobalResult {
+                        tab_id,
+                        path: path.clone(),
+                        canonical: canonical.clone(),
+                        page: 0,
+                        rect,
+                        snippet,
+                    });
+                }
+                if !self.global.scanning {
+                    break;
+                }
+                continue;
+            }
+            let Some(page) = tab.pdf_page(pg) else {
                 continue;
             };
             let hits = page.find_with_options(&query, self.global.committed_case);
@@ -9119,7 +10104,7 @@ impl RustyPapersApp {
             }
             None => {
                 let before = self.tabs.len();
-                self.open_pdf(path.clone());
+                self.open_file(path.clone());
                 if self.tabs.len() == before
                     || self
                         .tabs
@@ -9166,6 +10151,10 @@ impl RustyPapersApp {
         }
         self.tabs[ti].goto_page(page);
         self.tabs[ti].pending_scroll_to_match = true;
+        // ADR-100: text tabs scroll to the match's block/line.
+        if let Some(cur) = self.tabs[ti].search.current {
+            self.tabs[ti].queue_text_match_scroll(cur);
+        }
         // ADR-019/057: the jump must not close find. The window
         // session stays as it is (bar or panel); the find_open
         // mirror moves to the target tab.
@@ -9422,11 +10411,8 @@ impl RustyPapersApp {
         match action {
             ToolbarAction::None => {}
             ToolbarAction::Open => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("PDF files", &["pdf"])
-                    .pick_file()
-                {
-                    self.open_pdf(p);
+                if let Some(p) = pick_open_file() {
+                    self.open_file(p);
                 }
             }
             ToolbarAction::ZoomOut => {
@@ -9444,6 +10430,16 @@ impl RustyPapersApp {
             ToolbarAction::ZoomActual => {
                 let tab = &mut self.tabs[self.active];
                 tab.set_zoom(ZoomMode::Fixed(100.0));
+            }
+            ToolbarAction::ZoomCycle => {
+                // ADR-101: status-strip zoom click cycles presets.
+                let tab = &mut self.tabs[self.active];
+                let next = if tab.is_text() {
+                    next_text_zoom_preset(tab.zoom)
+                } else {
+                    next_zoom_preset(tab.zoom)
+                };
+                tab.set_zoom(next);
             }
             ToolbarAction::FitWidth => {
                 let tab = &mut self.tabs[self.active];
@@ -9465,7 +10461,9 @@ impl RustyPapersApp {
             }
             ToolbarAction::RotateCw => {
                 let tab = &mut self.tabs[self.active];
-                tab.rotate_cw();
+                if !tab.is_text() {
+                    tab.rotate_cw();
+                }
             }
             ToolbarAction::OpenSettings => self.settings_open = true,
             ToolbarAction::OpenHelp => self.help_open = true,
@@ -9663,7 +10661,7 @@ impl RustyPapersApp {
         requested: f64,
     ) -> PageTexture {
         // ADR-087: the texture side limit caps the render scale per page.
-        let scale = match tab.doc.page(page) {
+        let scale = match tab.pdf_page(page) {
             Some(pg) => {
                 let (w, h) = pg.size();
                 clamp_texture_scale(requested, w.max(h))
@@ -9692,7 +10690,7 @@ impl RustyPapersApp {
             // applies, on the same pixels — the fallback must not
             // draw a light page into a dark view.
             tab.render_fallback += 1;
-            let Some(pg) = tab.doc.page(page) else {
+            let Some(pg) = tab.pdf_page(page) else {
                 return PageTexture::Failed;
             };
             let Ok(mut img) = pg.render(scale, tab.rotation) else {
@@ -9945,7 +10943,7 @@ impl RustyPapersApp {
                 .is_failed(page, width_px, tab.rotation, dark, true)
         {
             // Worker-dead fallback only (see fn docs).
-            let pg = tab.doc.page(page)?;
+            let pg = tab.pdf_page(page)?;
             let mut img = pg.render(scale, tab.rotation).ok()?;
             if dark {
                 pdf::invert_luminance_rgba(&mut img.rgba);
@@ -9994,7 +10992,16 @@ impl RustyPapersApp {
         let mut items = Vec::new();
         if !self.tabs.is_empty() {
             let tab = &self.tabs[self.active];
-            for page in 0..tab.n_pages() {
+            if let Some(text) = &tab.text {
+                for heading in &text.outline {
+                    items.push(PaletteItem {
+                        label: heading.title.clone(),
+                        detail: format!("Outline \u{b7} H{}", heading.level),
+                        action: PaletteAction::TextBlockJump(heading.block),
+                    });
+                }
+            }
+            for page in 0..if tab.is_text() { 0 } else { tab.n_pages() } {
                 items.push(PaletteItem {
                     label: format!("Page {}", page + 1),
                     detail: tab.title.clone(),
@@ -10112,6 +11119,12 @@ impl RustyPapersApp {
         if let Some(action) = chosen {
             self.command_palette = None;
             match action {
+                PaletteAction::TextBlockJump(block) => {
+                    self.push_nav_history();
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        tab.pending_scroll_to_block = Some(block);
+                    }
+                }
                 PaletteAction::GotoPage(page) | PaletteAction::OutlineJump(page) => {
                     if !self.tabs.is_empty() {
                         self.push_nav_history();
@@ -10120,7 +11133,7 @@ impl RustyPapersApp {
                 }
                 PaletteAction::SwitchTab(i) => self.switch_to_tab(i),
                 PaletteAction::OpenRecent(path) => {
-                    self.open_pdf(path);
+                    self.open_file(path);
                 }
             }
         }
@@ -10614,7 +11627,7 @@ impl RustyPapersApp {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut tab.search.query)
                                 .hint_text(if global {
-                                    "Search all open PDFs"
+                                    "Search all open documents"
                                 } else {
                                     "Search in document"
                                 })
@@ -10731,7 +11744,7 @@ impl RustyPapersApp {
                         let mut all_docs = global;
                         if ui
                             .checkbox(&mut all_docs, "All documents")
-                            .on_hover_text("Search all open PDFs (Ctrl+Shift+F)")
+                            .on_hover_text("Search all open documents (Ctrl+Shift+F)")
                             .changed()
                         {
                             scope_change = Some(all_docs);
@@ -10840,6 +11853,120 @@ impl RustyPapersApp {
         }
     }
 
+    /// Sidebar for a Markdown / plain-text tab (ADR-100):
+    /// Contents is the heading outline (Markdown) or a graceful
+    /// empty state (plain text); Thumbnails becomes a document
+    /// card (there are no pages to thumbnail); Notes explains
+    /// annotations are PDF-only. Returns a left-tab switch
+    /// request from its buttons, if any.
+    fn show_text_sidebar(&mut self, ui: &mut egui::Ui, cur: LeftTab) -> Option<LeftTab> {
+        let dark = self.dark_mode;
+        let tab = &self.tabs[self.active];
+        let text = tab.text.as_ref()?;
+        let kind = tab.kind;
+        let (lines, words, headings) = (text.line_count, text.word_count, text.outline.clone());
+        let progress = doc_progress(tab);
+        let plain_len = text.plain.len().max(1) as f32;
+        let heading_fracs: Vec<f32> = headings
+            .iter()
+            .map(|h| {
+                text.block_offsets
+                    .get(h.block)
+                    .map(|off| *off as f32 / plain_len)
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        match cur {
+            LeftTab::Thumbnails => {
+                ui.label(egui::RichText::new(format!("{} document", kind.label())).strong());
+                ui.add_space(4.0);
+                ui.label(format!("{lines} lines \u{b7} {words} words"));
+                if kind == DocKind::Markdown {
+                    ui.label(format!("{} headings", headings.len()));
+                    ui.add_space(8.0);
+                    if ui.button("Open Outline (Ctrl+2)").clicked() {
+                        return Some(LeftTab::Contents);
+                    }
+                } else {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Plain text has no pages or outline. Search with Ctrl+F, or scrub with the bottom bar.",
+                        )
+                        .color(ink2_color(dark)),
+                    );
+                }
+                None
+            }
+            LeftTab::Contents => {
+                if headings.is_empty() {
+                    ui.label(
+                        egui::RichText::new(if kind == DocKind::Markdown {
+                            "No headings in this document"
+                        } else {
+                            "No outline for plain text"
+                        })
+                        .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(if kind == DocKind::Markdown {
+                            "Add # headings to build an outline. Search with Ctrl+F meanwhile."
+                        } else {
+                            "Plain text has no headings. Search with Ctrl+F, or scrub with the bottom bar."
+                        })
+                        .color(ink2_color(dark)),
+                    );
+                    return None;
+                }
+                // Current heading: the last one at or before the
+                // reading position.
+                let current = heading_fracs.iter().rposition(|f| *f <= progress + 0.01);
+                let mut jump: Option<usize> = None;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, heading) in headings.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add_space((heading.level.saturating_sub(1)) as f32 * 14.0);
+                                let label = egui::RichText::new(&heading.title)
+                                    .size(if heading.level <= 2 { 13.0 } else { 12.0 })
+                                    .color(if current == Some(i) {
+                                        accent_text_color(dark)
+                                    } else {
+                                        ink_color(dark)
+                                    });
+                                let label = if heading.level <= 2 {
+                                    label.strong()
+                                } else {
+                                    label
+                                };
+                                if ui.add(egui::Button::new(label).frame(false)).clicked() {
+                                    jump = Some(heading.block);
+                                }
+                            });
+                        }
+                    });
+                if let Some(block) = jump {
+                    self.push_nav_history();
+                    self.tabs[self.active].pending_scroll_to_block = Some(block);
+                }
+                None
+            }
+            LeftTab::Notes => {
+                ui.label(egui::RichText::new("Notes are for PDF documents").strong());
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Highlights, notes and bookmarks attach to PDF pages. This document is read-only preview; search and outline still work.",
+                    )
+                    .color(ink2_color(dark)),
+                );
+                None
+            }
+        }
+    }
+
     fn show_pane(
         &mut self,
         ui: &mut egui::Ui,
@@ -10859,7 +11986,8 @@ impl RustyPapersApp {
         if !self.fullscreen {
             let show_banner = {
                 let tab = &mut self.tabs[tab_idx];
-                !tab.no_text_banner_dismissed
+                !tab.is_text()
+                    && !tab.no_text_banner_dismissed
                     && (0..tab.n_pages().min(3))
                         .all(|pg| tab.page_text_cached(pg).trim().is_empty())
             };
@@ -10892,7 +12020,275 @@ impl RustyPapersApp {
                 }
             }
         }
-        self.show_pane_canvas(ui, ctx, tab_idx, pane);
+        if self.tabs[tab_idx].is_text() {
+            self.show_text_pane(ui, ctx, tab_idx, pane);
+        } else {
+            self.show_pane_canvas(ui, ctx, tab_idx, pane);
+        }
+    }
+
+    /// Render a Markdown / plain-text tab (ADR-100): Markdown as
+    /// a rendered preview (headings, lists, code, tables, quotes,
+    /// links), plain text as monospace lines with a line-number
+    /// gutter and wrapping. Find highlighting, match/outline
+    /// scroll targets, zoom-as-font-size, Ctrl+wheel zoom, arrow
+    /// nudges and the session scroll fraction all work through
+    /// the same tab state the PDF canvas uses.
+    fn show_text_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        tab_idx: usize,
+        pane: PaneSide,
+    ) {
+        let dark = self.dark_mode;
+        let mut open_path: Option<PathBuf> = None;
+        let mut toast: Option<String> = None;
+        {
+            let tab = &mut self.tabs[tab_idx];
+            let pane_rect = ui.available_rect_before_wrap();
+            tab.canvas_inner_rect = pane_rect;
+            tab.text_view_h = pane_rect.height();
+            ui.painter().rect_filled(pane_rect, 0.0, canvas_color(dark));
+
+            // Ctrl+wheel zoom (font size), same wheel-step
+            // machinery as the PDF canvas.
+            let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+            let over_pane = hover_pos.map(|p| pane_rect.contains(p)).unwrap_or(false);
+            if over_pane && ctx.input(|i| i.modifiers.ctrl) {
+                let notches: f32 = ctx.input(|i| {
+                    i.raw
+                        .events
+                        .iter()
+                        .filter_map(|e| match e {
+                            egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                                egui::MouseWheelUnit::Point => delta.y / SCROLL_POINTS_PER_NOTCH,
+                                egui::MouseWheelUnit::Line => delta.y,
+                                egui::MouseWheelUnit::Page => delta.y * 10.0,
+                            }),
+                            _ => None,
+                        })
+                        .sum()
+                });
+                if notches != 0.0 {
+                    let (steps, rem) = wheel_zoom_steps(notches, tab.zoom_wheel_remainder);
+                    tab.zoom_wheel_remainder = rem;
+                    for _ in 0..steps {
+                        tab.zoom_in();
+                    }
+                    for _ in 0..(-steps) {
+                        tab.zoom_out();
+                    }
+                    ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+                }
+            }
+
+            let scale = tab.text_font_scale();
+            let query = if tab.find_open {
+                tab.search.committed.clone()
+            } else {
+                String::new()
+            };
+            let style = TextPaneStyle {
+                dark,
+                scale,
+                query,
+                match_case: tab.search.committed_case,
+                current: tab.search.current,
+            };
+
+            // Scroll feeds: fraction target (restore/Home/End/
+            // scrub) once content height is known, arrow nudge,
+            // autoscroll. Block/line targets use scroll_to_rect
+            // during layout below.
+            let mut area = egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt(("text-canvas", pane.index(), tab.id));
+            if let Some(frac) = tab.pending_text_scroll_frac {
+                if tab.text_content_h > 0.0 {
+                    let max_off = (tab.text_content_h - tab.text_view_h).max(0.0);
+                    area = area.scroll_offset(egui::vec2(0.0, frac * max_off));
+                    tab.pending_text_scroll_frac = None;
+                } else {
+                    // First layout has not measured the content
+                    // yet; keep the target and repaint so the
+                    // next frame can land it.
+                    ctx.request_repaint();
+                }
+            } else if tab.scroll_nudge != 0.0 {
+                let nudge = tab.scroll_nudge;
+                tab.scroll_nudge = 0.0;
+                area = area.scroll_offset(tab.scroll_offset + egui::vec2(0.0, nudge));
+            }
+            let scroll_target = tab.pending_scroll_to_block;
+            let mut ordinal = 0usize;
+            let mut clicked_link: Option<String> = None;
+            let text_doc = tab.text.take();
+            let out = area.show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+                let Some(text) = &text_doc else {
+                    return text_doc;
+                };
+                match text.kind {
+                    DocKind::Markdown => {
+                        // Reading column: capped width, centred,
+                        // on a paper card like a PDF page.
+                        let col_w = (ui.available_width() - 48.0).clamp(280.0, 780.0);
+                        let margin = ((ui.available_width() - col_w) / 2.0).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(margin);
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                egui::Frame::new()
+                                    .fill(page_slab_color(dark))
+                                    .stroke(Stroke::new(1.0, hairline_color(dark)))
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::symmetric(28, 24))
+                                    .show(ui, |ui| {
+                                        ui.set_width(col_w - 56.0);
+                                        for (i, block) in text.blocks.iter().enumerate() {
+                                            let resp = ui
+                                                .vertical(|ui| {
+                                                    show_md_block(
+                                                        ui,
+                                                        block,
+                                                        &style,
+                                                        &mut ordinal,
+                                                        &mut clicked_link,
+                                                    );
+                                                })
+                                                .response;
+                                            if scroll_target == Some(i) {
+                                                ui.scroll_to_rect(
+                                                    resp.rect.expand(40.0),
+                                                    Some(Align::TOP),
+                                                );
+                                            }
+                                        }
+                                        if text.blocks.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("This Markdown file is empty.")
+                                                    .color(ink2_color(dark)),
+                                            );
+                                        }
+                                    });
+                            });
+                        });
+                    }
+                    _ => {
+                        // Plain text: monospace, wrapping, line
+                        // numbers in a muted gutter.
+                        let size = 13.5 * scale;
+                        let digits = text.line_count.to_string().len();
+                        let gutter_w = (digits as f32) * size * 0.62 + 16.0;
+                        egui::Frame::new()
+                            .fill(page_slab_color(dark))
+                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width() - 32.0);
+                                for (i, line) in text.source.lines().enumerate() {
+                                    let resp = ui
+                                        .horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            ui.add_sized(
+                                                [gutter_w, size * 1.35],
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!(
+                                                        "{:>digits$}  ",
+                                                        i + 1,
+                                                        digits = digits
+                                                    ))
+                                                    .font(FontId::monospace(size))
+                                                    .color(ink2_color(dark)),
+                                                ),
+                                            );
+                                            if line.is_empty() {
+                                                ui.allocate_exact_size(
+                                                    egui::vec2(1.0, size * 1.35),
+                                                    egui::Sense::hover(),
+                                                );
+                                            } else {
+                                                let span = textdoc::Span {
+                                                    text: line.to_string(),
+                                                    ..Default::default()
+                                                };
+                                                show_spans(
+                                                    ui,
+                                                    &[span],
+                                                    size,
+                                                    true,
+                                                    false,
+                                                    &style,
+                                                    &mut ordinal,
+                                                    &mut clicked_link,
+                                                );
+                                            }
+                                        })
+                                        .response;
+                                    if scroll_target == Some(i) {
+                                        ui.scroll_to_rect(resp.rect.expand(40.0), Some(Align::TOP));
+                                    }
+                                }
+                                if text.source.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("This text file is empty.")
+                                            .color(ink2_color(dark)),
+                                    );
+                                }
+                            });
+                    }
+                }
+                ui.add_space(24.0);
+                text_doc
+            });
+            tab.text = out.inner;
+            tab.scroll_offset = out.state.clamped_offset();
+            tab.text_content_h = out.content_size.y;
+            if scroll_target.is_some() {
+                tab.pending_scroll_to_block = None;
+                tab.pending_scroll_to_match = false;
+            }
+            // A clicked link: http(s) opens the browser, an
+            // in-document #anchor jumps to the heading, a
+            // relative path to a supported file opens as a tab.
+            if let Some(dest) = clicked_link {
+                if is_openable_url(&dest) {
+                    if !open_external_url(&dest) {
+                        toast = Some(format!("Could not open {dest}"));
+                    }
+                } else if let Some(anchor) = dest.strip_prefix('#') {
+                    if let Some(text) = &tab.text {
+                        let want = anchor.to_ascii_lowercase();
+                        if let Some(h) =
+                            text.outline.iter().find(|h| heading_slug(&h.title) == want)
+                        {
+                            tab.pending_scroll_to_block = Some(h.block);
+                        }
+                    }
+                } else {
+                    let rel = dest.split('#').next().unwrap_or("");
+                    if !rel.is_empty() {
+                        let candidate = tab
+                            .path
+                            .parent()
+                            .map(|d| d.join(rel))
+                            .unwrap_or_else(|| PathBuf::from(rel));
+                        if candidate.exists() && detect_kind(&candidate).is_some() {
+                            open_path = Some(candidate);
+                        } else {
+                            toast = Some(format!("Link target not found: {dest}"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(msg) = toast {
+            self.push_toast(ctx, msg, false);
+        }
+        if let Some(path) = open_path {
+            self.push_nav_history();
+            self.open_file(path);
+        }
     }
 
     /// Render one pane's page canvas into `ui` (ADR-018): the whole
@@ -12290,7 +13686,7 @@ impl eframe::App for RustyPapersApp {
                         let tab = &self.tabs[self.active];
                         let n = tab.n_pages().min(20);
                         for p in 0..n {
-                            if let Some(pg) = tab.doc.page(p) {
+                            if let Some(pg) = tab.pdf_page(p) {
                                 if let Some(r) = pg.find(word).into_iter().next() {
                                     target = Some((p, r));
                                     break;
@@ -12679,7 +14075,7 @@ impl eframe::App for RustyPapersApp {
                 // 56–58 closed all three tabs, so the session on disk
                 // now holds tabs=[] + the recent list — reopen from
                 // that list (the same list the empty state shows, and
-                // the same open_pdf() the recent buttons call).
+                // the same open_file() the recent buttons call).
                 36 => {
                     let recent = self.session.recent().to_vec();
                     eprintln!(
@@ -12697,7 +14093,7 @@ impl eframe::App for RustyPapersApp {
                         eprintln!("[selftest] step36 FAIL: expected >=3 recent files");
                     }
                     for p in &recent {
-                        self.open_pdf(PathBuf::from(p));
+                        self.open_file(PathBuf::from(p));
                     }
                     eprintln!(
                         "[selftest] step36 reopened from recent tabs={} titles={:?}",
@@ -13278,7 +14674,7 @@ impl eframe::App for RustyPapersApp {
                 }
                 // v6 (restore run): empty state — the recent list must
                 // still hold the three files, and reopening the first
-                // through open_pdf() (the call the empty-state recent
+                // through open_file() (the call the empty-state recent
                 // buttons make) must open it.
                 45 => {
                     let recent = self.session.recent().to_vec();
@@ -13296,7 +14692,7 @@ impl eframe::App for RustyPapersApp {
                     }
                     match recent.first() {
                         Some(p) => {
-                            self.open_pdf(PathBuf::from(p));
+                            self.open_file(PathBuf::from(p));
                             eprintln!(
                                 "[selftest] step45 reopened recent tab={:?} tabs={}",
                                 self.tabs.last().map(|t| t.title.clone()),
@@ -13324,7 +14720,7 @@ impl eframe::App for RustyPapersApp {
                 46 => {
                     let recent = self.session.recent().to_vec();
                     for p in &recent {
-                        self.open_pdf(PathBuf::from(p));
+                        self.open_file(PathBuf::from(p));
                     }
                     eprintln!(
                         "[selftest] step46 reopened from recent tabs={} global_open={}",
@@ -14061,7 +15457,7 @@ impl eframe::App for RustyPapersApp {
                             } else {
                                 let tabs_before = self.tabs.len();
                                 let recent_before = self.session.recent().to_vec();
-                                self.open_pdf(path.clone());
+                                self.open_file(path.clone());
                                 match &self.password_prompt {
                                     Some(p) => eprintln!(
                                         "[selftest] step66 password prompt shown path={:?}",
@@ -15510,7 +16906,7 @@ impl eframe::App for RustyPapersApp {
                             );
                         }
                         if let Some(p) = self.selftest_v12_path.clone() {
-                            self.open_pdf(p);
+                            self.open_file(p);
                         }
                         self.selftest_v12_phase = 6;
                     }
@@ -16774,7 +18170,7 @@ impl eframe::App for RustyPapersApp {
                     let recent = self.session.recent().to_vec();
                     match recent.iter().find(|p| p.contains("CDC-complete")) {
                         Some(p) => {
-                            self.open_pdf(PathBuf::from(p));
+                            self.open_file(PathBuf::from(p));
                             if self.tabs.is_empty() {
                                 eprintln!("[selftest] step73 FAIL: CDC tab did not reopen");
                                 self.selftest_step = None;
@@ -18200,7 +19596,7 @@ impl eframe::App for RustyPapersApp {
                 // step 109 (Exam Strategy, rotation 0) plus the
                 // rest of Mistral's zoom line: fit-width as the
                 // default on a freshly opened tab (close + reopen
-                // from the same path — open_pdf dedups, so the
+                // from the same path — open_file dedups, so the
                 // close is what makes the tab fresh), the zoom
                 // range clamps (25% floor / 400% cap), FitPage
                 // re-asserted (shipped in TASK-025, step 52 pins
@@ -18421,7 +19817,7 @@ impl eframe::App for RustyPapersApp {
                     6 => {
                         // Fit-width default on a FRESH tab: close
                         // the Exam tab and reopen the same path —
-                        // open_pdf dedups by canonical path, so the
+                        // open_file dedups by canonical path, so the
                         // close is what makes the new tab fresh
                         // (Tab::new, zoom FitWidth). Tab count stays
                         // 3; downstream steps (56–58 close-all,
@@ -18430,7 +19826,7 @@ impl eframe::App for RustyPapersApp {
                         self.selftest_v16_path = Some(self.tabs[ti].path.clone());
                         self.close_tab(ti);
                         let path = self.selftest_v16_path.clone().unwrap();
-                        self.open_pdf(path);
+                        self.open_file(path);
                         eprintln!(
                             "[selftest] step110 fresh-tab reopen tabs={} active={:?}",
                             self.tabs.len(),
@@ -19488,7 +20884,7 @@ impl eframe::App for RustyPapersApp {
                         // production function, and compare.
                         let (light_mean, dark_mean, hue_before, hue_after) = {
                             let tab = &self.tabs[self.active];
-                            match tab.doc.page(0).and_then(|pg| pg.render(1.0, 0).ok()) {
+                            match tab.pdf_page(0).and_then(|pg| pg.render(1.0, 0).ok()) {
                                 Some(img) => {
                                     let light = mean_luminance(&img.rgba);
                                     let sat_idx =
@@ -19589,7 +20985,7 @@ impl eframe::App for RustyPapersApp {
                             let tab = &self.tabs[self.active];
                             let n = tab.n_pages().min(20);
                             for p in 0..n {
-                                if let Some(pg) = tab.doc.page(p) {
+                                if let Some(pg) = tab.pdf_page(p) {
                                     if let Some(r) = pg.find(word).into_iter().next() {
                                         target = Some((p, r));
                                         break;
@@ -19690,8 +21086,7 @@ impl eframe::App for RustyPapersApp {
                             if tab.has_page_texture(0) {
                                 let light_mean = {
                                     let tab = &self.tabs[self.active];
-                                    tab.doc
-                                        .page(0)
+                                    tab.pdf_page(0)
                                         .and_then(|pg| pg.render(1.0, 0).ok())
                                         .map(|img| mean_luminance(&img.rgba))
                                         .unwrap_or(0.0)
@@ -21482,7 +22877,7 @@ impl eframe::App for RustyPapersApp {
                             );
                             }
                             for p in recent.iter().take(3) {
-                                self.open_pdf(PathBuf::from(p));
+                                self.open_file(PathBuf::from(p));
                             }
                             eprintln!("[selftest] step130 rebuilt tabs={}", self.tabs.len());
                             if self.tabs.len() != 3 {
@@ -21519,7 +22914,7 @@ impl eframe::App for RustyPapersApp {
                                 } else {
                                     self.selftest_v21_path = Some(path.clone());
                                     self.selftest_v21_stack = self.tabs.len();
-                                    self.open_pdf(path.clone());
+                                    self.open_file(path.clone());
                                     if self.password_prompt.is_none() {
                                         eprintln!("[selftest] step131 FAIL: no password prompt after opening protected PDF");
                                         self.selftest_v21_phase = 0;
@@ -21661,7 +23056,7 @@ impl eframe::App for RustyPapersApp {
                                     Ok(_) => {
                                         self.selftest_v21_path = Some(tmp.clone());
                                         self.selftest_v21_stack = self.tabs.len();
-                                        self.open_pdf(tmp);
+                                        self.open_file(tmp);
                                         self.tabs[self.active].goto_page(2);
                                         self.selftest_v21_wait = 0;
                                         self.selftest_v21_phase = 1;
@@ -21752,7 +23147,7 @@ impl eframe::App for RustyPapersApp {
                             .find(|t| t.title.contains("Exam Strategy"))
                             .map(|t| t.path.clone())
                         {
-                            self.open_pdf(p);
+                            self.open_file(p);
                         }
                         if self.error.is_some() {
                             eprintln!("[selftest] step132 FAIL: error did not clear after the cleanup open");
@@ -25303,7 +26698,7 @@ impl eframe::App for RustyPapersApp {
                     // coloured figure pixel may exceed it.
                     let (light_bg, dark_bg, dark_text, dark_text_px) = {
                         let tab = &self.tabs[self.active];
-                        match tab.doc.page(0).and_then(|pg| pg.render(1.0, 0).ok()) {
+                        match tab.pdf_page(0).and_then(|pg| pg.render(1.0, 0).ok()) {
                             Some(img) => {
                                 let mode = |rgba: &[u8]| {
                                     let mut hist = [0u32; 256];
@@ -25513,7 +26908,7 @@ impl eframe::App for RustyPapersApp {
         // that landed this frame are drawable in the same frame.
         self.drain_render_results(&ctx);
         // --- handoff paths from a second launch -------------------------
-        // Drain first (borrow ends), then open — open_pdf needs &mut self.
+        // Drain first (borrow ends), then open — open_file needs &mut self.
         let handoff_paths: Vec<PathBuf> = match &self.handoff_rx {
             Some(rx) => {
                 let mut v = Vec::new();
@@ -25525,7 +26920,7 @@ impl eframe::App for RustyPapersApp {
             None => Vec::new(),
         };
         for p in handoff_paths {
-            self.open_pdf(p);
+            self.open_file(p);
         }
         // --- drag-and-drop ----------------------------------------------
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -25536,7 +26931,7 @@ impl eframe::App for RustyPapersApp {
                 .collect()
         });
         for p in dropped {
-            self.open_pdf(p);
+            self.open_file(p);
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -25734,6 +27129,8 @@ impl eframe::App for RustyPapersApp {
                 esc,
                 pgdn,
                 pgup,
+                ctrl_shift_pgdn,
+                ctrl_shift_pgup,
                 plus,
                 minus,
                 f3,
@@ -25807,8 +27204,10 @@ impl eframe::App for RustyPapersApp {
                     i.key_pressed(egui::Key::Num2) && i.modifiers.ctrl,
                     i.key_pressed(egui::Key::Num3) && i.modifiers.ctrl,
                     i.key_pressed(egui::Key::Escape),
-                    i.key_pressed(egui::Key::PageDown),
-                    i.key_pressed(egui::Key::PageUp),
+                    i.key_pressed(egui::Key::PageDown) && !i.modifiers.ctrl,
+                    i.key_pressed(egui::Key::PageUp) && !i.modifiers.ctrl,
+                    i.key_pressed(egui::Key::PageDown) && i.modifiers.ctrl && i.modifiers.shift,
+                    i.key_pressed(egui::Key::PageUp) && i.modifiers.ctrl && i.modifiers.shift,
                     i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
                     i.key_pressed(egui::Key::Minus),
                     i.key_pressed(egui::Key::F3) && !i.modifiers.shift,
@@ -25973,11 +27372,8 @@ impl eframe::App for RustyPapersApp {
                 self.show_left_tab(self.active, t);
             }
             if ctrl_o || ctrl_t {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("PDF files", &["pdf"])
-                    .pick_file()
-                {
-                    self.open_pdf(p);
+                if let Some(p) = pick_open_file() {
+                    self.open_file(p);
                 }
             }
             if ctrl_f && !self.tabs.is_empty() {
@@ -26050,6 +27446,18 @@ impl eframe::App for RustyPapersApp {
                 let prev = prev_tab_index(self.active, self.tabs.len(), skip);
                 self.switch_to_tab(prev);
             }
+            // Ctrl+Shift+PageUp/PageDown move the active tab
+            // (ADR-101): keyboard alternative to drag-reorder.
+            // move_tab remaps active + split panes, and the new
+            // order persists through the session snapshot.
+            if ctrl_shift_pgup && self.active > 0 {
+                let from = self.active;
+                self.move_tab(from, from - 1);
+            }
+            if ctrl_shift_pgdn && self.active + 1 < self.tabs.len() {
+                let from = self.active;
+                self.move_tab(from, from + 1);
+            }
             if !self.tabs.is_empty() {
                 // Ctrl+1/2/3 select the left-rail tabs (ADR-020) —
                 // the mapping lives in `rail_tab_for_digit`, the same
@@ -26067,13 +27475,28 @@ impl eframe::App for RustyPapersApp {
                 }
             }
             if !focused && !self.tabs.is_empty() {
+                // ADR-100: page keys on a text tab scroll by a
+                // screenful instead of turning a page.
+                let text_screen = if self.tabs[self.active].is_text() {
+                    (self.tabs[self.active].text_view_h * 0.9).max(300.0)
+                } else {
+                    0.0
+                };
                 if pgdn {
                     let tab = &mut self.tabs[self.active];
-                    tab.goto_page(tab.page + 1);
+                    if tab.is_text() {
+                        tab.scroll_nudge += text_screen;
+                    } else {
+                        tab.goto_page(tab.page + 1);
+                    }
                 }
                 if pgup {
                     let tab = &mut self.tabs[self.active];
-                    tab.goto_page(tab.page.saturating_sub(1));
+                    if tab.is_text() {
+                        tab.scroll_nudge -= text_screen;
+                    } else {
+                        tab.goto_page(tab.page.saturating_sub(1));
+                    }
                 }
                 if plus {
                     let tab = &mut self.tabs[self.active];
@@ -26100,7 +27523,11 @@ impl eframe::App for RustyPapersApp {
                     self.space_hand_dragged = false;
                     if tap {
                         let tab = &mut self.tabs[self.active];
-                        tab.goto_page(tab.page + 1);
+                        if tab.is_text() {
+                            tab.scroll_nudge += (tab.text_view_h * 0.9).max(300.0);
+                        } else {
+                            tab.goto_page(tab.page + 1);
+                        }
                     }
                 }
                 if !space_down && self.space_hand_candidate && !space_released {
@@ -26109,27 +27536,47 @@ impl eframe::App for RustyPapersApp {
                 }
                 if bracket_left {
                     let tab = &mut self.tabs[self.active];
-                    tab.goto_page(tab.page.saturating_sub(1));
+                    if tab.is_text() {
+                        tab.scroll_nudge -= (tab.text_view_h * 0.9).max(300.0);
+                    } else {
+                        tab.goto_page(tab.page.saturating_sub(1));
+                    }
                 }
                 if bracket_right {
                     let tab = &mut self.tabs[self.active];
-                    tab.goto_page(tab.page + 1);
+                    if tab.is_text() {
+                        tab.scroll_nudge += (tab.text_view_h * 0.9).max(300.0);
+                    } else {
+                        tab.goto_page(tab.page + 1);
+                    }
                 }
                 if shift_space {
                     // Shift+Space pages up (ADR-020).
                     let tab = &mut self.tabs[self.active];
-                    tab.goto_page(tab.page.saturating_sub(1));
+                    if tab.is_text() {
+                        tab.scroll_nudge -= (tab.text_view_h * 0.9).max(300.0);
+                    } else {
+                        tab.goto_page(tab.page.saturating_sub(1));
+                    }
                 }
                 if home {
                     // Home / End jump to the first / last page
-                    // (ADR-020).
+                    // (ADR-020); document ends on a text tab.
                     let tab = &mut self.tabs[self.active];
-                    tab.goto_page(0);
+                    if tab.is_text() {
+                        tab.jump_to_doc_frac(0.0);
+                    } else {
+                        tab.goto_page(0);
+                    }
                 }
                 if end {
                     let n = self.tabs[self.active].n_pages();
                     let tab = &mut self.tabs[self.active];
-                    tab.goto_page(n.saturating_sub(1));
+                    if tab.is_text() {
+                        tab.jump_to_doc_frac(1.0);
+                    } else {
+                        tab.goto_page(n.saturating_sub(1));
+                    }
                 }
                 if arrow_up {
                     // Up / Down scroll one line (ADR-020): a 40pt
@@ -26152,12 +27599,17 @@ impl eframe::App for RustyPapersApp {
                     // leaves no horizontal scroll, so the edge rule
                     // collapses to always-page — Left is the previous
                     // page, Right the next, at any scroll position.
+                    // Text wraps, so there is nothing to page to.
                     let tab = &mut self.tabs[self.active];
-                    tab.goto_page(tab.page.saturating_sub(1));
+                    if !tab.is_text() {
+                        tab.goto_page(tab.page.saturating_sub(1));
+                    }
                 }
                 if arrow_right {
                     let tab = &mut self.tabs[self.active];
-                    tab.goto_page(tab.page + 1);
+                    if !tab.is_text() {
+                        tab.goto_page(tab.page + 1);
+                    }
                 }
                 if alt_left {
                     // Back (ADR-028): Alt+Left — the keyboard path
@@ -26372,7 +27824,17 @@ impl eframe::App for RustyPapersApp {
             let mut close = false;
             let rows = {
                 let tab = &self.tabs[self.active];
-                doc_info_rows(&tab.metadata, &tab.path, tab.n_pages())
+                if let Some(text) = &tab.text {
+                    vec![
+                        ("Title".to_string(), citation_doc_name(&tab.path)),
+                        ("Type".to_string(), tab.kind.label().to_string()),
+                        ("Lines".to_string(), text.line_count.to_string()),
+                        ("Words".to_string(), text.word_count.to_string()),
+                        ("File".to_string(), tab.path.to_string_lossy().into_owned()),
+                    ]
+                } else {
+                    doc_info_rows(&tab.metadata, &tab.path, tab.n_pages())
+                }
             };
             egui::Window::new("Document info")
                 .collapsible(false)
@@ -26440,13 +27902,39 @@ impl eframe::App for RustyPapersApp {
                         .inner_margin(egui::Margin::symmetric(8, 2)),
                 )
                 .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        // ADR-069: the tab strip is the custom title bar;
-                        // reserve room for the three window controls.
-                        // ADR-092: window controls + "+" + drag margin.
-                        let reserve = 40.0 + 96.0 + 8.0;
-                        let (tab_w, visible_n) =
-                            tab_layout(ui.available_width(), self.tabs.len(), reserve);
+                    // ADR-069: the tab strip is the custom title bar.
+                    // The window controls own a FIXED zone on the
+                    // right (WINDOW_CONTROLS_W); tabs, overflow and
+                    // "+" live in a separate rect that ends before
+                    // it, so tabs can shrink/overflow but can never
+                    // crowd minimise/maximise/close out (v0.35.0
+                    // fix for the 6-PDF crowding bug).
+                    let strip_rect = ui.available_rect_before_wrap();
+                    let controls_rect = egui::Rect::from_min_max(
+                        egui::pos2(
+                            (strip_rect.right() - WINDOW_CONTROLS_W).max(strip_rect.left()),
+                            strip_rect.top(),
+                        ),
+                        strip_rect.max,
+                    );
+                    let tabs_rect = egui::Rect::from_min_max(
+                        strip_rect.min,
+                        egui::pos2(
+                            (controls_rect.left() - 8.0).max(strip_rect.left()),
+                            strip_rect.bottom(),
+                        ),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(tabs_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let (tab_w, visible_n) = tab_layout(
+                            tabs_rect.width(),
+                            self.tabs.len(),
+                            TAB_STRIP_ACTIONS_W,
+                        );
                         let mut visible: Vec<usize> = (0..visible_n.min(self.tabs.len())).collect();
                         if !self.tabs.is_empty()
                             && !visible.contains(&self.active)
@@ -26468,6 +27956,13 @@ impl eframe::App for RustyPapersApp {
                             let dirty = self.note_editing_tab == Some(tab.id)
                                 || self.editing_bookmark.is_some_and(|(tid, _)| tid == tab.id);
                             let title = labels[i].clone();
+                            // ADR-100: MD/TXT tabs carry their kind
+                            // badge; PDF tabs keep the plain title.
+                            let title = if tab.kind == DocKind::Pdf {
+                                title
+                            } else {
+                                format!("{} \u{b7} {title}", tab.kind.badge())
+                            };
                             let label = if dirty { format!("● {title}") } else { title };
                             let rich = if active {
                                 egui::RichText::new(label).strong()
@@ -26480,11 +27975,15 @@ impl eframe::App for RustyPapersApp {
                                 } else {
                                     Color32::TRANSPARENT
                                 })
-                                .min_size(egui::vec2((tab_w - 28.0).max(92.0), 24.0))
+                                // Title button + 2 gap + 22 close + 2
+                                // gap = exactly tab_w (tab_layout's
+                                // guarantee depends on it).
+                                .min_size(egui::vec2((tab_w - 26.0).max(60.0), 24.0))
                                 .sense(egui::Sense::click_and_drag());
                             let resp = ui.add(btn).on_hover_text(format!(
-                                "{}\n{}\nAlt-click: load into the other pane · drag to reorder",
+                                "{}\n{} \u{b7} {}\nAlt-click: load into the other pane · drag to reorder",
                                 tab.title,
+                                tab.kind.label(),
                                 tab.path.display()
                             ));
                             if active {
@@ -26515,7 +28014,13 @@ impl eframe::App for RustyPapersApp {
                             if resp.drag_started() {
                                 self.tab_drag_origin = resp.interact_pointer_pos();
                             }
+                            if resp.dragged() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    self.tab_drag_state = Some((i, pos));
+                                }
+                            }
                             if resp.drag_stopped() {
+                                self.tab_drag_state = None;
                                 if tab_drag_moved(self.tab_drag_origin, resp.interact_pointer_pos())
                                 {
                                     if let Some(pos) = resp.interact_pointer_pos() {
@@ -26525,21 +28030,76 @@ impl eframe::App for RustyPapersApp {
                                 self.tab_drag_origin = None;
                             }
                             if ui
-                                .small_button("×")
+                                .add_sized([22.0, 24.0], egui::Button::new("×"))
                                 .on_hover_text("Close tab (Ctrl+W)")
                                 .clicked()
                             {
                                 close = Some(i);
                             }
-                            ui.separator();
+                        }
+                        // Insertion indicator + drag ghost
+                        // (ADR-101): while a tab drags, a 3px
+                        // accent bar marks where it will land and
+                        // a translucent chip follows the pointer.
+                        // Both are clamped inside the tab zone —
+                        // the window-controls zone is never
+                        // entered, even mid-drag.
+                        if let Some((drag_i, pos)) = self.tab_drag_state {
+                            if tab_drag_moved(self.tab_drag_origin, Some(pos))
+                                && !drawn_tab_rects.is_empty()
+                            {
+                                let centres: Vec<f32> = drawn_tab_rects
+                                    .iter()
+                                    .map(|r| r.center().x)
+                                    .collect();
+                                let slot = tab_insertion_index(pos.x, &centres);
+                                let x = if slot >= drawn_tab_rects.len() {
+                                    drawn_tab_rects.last().unwrap().right() + 24.0
+                                } else {
+                                    drawn_tab_rects[slot].left() - 2.0
+                                };
+                                let x = x.clamp(tabs_rect.left(), tabs_rect.right());
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(x, tabs_rect.top() + 2.0),
+                                        egui::pos2(x, tabs_rect.bottom() - 2.0),
+                                    ],
+                                    Stroke::new(3.0, accent_color(self.dark_mode)),
+                                );
+                                if let Some(tab) = self.tabs.get(drag_i) {
+                                    let ghost = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            (pos.x - 40.0)
+                                                .clamp(tabs_rect.left(), tabs_rect.right() - 80.0),
+                                            tabs_rect.top() + 4.0,
+                                        ),
+                                        egui::vec2(80.0, 24.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        ghost,
+                                        6.0,
+                                        accent_wash_color(self.dark_mode),
+                                    );
+                                    ui.painter().text(
+                                        ghost.center(),
+                                        Align2::CENTER_CENTER,
+                                        ellipsize_middle(&tab.title, 12),
+                                        FontId::proportional(11.0),
+                                        ink_color(self.dark_mode),
+                                    );
+                                }
+                                ui.ctx().request_repaint();
+                            }
                         }
                         if overflow_count > 0 {
                             ui.menu_button(format!("▾ {overflow_count}"), |ui| {
                                 for (i, tab) in self.tabs.iter().enumerate() {
                                     let label = if i == self.active {
                                         format!("✓ {}", tab.title)
-                                    } else {
+                                    } else if tab.kind == DocKind::Pdf {
                                         tab.title.clone()
+                                    } else {
+                                        format!("{} \u{b7} {}", tab.kind.badge(), tab.title)
                                     };
                                     if ui
                                         .button(label)
@@ -26555,33 +28115,43 @@ impl eframe::App for RustyPapersApp {
                             .on_hover_text("All open tabs");
                         }
                         if ui
-                            .small_button("+")
-                            .on_hover_text("Open PDF in a new tab (Ctrl+T)")
+                            .add_sized([24.0, 24.0], egui::Button::new("+"))
+                            .on_hover_text("Open file in a new tab (Ctrl+T)")
                             .clicked()
                         {
                             open_dialog = true;
                         }
                         if self.tabs.is_empty() {
-                            ui.label("No PDF open");
+                            ui.label("No document open");
                         }
-                        // ADR-069: window controls (no OS title bar) and
-                        // a drag region over the empty strip. Double-
-                        // click toggles maximise, as a title bar does.
+                        // Drag region over the empty tab zone.
+                        // Double-click toggles maximise, as a title
+                        // bar does. It only ever gets the tab zone's
+                        // leftover width — never the controls zone.
                         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let drag = ui.allocate_response(
+                            egui::vec2(ui.available_width().max(0.0), TAB_STRIP_H - 4.0),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if drag.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if drag.double_clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        }
+                        },
+                    );
+                    // Window controls in their fixed zone, drawn
+                    // last and right-aligned at full 32pt size.
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(controls_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
                             window_controls(ui, &ctx, self.dark_mode);
-                            let drag = ui.allocate_response(
-                                egui::vec2(ui.available_width().max(0.0), TAB_STRIP_H - 4.0),
-                                egui::Sense::click_and_drag(),
-                            );
-                            if drag.drag_started() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                            }
-                            if drag.double_clicked() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                            }
-                        });
-                    });
+                        },
+                    );
                 });
         }
         if let Some((from, pos)) = drag_release {
@@ -26613,11 +28183,8 @@ impl eframe::App for RustyPapersApp {
             self.close_tab(i);
         }
         if open_dialog {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("PDF files", &["pdf"])
-                .pick_file()
-            {
-                self.open_pdf(p);
+            if let Some(p) = pick_open_file() {
+                self.open_file(p);
             }
         }
 
@@ -26705,7 +28272,7 @@ impl eframe::App for RustyPapersApp {
                         // primary action; Restore last session (n)
                         // sits beside it as the secondary.
                         ui.horizontal(|ui| {
-                            if primary_button(ui, "Open PDF", self.dark_mode, true).clicked() {
+                            if primary_button(ui, "Open file", self.dark_mode, true).clicked() {
                                 open_clicked = true;
                             }
                             if !restorable.is_empty() {
@@ -26747,7 +28314,7 @@ impl eframe::App for RustyPapersApp {
                         }
                         ui.add_space(12.0);
                         ui.label(
-                            egui::RichText::new("or drop a PDF anywhere")
+                            egui::RichText::new("or drop a PDF, Markdown or text file anywhere")
                                 .color(ink2_color(self.dark_mode)),
                         );
                         ui.add_space(12.0);
@@ -26781,11 +28348,8 @@ impl eframe::App for RustyPapersApp {
                 self.restore_tabs(tabs);
             }
             if open_clicked {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("PDF files", &["pdf"])
-                    .pick_file()
-                {
-                    self.open_pdf(p);
+                if let Some(p) = pick_open_file() {
+                    self.open_file(p);
                 }
             }
             if reopen_clicked {
@@ -26794,7 +28358,7 @@ impl eframe::App for RustyPapersApp {
             if let Some(i) = open_recent_idx {
                 if let Some(p) = recent.get(i) {
                     let decoded = crate::pathkey::decode_stored(p);
-                    self.open_pdf(decoded);
+                    self.open_file(decoded);
                 }
             }
             // Empty state: bottom-dock and floating Rusty show;
@@ -26931,7 +28495,7 @@ impl eframe::App for RustyPapersApp {
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut tab.search.query)
                                     .hint_text(if global {
-                                        "Search all open PDFs"
+                                        "Search all open documents"
                                     } else {
                                         "Search in document"
                                     })
@@ -26978,7 +28542,7 @@ impl eframe::App for RustyPapersApp {
                             }
                             if ui
                                 .add(egui::Button::new("All documents").selected(global))
-                                .on_hover_text("Search all open PDFs (Ctrl+Shift+F)")
+                                .on_hover_text("Search all open documents (Ctrl+Shift+F)")
                                 .clicked()
                                 && !global
                             {
@@ -27067,8 +28631,16 @@ impl eframe::App for RustyPapersApp {
                                             }
                                             last = Some(&r.path);
                                         }
-                                        let label =
-                                            format!("Page {} \u{b7} {}", r.page + 1, r.snippet);
+                                        let label = match detect_kind(&r.path) {
+                                            Some(kind) if kind.is_text() => {
+                                                format!("{} \u{b7} {}", kind.badge(), r.snippet)
+                                            }
+                                            _ => format!(
+                                                "Page {} \u{b7} {}",
+                                                r.page + 1,
+                                                r.snippet
+                                            ),
+                                        };
                                         let is_current = self.global.current == Some(idx);
                                         let resp = ui
                                             .add(
@@ -27115,8 +28687,13 @@ impl eframe::App for RustyPapersApp {
                                     };
                                     let current = self.tabs[self.active].search.current;
                                     for (page, c, first_idx, snippet) in &groups {
+                                        let header = if self.tabs[self.active].is_text() {
+                                            "This document".to_string()
+                                        } else {
+                                            format!("Page {}", page + 1)
+                                        };
                                         let job = find_group_row_job(
-                                            *page,
+                                            &header,
                                             *c,
                                             snippet,
                                             &query,
@@ -27293,127 +28870,48 @@ impl eframe::App for RustyPapersApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
-                                for (glyph, label, tab, badge) in [
-                                    (
-                                        Glyph::Pages,
-                                        "Thumbnails (Ctrl+1)",
-                                        LeftTab::Thumbnails,
-                                        0usize,
-                                    ),
-                                    (Glyph::Outline, "Outline (Ctrl+2)", LeftTab::Contents, 0),
-                                    (Glyph::Notes, "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
-                                ] {
-                                    let caption = if badge > 0 {
-                                        format!("{} {badge}", label.split(' ').next().unwrap_or(""))
-                                    } else {
-                                        label.split(' ').next().unwrap_or("").to_string()
-                                    };
-                                    let r = rail_item(
-                                        ui,
-                                        glyph,
-                                        &caption,
-                                        cur == tab && !self.sidebar_collapsed,
-                                        dark,
-                                    )
-                                    .on_hover_text(label);
-                                    rail_btn_rects.push((tab, r.rect));
-                                    if r.clicked() {
-                                        rail_click = Some(tab);
-                                    }
-                                }
-                                ui.add_space(4.0);
-                                ui.separator();
+                                // ADR-101: the RustyPapers logo is
+                                // the menu button, first in the rail
+                                // (replacing the hamburger). It holds
+                                // everything the old More menu held:
+                                // rotate, export, document info,
+                                // shortcuts, settings, print, pins.
                                 toolbar_count += 1;
-                                if rail_item(ui, Glyph::Open, "Open", false, dark)
-                                    .on_hover_text("Open PDF (Ctrl+O)")
-                                    .clicked()
-                                {
-                                    action = ToolbarAction::Open;
-                                }
-                                toolbar_count += 1;
-                                if rail_item(ui, Glyph::Find, "Find", find_open, dark)
-                                    .on_hover_text("Find in this document (/)")
-                                    .clicked()
-                                {
-                                    action = ToolbarAction::ToggleFind;
-                                }
-                                toolbar_count += 1;
-                                // One toggle adds and removes the
-                                // current page's bookmark: filled
-                                // ribbon + accent when this page is marked.
-                                if rail_item(
-                                    ui,
-                                    if marked {
-                                        Glyph::BookmarkOn
-                                    } else {
-                                        Glyph::Bookmark
-                                    },
-                                    if marked { "Marked" } else { "Mark" },
-                                    marked,
-                                    dark,
-                                )
-                                .on_hover_text(if marked {
-                                    "Remove bookmark from this page (Ctrl+D)"
-                                } else {
-                                    "Bookmark this page (Ctrl+D)"
-                                })
-                                .clicked()
-                                {
-                                    action = ToolbarAction::ToggleBookmark;
-                                }
-                                toolbar_count += 1;
-                                let fit_r = rail_item(ui, Glyph::Fit, "Fit", false, dark)
-                                    .on_hover_text("Fit and zoom");
-                                egui::Popup::menu(&fit_r).show(|ui| {
-                                    if ui
-                                        .selectable_label(
-                                            matches!(
-                                                self.tabs[self.active].zoom,
-                                                ZoomMode::FitWidth
-                                            ),
-                                            "Fit width (W)",
-                                        )
-                                        .clicked()
+                                if self.icon_texture.is_none() {
+                                    const ICON_PNG: &[u8] =
+                                        include_bytes!("../assets/rustypapers-icon-256.png");
+                                    if let Ok((w, h, rgba)) = crate::pins::read_png_bytes(ICON_PNG)
                                     {
-                                        action = ToolbarAction::FitWidth;
-                                        ui.close();
+                                        let img =
+                                            egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                                        self.icon_texture = Some(ui.ctx().load_texture(
+                                            "rustypapers-icon",
+                                            img,
+                                            egui::TextureOptions::LINEAR,
+                                        ));
                                     }
-                                    if ui
-                                        .selectable_label(
-                                            matches!(
-                                                self.tabs[self.active].zoom,
-                                                ZoomMode::FitPage
-                                            ),
-                                            "Fit page (P)",
+                                }
+                                let logo_r = match &self.icon_texture {
+                                    Some(tex) => ui
+                                        .add(
+                                            egui::Button::image(
+                                                egui::Image::new(tex)
+                                                    .fit_to_exact_size(egui::vec2(36.0, 36.0))
+                                                    .alt_text("Menu"),
+                                            )
+                                            .frame(false),
                                         )
-                                        .clicked()
-                                    {
-                                        action = ToolbarAction::ZoomFitPage;
-                                        ui.close();
-                                    }
-                                    if ui.button("Actual size 100%").clicked() {
-                                        action = ToolbarAction::ZoomActual;
-                                        ui.close();
-                                    }
-                                });
-                                toolbar_count += 1;
-                                if rail_item(ui, Glyph::Dark, "Dark", self.dark_mode, dark)
-                                    .on_hover_text("Dark mode (Ctrl+Shift+D)")
-                                    .clicked()
-                                {
-                                    action = ToolbarAction::ToggleDark;
-                                }
-                                toolbar_count += 1;
-                                if rail_item(ui, Glyph::Split, "Split", self.split.is_some(), dark)
-                                    .on_hover_text("Split view (Ctrl+\\)")
-                                    .clicked()
-                                {
-                                    action = ToolbarAction::ToggleSplit;
-                                }
-                                toolbar_count += 1;
-                                let more_r = rail_item(ui, Glyph::Menu, "More", false, dark)
-                                    .on_hover_text("Menu");
-                                egui::Popup::menu(&more_r).show(|ui| {
+                                        .on_hover_text("Menu"),
+                                    None => rail_item(ui, Glyph::Menu, "Menu", false, dark)
+                                        .on_hover_text("Menu"),
+                                };
+                                ui.label(
+                                    egui::RichText::new("Menu")
+                                        .size(10.0)
+                                        .color(ink2_color(dark)),
+                                );
+                                ui.add_space(2.0);
+                                egui::Popup::menu(&logo_r).show(|ui| {
                                     if ui.button("Rotate").clicked() {
                                         action = ToolbarAction::RotateCw;
                                         ui.close();
@@ -27465,6 +28963,127 @@ impl eframe::App for RustyPapersApp {
                                         ui.close();
                                     }
                                 });
+                                ui.add_space(4.0);
+                                ui.separator();
+                                toolbar_count += 1;
+                                // One toggle adds and removes the
+                                // current page's bookmark: filled
+                                // ribbon + accent when this page is marked.
+                                if rail_item(
+                                    ui,
+                                    if marked {
+                                        Glyph::BookmarkOn
+                                    } else {
+                                        Glyph::Bookmark
+                                    },
+                                    if marked { "Marked" } else { "Mark" },
+                                    marked,
+                                    dark,
+                                )
+                                .on_hover_text(if self.tabs[self.active].is_text() {
+                                    "Bookmarks are for PDF pages"
+                                } else if marked {
+                                    "Remove bookmark from this page (Ctrl+D)"
+                                } else {
+                                    "Bookmark this page (Ctrl+D)"
+                                })
+                                .clicked()
+                                {
+                                    action = ToolbarAction::ToggleBookmark;
+                                }
+                                for (glyph, label, tab, badge) in [
+                                    (
+                                        Glyph::Outline,
+                                        "Outline (Ctrl+2)",
+                                        LeftTab::Contents,
+                                        0usize,
+                                    ),
+                                    (Glyph::Notes, "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
+                                    (Glyph::Pages, "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0),
+                                ] {
+                                    let caption = if badge > 0 {
+                                        format!("{} {badge}", label.split(' ').next().unwrap_or(""))
+                                    } else {
+                                        label.split(' ').next().unwrap_or("").to_string()
+                                    };
+                                    let r = rail_item(
+                                        ui,
+                                        glyph,
+                                        &caption,
+                                        cur == tab && !self.sidebar_collapsed,
+                                        dark,
+                                    )
+                                    .on_hover_text(label);
+                                    rail_btn_rects.push((tab, r.rect));
+                                    if r.clicked() {
+                                        rail_click = Some(tab);
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                ui.separator();
+                                toolbar_count += 1;
+                                if rail_item(ui, Glyph::Open, "Open", false, dark)
+                                    .on_hover_text("Open file (Ctrl+O)")
+                                    .clicked()
+                                {
+                                    action = ToolbarAction::Open;
+                                }
+                                toolbar_count += 1;
+                                if rail_item(ui, Glyph::Find, "Find", find_open, dark)
+                                    .on_hover_text("Find in this document (/)")
+                                    .clicked()
+                                {
+                                    action = ToolbarAction::ToggleFind;
+                                }
+                                toolbar_count += 1;
+                                let fit_r = rail_item(ui, Glyph::Fit, "Fit", false, dark)
+                                    .on_hover_text("Fit and zoom");
+                                egui::Popup::menu(&fit_r).show(|ui| {
+                                    if ui
+                                        .selectable_label(
+                                            matches!(
+                                                self.tabs[self.active].zoom,
+                                                ZoomMode::FitWidth
+                                            ),
+                                            "Fit width (W)",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = ToolbarAction::FitWidth;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            matches!(
+                                                self.tabs[self.active].zoom,
+                                                ZoomMode::FitPage
+                                            ),
+                                            "Fit page (P)",
+                                        )
+                                        .clicked()
+                                    {
+                                        action = ToolbarAction::ZoomFitPage;
+                                        ui.close();
+                                    }
+                                    if ui.button("Actual size 100%").clicked() {
+                                        action = ToolbarAction::ZoomActual;
+                                        ui.close();
+                                    }
+                                });
+                                toolbar_count += 1;
+                                if rail_item(ui, Glyph::Dark, "Dark", self.dark_mode, dark)
+                                    .on_hover_text("Dark mode (Ctrl+Shift+D)")
+                                    .clicked()
+                                {
+                                    action = ToolbarAction::ToggleDark;
+                                }
+                                toolbar_count += 1;
+                                if rail_item(ui, Glyph::Split, "Split", self.split.is_some(), dark)
+                                    .on_hover_text("Split view (Ctrl+\\)")
+                                    .clicked()
+                                {
+                                    action = ToolbarAction::ToggleSplit;
+                                }
                             });
                         });
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
@@ -27611,6 +29230,16 @@ impl eframe::App for RustyPapersApp {
                             );
                         });
                         ui.separator();
+                        let text_sidebar_handled =
+                            if self.tabs[self.active].is_text() {
+                                if let Some(t) = self.show_text_sidebar(ui, cur) {
+                                    set_left_tab = Some(t);
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                        if !text_sidebar_handled {
                         match cur {
                             LeftTab::Thumbnails => {
                                 // Pages section (ADR-015): the thumbnail rail,
@@ -28142,6 +29771,7 @@ impl eframe::App for RustyPapersApp {
                                 }
                             }
                         }
+                        }
                     }),
             )
         } else {
@@ -28259,19 +29889,33 @@ impl eframe::App for RustyPapersApp {
                 // ADR-070: the status strip always shows the effective
                 // percentage ("Fit width 112%"); fit modes live in the
                 // toolbar Fit menu only.
-                let zoom_label = zoom_status_label(tab.zoom, tab.effective_zoom_pct());
+                let zoom_label = if tab.is_text() {
+                    format!("{:.0}%", tab.effective_zoom_pct())
+                } else {
+                    zoom_status_label(tab.zoom, tab.effective_zoom_pct())
+                };
                 let doc_title = doc_info_title(&tab.metadata, &tab.path);
                 let title_short: String = if doc_title.chars().count() > 32 {
                     doc_title.chars().take(32).collect::<String>() + "\u{2026}"
                 } else {
                     doc_title
                 };
-                (
-                    format!("p. {}/{}", tab.page + 1, tab.n_pages()),
-                    doc_progress(tab),
-                    zoom_label,
-                    format!("{title_short} \u{2014} {} pages", tab.n_pages()),
-                )
+                if tab.is_text() {
+                    let lines = tab.text.as_ref().map(|t| t.line_count).unwrap_or(0);
+                    (
+                        format!("{} \u{b7} {} lines", tab.kind.label(), lines),
+                        doc_progress(tab),
+                        zoom_label,
+                        format!("{title_short} \u{2014} {}", tab.kind.label()),
+                    )
+                } else {
+                    (
+                        format!("p. {}/{}", tab.page + 1, tab.n_pages()),
+                        doc_progress(tab),
+                        zoom_label,
+                        format!("{title_short} \u{2014} {} pages", tab.n_pages()),
+                    )
+                }
             };
             self.status_readout = format!("{page_label} \u{b7} {zoom_label}");
             self.selftest_page_indicator_shown = true;
@@ -28283,6 +29927,7 @@ impl eframe::App for RustyPapersApp {
             let mut status_action = ToolbarAction::None;
             let mut open_goto = false;
             let mut open_doc_info = false;
+            let mut custom_zoom: Option<f32> = None;
             egui::Panel::bottom("status_strip")
                 .exact_size(STATUS_H)
                 .frame(
@@ -28292,10 +29937,19 @@ impl eframe::App for RustyPapersApp {
                 )
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
+                        let is_text_tab = self
+                            .tabs
+                            .get(self.active)
+                            .is_some_and(|t| t.is_text());
                         if ui
                             .button(&page_label)
-                            .on_hover_text("Go to page (G / Ctrl+G)")
+                            .on_hover_text(if is_text_tab {
+                                "Document type and length"
+                            } else {
+                                "Go to page (G / Ctrl+G)"
+                            })
                             .clicked()
+                            && !is_text_tab
                         {
                             open_goto = true;
                         }
@@ -28306,7 +29960,52 @@ impl eframe::App for RustyPapersApp {
                         {
                             status_action = ToolbarAction::ZoomOut;
                         }
-                        ui.label(&zoom_label);
+                        if let Some(edit) = &mut self.zoom_edit {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(edit)
+                                    .desired_width(56.0)
+                                    .hint_text("175%"),
+                            );
+                            if self.zoom_edit_focus {
+                                resp.request_focus();
+                                self.zoom_edit_focus = false;
+                            }
+                            let enter =
+                                ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let esc =
+                                ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            if enter {
+                                if let Some(pct) = parse_custom_zoom(edit) {
+                                    custom_zoom = Some(pct);
+                                }
+                                self.zoom_edit = None;
+                            } else if esc || resp.lost_focus() {
+                                self.zoom_edit = None;
+                            }
+                        } else {
+                            let zoom_resp = ui.button(&zoom_label).on_hover_text(
+                                "Click to cycle zoom: 100% \u{2192} Fit width \u{2192} 125% \u{2192} 150% \u{2192} Fit page\nDouble-click to type a custom value",
+                            );
+                            if zoom_resp.double_clicked() {
+                                // Cancel the pending single-click
+                                // cycle; open the custom edit.
+                                self.zoom_cycle_due = None;
+                                let pct = self
+                                    .tabs
+                                    .get(self.active)
+                                    .map(|t| t.effective_zoom_pct())
+                                    .unwrap_or(100.0);
+                                self.zoom_edit = Some(format!("{pct:.0}"));
+                                self.zoom_edit_focus = true;
+                            } else if zoom_resp.clicked() {
+                                // Delay the cycle briefly so a
+                                // double click can pre-empt it.
+                                let now = ui.input(|i| i.time);
+                                self.zoom_cycle_due = Some(now + 0.28);
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(300));
+                            }
+                        }
                         if ui.button("+").on_hover_text("Zoom in (+)").clicked() {
                             status_action = ToolbarAction::ZoomIn;
                         }
@@ -28338,6 +30037,20 @@ impl eframe::App for RustyPapersApp {
             if open_doc_info {
                 self.open_doc_info();
             }
+            if let Some(pct) = custom_zoom {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.set_zoom(ZoomMode::Fixed(pct));
+                }
+            }
+            // Fire a delayed single-click zoom cycle (ADR-101).
+            if let Some(due) = self.zoom_cycle_due {
+                if ctx.input(|i| i.time) >= due {
+                    self.zoom_cycle_due = None;
+                    status_action = ToolbarAction::ZoomCycle;
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
             self.apply_toolbar_action(&ctx, status_action);
         }
 
@@ -28353,17 +30066,27 @@ impl eframe::App for RustyPapersApp {
             // (yellow), search hits (orange) at their page's position.
             let scrub_ticks: Vec<(f32, u8)> = {
                 let tab = &self.tabs[self.active];
-                let n = tab.n_pages().max(1) as f32;
-                let at = |p: usize| (p as f32 + 0.5) / n;
                 let mut v: Vec<(f32, u8)> = Vec::new();
-                for b in self.store.get(&tab.path) {
-                    v.push((at(b.page), 0));
-                }
-                for h in &tab.highlights {
-                    v.push((at(h.page), 1));
-                }
-                for (p, _) in &tab.search.matches {
-                    v.push((at(*p), 2));
+                if tab.is_text() {
+                    // ADR-100: search-hit ticks at their document
+                    // fraction; bookmarks/highlights are PDF-only.
+                    let plain_len =
+                        tab.text.as_ref().map(|t| t.plain.len().max(1)).unwrap_or(1) as f32;
+                    for m in &tab.text_matches {
+                        v.push((m.start as f32 / plain_len, 2));
+                    }
+                } else {
+                    let n = tab.n_pages().max(1) as f32;
+                    let at = |p: usize| (p as f32 + 0.5) / n;
+                    for b in self.store.get(&tab.path) {
+                        v.push((at(b.page), 0));
+                    }
+                    for h in &tab.highlights {
+                        v.push((at(h.page), 1));
+                    }
+                    for (p, _) in &tab.search.matches {
+                        v.push((at(*p), 2));
+                    }
                 }
                 v
             };
@@ -28371,11 +30094,13 @@ impl eframe::App for RustyPapersApp {
                 let tab = &self.tabs[self.active];
                 let dragging = self.scrub_drag_page.is_some();
                 let page = self.scrub_drag_page.unwrap_or(tab.page);
-                (
-                    doc_progress(tab),
-                    scrub_label(page + 1, tab.n_pages()),
-                    dragging,
-                )
+                let frac = doc_progress(tab);
+                let label = if tab.is_text() {
+                    format!("{:.0}%", frac * 100.0)
+                } else {
+                    scrub_label(page + 1, tab.n_pages())
+                };
+                (frac, label, dragging)
             };
             self.selftest_progress_drawn = frac;
             self.selftest_scrub_label = label.clone();
@@ -28680,6 +30405,7 @@ enum ToolbarAction {
     ZoomIn,
     ZoomFitPage,
     ZoomActual,
+    ZoomCycle,
     FitWidth,
     ToggleFind,
     ToggleBookmark,
@@ -29218,6 +30944,44 @@ mod tests {
     }
 
     #[test]
+    fn zoom_preset_cycle_order_and_manual_nearest() {
+        // ADR-101 cycle: 100 -> Fit width -> 125 -> 150 ->
+        // Fit page -> 100.
+        assert_eq!(next_zoom_preset(ZoomMode::Fixed(100.0)), ZoomMode::FitWidth);
+        assert_eq!(next_zoom_preset(ZoomMode::FitWidth), ZoomMode::Fixed(125.0));
+        assert_eq!(
+            next_zoom_preset(ZoomMode::Fixed(125.0)),
+            ZoomMode::Fixed(150.0)
+        );
+        assert_eq!(next_zoom_preset(ZoomMode::Fixed(150.0)), ZoomMode::FitPage);
+        assert_eq!(next_zoom_preset(ZoomMode::FitPage), ZoomMode::Fixed(100.0));
+        // Manual zooms advance from the nearest fixed preset.
+        assert_eq!(next_zoom_preset(ZoomMode::Fixed(110.0)), ZoomMode::FitWidth);
+        assert_eq!(next_zoom_preset(ZoomMode::Fixed(140.0)), ZoomMode::FitPage);
+        assert_eq!(next_zoom_preset(ZoomMode::Fixed(300.0)), ZoomMode::FitPage);
+        // Custom zoom entry parsing/clamping.
+        assert_eq!(parse_custom_zoom("175"), Some(175.0));
+        assert_eq!(parse_custom_zoom(" 175% "), Some(175.0));
+        assert_eq!(parse_custom_zoom("2000"), Some(800.0));
+        assert_eq!(parse_custom_zoom("5"), Some(25.0));
+        assert_eq!(parse_custom_zoom("abc"), None);
+        assert_eq!(parse_custom_zoom(""), None);
+        // Text font presets.
+        assert_eq!(
+            next_text_zoom_preset(ZoomMode::FitWidth),
+            ZoomMode::Fixed(100.0)
+        );
+        assert_eq!(
+            next_text_zoom_preset(ZoomMode::Fixed(100.0)),
+            ZoomMode::Fixed(125.0)
+        );
+        assert_eq!(
+            next_text_zoom_preset(ZoomMode::Fixed(150.0)),
+            ZoomMode::Fixed(100.0)
+        );
+    }
+
+    #[test]
     fn zoom_status_label_shows_effective_percent() {
         assert_eq!(
             zoom_status_label(ZoomMode::FitWidth, 128.8),
@@ -29292,7 +31056,7 @@ mod tests {
         let doc = pdf::Document::open(&path).expect("open test PDF");
         let n = doc.n_pages();
         assert!(n > 1, "test PDF needs more than one page");
-        let mut tab = Tab::new(path, doc, None, false);
+        let mut tab = Tab::new_pdf(path, doc, None, false);
         // Synthetic viewport: uniform 1000pt pages + 12pt gaps,
         // 450pt tall, scrolled to the top of page 1 (0-based).
         let pages: Vec<(f32, f32)> = (0..n)
@@ -29410,7 +31174,7 @@ mod tests {
         let n = doc.n_pages();
         assert!(n > 11, "test PDF needs more than 11 pages");
         let stem = citation_doc_name(&path);
-        let mut tab = Tab::new(path, doc, None, false);
+        let mut tab = Tab::new_pdf(path, doc, None, false);
         assert_eq!(tab_citation(&tab), None);
         assert_eq!(tab_page_reference(&tab), None);
         tab.selection = Some(TextSelection {
@@ -29529,7 +31293,7 @@ mod tests {
             return;
         };
         let doc = pdf::Document::open(&fixture).expect("open metadata fixture");
-        let tab = Tab::new(fixture, doc, None, false);
+        let tab = Tab::new_pdf(fixture, doc, None, false);
         assert_eq!(
             tab.metadata.title.as_deref(),
             Some("Metadata Test Document")
@@ -29545,7 +31309,7 @@ mod tests {
             return;
         };
         let doc = pdf::Document::open(&notes).expect("open CDC notes");
-        let tab = Tab::new(notes, doc, None, false);
+        let tab = Tab::new_pdf(notes, doc, None, false);
         assert_eq!(tab.metadata.title, None, "CDC notes carry no title");
         assert_eq!(tab.metadata.author, None, "CDC notes carry no author");
         let rows = doc_info_rows(&tab.metadata, &tab.path, tab.n_pages());
@@ -30071,7 +31835,7 @@ mod tests {
     fn find_group_row_job_has_accent_header_and_match_span() {
         let accent = ACCENT_LIGHT;
         let job = find_group_row_job(
-            2,
+            "Page 3",
             3,
             "the compiler is fast",
             "compiler",
@@ -30668,7 +32432,7 @@ mod tests {
             return;
         };
         let doc = pdf::Document::open(&path).expect("open test PDF");
-        let mut tab = Tab::new(path.clone(), doc, None, false);
+        let mut tab = Tab::new_pdf(path.clone(), doc, None, false);
         assert_eq!(tab.text_cache.len(), 0);
         let first = tab.page_text_cached(0);
         assert!(!first.is_empty(), "page 1 text is empty");
@@ -30688,7 +32452,7 @@ mod tests {
         // starts with an empty cache (the old cache died with it).
         drop(tab);
         let doc2 = pdf::Document::open(&path).expect("reopen test PDF");
-        let mut tab2 = Tab::new(path, doc2, None, false);
+        let mut tab2 = Tab::new_pdf(path, doc2, None, false);
         assert_eq!(tab2.text_cache.len(), 0);
         assert_eq!(tab2.text_cache_hits, 0);
         assert_eq!(tab2.text_cache_misses, 0);
@@ -30904,7 +32668,7 @@ mod tests {
         let doc = pdf::Document::open(&path).expect("open test PDF");
         let n = doc.n_pages();
         assert!(n > 4, "test PDF needs more than four pages");
-        let mut tab = Tab::new(path.clone(), doc, None, false);
+        let mut tab = Tab::new_pdf(path.clone(), doc, None, false);
         tab.goto_page(4);
         tab.set_zoom(ZoomMode::Fixed(150.0));
         tab.set_rotation(1);
@@ -30922,7 +32686,7 @@ mod tests {
         // No password anywhere in the capture (ADR-016/ADR-029):
         // the state has no field that could hold one.
         let doc2 = pdf::Document::open(&path).expect("reopen test PDF");
-        let mut tab2 = Tab::new(path, doc2, None, false);
+        let mut tab2 = Tab::new_pdf(path, doc2, None, false);
         tab2.restore_state(&closed.state);
         assert_eq!(tab2.page, 4);
         assert_eq!(tab2.zoom, ZoomMode::Fixed(150.0));
@@ -31193,6 +32957,61 @@ mod tests {
         assert_eq!(tab_layout(500.0, 2, 84.0), (180.0, 2));
         assert_eq!(tab_layout(500.0, 5, 84.0), (110.0, 3));
         assert_eq!(tab_layout(100.0, 3, 84.0), (110.0, 0));
+    }
+
+    #[test]
+    fn tab_layout_never_invades_window_controls_reserve() {
+        // v0.35.0 crowding bug: with 6 PDFs open the tabs ate
+        // the window-controls zone. The strip now gives tabs a
+        // rect ending before the fixed controls zone, and
+        // tab_layout guarantees visible tabs + actions reserve
+        // fit inside that rect at any width / tab count.
+        for width in [700.0, 900.0, 1100.0, 1280.0, 1600.0, 1920.0] {
+            let tabs_zone = width - WINDOW_CONTROLS_W - 8.0;
+            for n in 1..=16usize {
+                let (tab_w, visible) = tab_layout(tabs_zone, n, TAB_STRIP_ACTIONS_W);
+                assert!(visible <= n);
+                if visible > 0 {
+                    assert!(
+                        visible as f32 * tab_w + TAB_STRIP_ACTIONS_W <= tabs_zone + 0.01,
+                        "width {width} n {n}: {visible} tabs x {tab_w} invades reserve"
+                    );
+                }
+                // The controls zone itself is untouched by tabs:
+                const { assert!(WINDOW_CONTROLS_W >= 3.0 * 32.0) }
+            }
+        }
+        // The reported case: 6 tabs in a 1280 window all show,
+        // truncated, with the controls zone fully intact.
+        let tabs_zone = 1280.0 - WINDOW_CONTROLS_W - 8.0;
+        let (tab_w, visible) = tab_layout(tabs_zone, 6, TAB_STRIP_ACTIONS_W);
+        assert_eq!(visible, 6);
+        assert!(6.0 * tab_w + TAB_STRIP_ACTIONS_W <= tabs_zone + 0.01);
+    }
+
+    #[test]
+    fn tab_reorder_remap_is_a_permutation_landing_at_target() {
+        // ADR-101 drag/keyboard reorder: for every from/to in a
+        // 5-tab strip, remap_index_after_move (which move_tab
+        // applies to active + split panes) is a permutation and
+        // the dragged tab lands exactly at the target slot —
+        // e.g. 1,2,3,4,5 arranging to 5,3,2,1,4 via moves.
+        for from in 0..5 {
+            for to in 0..5 {
+                let mut mapped: Vec<usize> = (0..5)
+                    .map(|i| remap_index_after_move(i, from, to))
+                    .collect();
+                assert_eq!(mapped[from], to);
+                mapped.sort_unstable();
+                assert_eq!(mapped, vec![0, 1, 2, 3, 4]);
+            }
+        }
+        // Insertion slot from pointer x over tab centres.
+        let centres = [50.0, 150.0, 250.0, 350.0];
+        assert_eq!(tab_insertion_index(10.0, &centres), 0);
+        assert_eq!(tab_insertion_index(120.0, &centres), 1);
+        assert_eq!(tab_insertion_index(260.0, &centres), 3);
+        assert_eq!(tab_insertion_index(999.0, &centres), 4);
     }
 
     #[test]

@@ -335,6 +335,25 @@ impl RenderWorker {
         }
     }
 
+    /// A worker handle with no thread (ADR-100): Markdown and
+    /// plain-text tabs render through egui, never Poppler, so
+    /// they hold a dead handle instead of spawning a thread that
+    /// would fail to open the file as a PDF. Every request reads
+    /// as `Dead`; draining yields nothing.
+    pub fn disabled(doc_id: u64) -> RenderWorker {
+        let (_req_tx, _req_rx) = mpsc::channel::<RenderRequest>();
+        let (_res_tx, res_rx) = mpsc::channel::<RenderResult>();
+        RenderWorker {
+            tx: None,
+            rx: res_rx,
+            handle: None,
+            tracker: EpochTracker::default(),
+            dead: true,
+            doc_id,
+            shared_epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
     pub fn doc_id(&self) -> u64 {
         self.doc_id
     }

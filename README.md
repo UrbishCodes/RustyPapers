@@ -4,7 +4,8 @@
 
 # RustyPapers
 
-A fast, native PDF viewer for Linux — one window, many documents.
+A fast, native PDF, Markdown and plain-text viewer for Linux —
+one window, many documents.
 Built with Rust, [egui](https://github.com/emilk/egui)/eframe, and
 Poppler (via hand-written FFI to `libpoppler-glib`, the same rendering
 family as Okular, so pages are crisp).
@@ -17,14 +18,27 @@ at once.
 
 ## Features
 
-- **Tabs in one window** — single-instance: opening another PDF
+- **Tabs in one window** — single-instance: opening another file
   hands it to the running window as a new tab. Tab width caps
-  (180), overflow menu, middle-click close, drag-reorder, reopen
-  closed tab (`Ctrl+Shift+T`), session restore.
-- **Single calm chrome** — a 7-control toolbar (Open, Find,
-  Bookmark, Fit, Dark, Split, menu), icon rail + side panel
-  (thumbnails, outline, notes, bookmarks), and a status strip
-  that is the only page/zoom readout.
+  (180), overflow menu, middle-click close, drag-reorder (with
+  insertion indicator; `Ctrl+Shift+PageUp`/`PageDown` too),
+  reopen closed tab (`Ctrl+Shift+T`), session restore. The
+  window controls keep a fixed reserved zone tabs can never
+  crowd out, however many tabs are open.
+- **Markdown + plain text** — `.md`/`.markdown` open as a rendered
+  preview (headings, lists incl. task lists, code blocks, tables,
+  blockquotes, clickable links, heading outline in the sidebar);
+  `.txt` opens as monospace plain text with line numbers. Both
+  get find, all-documents search, scrub-bar hit ticks, and zoom
+  as font size. Bookmarks/annotations stay PDF-only. Tabs carry
+  an `MD ·` / `TXT ·` badge so types are obvious at a glance.
+- **Single calm chrome** — the RustyPapers logo at the top of
+  the icon rail is the menu (shortcuts, settings, print, pins…),
+  followed by Bookmark, Outline, Notes, Thumbnails, Open, Find,
+  Fit, Dark, Split; side panel + a status strip that is the only
+  page/zoom readout. Clicking the zoom value cycles presets
+  (100% → Fit width → 125% → 150% → Fit page); new PDFs open
+  at 150%.
 - **Split view** — two documents side by side (`Ctrl+\`), each
   pane with its own zoom, fit mode, and scroll; the focused
   pane carries an accent ring (no title header — tabs already
@@ -88,7 +102,7 @@ Debian/Ubuntu), a Wayland or X11 desktop.
 
 ```sh
 cargo build --release
-./target/release/rustypapers [file.pdf ...]
+./target/release/rustypapers [file.pdf|file.md|file.txt ...]
 ```
 
 CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
@@ -96,7 +110,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 ## Testing
 
-- `cargo test --release` — 262 library tests + 4 binary tests +
+- `cargo test --release` — 274 library tests + 4 binary tests +
   17 render tests + 1 single-instance handoff test.
 - A scripted GUI self-test driver is built into the app
   (env-gated: `PDFVIEWER_SELFTEST=1`). The newest scripted suite
@@ -110,7 +124,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 Design and decision history live in the repo: `PRD.md`,
 `ARCHITECTURE.md`, `DESIGN.md`, `PRODUCT.md`, `DECISIONS.md`
-(99 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
+(101 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
 
 ## Status
 

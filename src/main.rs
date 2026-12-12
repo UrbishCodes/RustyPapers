@@ -1,7 +1,9 @@
-//! rustypapers (RustyPapers) — minimal single-window tabbed PDF viewer.
+//! rustypapers (RustyPapers) — minimal single-window tabbed PDF,
+//! Markdown and plain-text viewer.
 //!
 //! Usage:
-//!   rustypapers [file.pdf ...]        open PDFs as tabs (second launch hands
+//!   rustypapers [file ...]            open PDFs (.pdf), Markdown (.md) and
+//!                                   text (.txt) files as tabs (second launch hands
 //!                                   paths to the running window instead)
 //!   rustypapers --dump-page <pdf> <page-1based> <dpi> <out.png>
 //!                                   headless render (dev/test tool)
@@ -119,8 +121,8 @@ fn main() {
     // --- headless dev tools (run before single-instance handling) --------
     let pdf_args: Vec<PathBuf> = match cli {
         Cli::Help => {
-            println!("RustyPapers — minimal tabbed PDF viewer");
-            println!("  rustypapers [file.pdf ...]   open PDFs as tabs");
+            println!("RustyPapers — minimal tabbed PDF, Markdown and text viewer");
+            println!("  rustypapers [file ...]   open .pdf / .md / .txt files as tabs");
             println!("  rustypapers --dump-page <pdf> <page> <dpi> <out.png>");
             println!("  rustypapers --pages <pdf>");
             println!("  rustypapers -- -weird.pdf    open a file whose name starts with '-'");

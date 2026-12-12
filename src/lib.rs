@@ -11,3 +11,4 @@ pub mod render;
 pub mod session;
 pub mod single;
 pub mod store;
+pub mod textdoc;

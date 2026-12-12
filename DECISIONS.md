@@ -5489,3 +5489,70 @@ off-black grey as before.
   user theme lacks one, and regenerated desktop/icon caches so
   GNOME shows RustyPapers as a real app-grid application. The
   installer still does not set the default PDF handler.
+
+## ADR-100: Markdown + plain-text tabs, v0.35.0 (2026-12-12)
+- Tabs now hold three document kinds (`DocKind::Pdf/Markdown/Text`
+  in the new UI-free `src/textdoc.rs`). Detection is extension-first
+  (.pdf/.md/.markdown/.txt, case-insensitive); extensionless or
+  unknown-extension files are sniffed from the first 8 KiB — `%PDF-`
+  magic opens as PDF, clean UTF-8 opens as plain text, binary is
+  rejected politely. Extensionless Markdown is deliberately not
+  guessed: it opens as plain text. Every entry point (open dialog,
+  drag-drop, CLI, single-instance handoff, recents, palette) routes
+  through the one `open_file` dispatch, so all of them accept all
+  three types; session restore, reopen-closed-tab, duplicate-tab
+  and split view handle text tabs too. Tab labels carry an
+  `MD ·`/`TXT ·` badge; PDFs stay unbadged.
+- Markdown is parsed with pulldown-cmark 0.13.6 (verified on
+  crates.io 2026-12-12: updated 2026-10-30, 241M downloads),
+  `default-features = false` so the only transitive dependency is
+  unicase. A hand-rolled subset was rejected: tables, task lists,
+  footnotes and nested lists are exactly the edge cases a real
+  parser already gets right. The parser output is flattened into
+  render blocks (heading/paragraph/list/code/table/rule) with
+  styled spans; raw HTML degrades to stripped text, images render
+  as `[image: alt]`, front matter is skipped.
+- A text document is modelled as one "page" (page 0 = whole
+  document) over a plain-text projection, so the existing find
+  machinery — count, next/prev, drawer groups, all-documents
+  search, mascot found/not-found moods — works unchanged; match
+  byte ranges ride in the dummy rect and scroll to the containing
+  block (Markdown) or line (text). Zoom scales font size; fit
+  modes mean 100%. The sidebar Contents tab is the Markdown
+  heading outline (click to jump); text files get a graceful
+  empty state. Bookmarks, annotations, highlights, print and
+  figure pins stay PDF-only and say so instead of failing.
+- Known limits: very large text files lay out every line/block
+  each frame (64 MiB open cap, no virtualisation yet); a find
+  match spanning a style boundary (e.g. half-bold) counts in the
+  find bar but may not highlight inline; text is not selectable
+  yet.
+
+## ADR-101: Tab-strip chrome fixes + zoom presets, v0.35.0 (2026-12-12)
+- Window controls: with 6 PDFs open the minimize/maximize/close
+  buttons were squeezed to invisibility — the layout math assumed
+  a tab cost exactly its computed width, but close button,
+  separator and spacing added ~28pt per tab, overrunning the
+  reserve. The strip is now split into a fixed 104pt
+  window-controls zone tabs can never enter and a tab zone that
+  ends 8pt before it; per-tab cost is exactly the computed width,
+  and `tab_layout` guarantees visible tabs + actions reserve fit
+  the tab zone (unit-tested across widths 700–1920 × 1–16 tabs).
+- Drag-reorder gained an insertion indicator (3px accent bar at
+  the landing slot) and a translucent title chip following the
+  pointer, both clamped inside the tab zone; `Ctrl+Shift+PageUp`/
+  `PageDown` move the active tab as the keyboard alternative.
+  Split panes and per-tab find state ride along via the existing
+  index remap; order persists through session restore.
+- The hamburger is gone: the RustyPapers logo at the top of the
+  icon rail is the menu button (tooltip + accessibility label
+  "Menu"), holding everything the old More menu held. Rail order:
+  logo menu, Bookmark, Outline, Notes, Thumbnails, Open, Find,
+  Fit, Dark, Split.
+- New PDFs open at 150% instead of fit width (saved per-document
+  zoom and session-restored zoom still win; Markdown/text keep
+  their 100% font default). Clicking the status-strip zoom value
+  cycles 100% → Fit width → 125% → 150% → Fit page; after a
+  manual zoom the label shows the actual percent and the next
+  click advances from the nearest preset. Text tabs cycle
+  100/125/150% font size.

@@ -1,7 +1,7 @@
 #!/bin/sh
 # RustyPapers per-user install (no sudo). Installs a real desktop
 # application: binary, app-grid entry, and hicolor icons. It does
-# NOT set the default PDF handler — that stays your choice in
+# NOT set the default handler for PDF/Markdown/text — that stays
 # system settings.
 set -eu
 here=$(dirname "$0")

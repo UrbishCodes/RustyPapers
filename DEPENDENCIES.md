@@ -13,6 +13,7 @@ line each. No filler.
 | `serde_json` | 1.0.x | maintained, ubiquitous | bookmark JSON read/write |
 | `rfd` | 0.18.0 | updated 2026-11-07, 54M downloads | native Open-file dialog |
 | `directories` | 6.0.0 | updated 2025-01-12, 89M downloads | XDG data dir for bookmarks + socket |
+| `pulldown-cmark` | 0.13.6 | updated 2026-10-30, 241M downloads, verified 2026-12-12 | Markdown parsing for rendered .md preview (ADR-100); `default-features = false`, so its only transitive dep is `unicase` 2.10.0 |
 
 System libraries (not crates — already installed on the ASUS):
 - `libpoppler-glib` 26.11.0 — PDF rendering + text search (same engine as Okular)

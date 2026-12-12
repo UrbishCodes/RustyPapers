@@ -1,9 +1,9 @@
 [package]
 name = "rustypapers"
-version = "0.34.0"
+version = "0.35.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
-description = "RustyPapers — minimal single-window tabbed PDF viewer (Poppler + egui)"
+description = "RustyPapers — minimal single-window tabbed PDF, Markdown and text viewer (Poppler + egui)"
 
 [lib]
 name = "rustypapers"
@@ -22,6 +22,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.18"
 directories = "6"
+# CommonMark parser for Markdown preview (ADR-100). No default
+# features: the HTML renderer and CLI helpers are not needed,
+# only the event parser.
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [profile.release]
 # Slightly faster builds; rendering is dominated by Poppler, not our code.
