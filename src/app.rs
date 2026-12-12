@@ -154,7 +154,7 @@ fn pine_wash_color(dark: bool) -> Color32 {
 /// Zone geometry (GLM Table 9): one chrome, fixed zone sizes.
 const TAB_STRIP_H: f32 = 36.0;
 const TOOLBAR_H: f32 = 40.0;
-const ICON_RAIL_W: f32 = 44.0;
+const ICON_RAIL_W: f32 = 64.0;
 const SIDE_PANEL_W: f32 = 240.0;
 const DRAWER_W: f32 = 320.0;
 const STATUS_H: f32 = 28.0;
@@ -172,6 +172,54 @@ const MOTION_RAIL_SECS: f32 = 0.120;
 /// toasts, wash, rail slide). Scrub, panel resize and text selection
 /// never use it: they track the pointer 1:1.
 const MOTION_SECS: f32 = 0.150;
+
+/// ADR-069: width of the resize band on each window edge.
+const RESIZE_GRIP_PX: f32 = 6.0;
+
+/// Which resize handle a pointer position is over: a band of
+/// `RESIZE_GRIP_PX` inside each edge, corners win. Interior → None.
+fn resize_direction_at(
+    pos: egui::Pos2,
+    rect: egui::Rect,
+) -> Option<egui::viewport::ResizeDirection> {
+    use egui::viewport::ResizeDirection as D;
+    if !rect.contains(pos) {
+        return None;
+    }
+    let g = RESIZE_GRIP_PX;
+    let w = pos.x - rect.left() < g;
+    let e = rect.right() - pos.x < g;
+    let n = pos.y - rect.top() < g;
+    let s = rect.bottom() - pos.y < g;
+    Some(match (n, s, w, e) {
+        (true, _, true, _) => D::NorthWest,
+        (true, _, _, true) => D::NorthEast,
+        (_, true, true, _) => D::SouthWest,
+        (_, true, _, true) => D::SouthEast,
+        (true, _, _, _) => D::North,
+        (_, true, _, _) => D::South,
+        (_, _, true, _) => D::West,
+        (_, _, _, true) => D::East,
+        _ => return None,
+    })
+}
+
+/// ADR-073: a toolbar on/off chip. "On" is a pine wash fill with
+/// pine text and a pine outline — the stock `selected` fill was too
+/// close to the toolbar to read as state.
+fn toggle_chip(ui: &mut egui::Ui, label: &str, on: bool, dark: bool) -> egui::Response {
+    let mut btn = egui::Button::new(if on {
+        egui::RichText::new(label).strong().color(accent_color(dark))
+    } else {
+        egui::RichText::new(label)
+    });
+    if on {
+        btn = btn
+            .fill(pine_wash_color(dark))
+            .stroke(Stroke::new(1.0, accent_color(dark)));
+    }
+    ui.add(btn)
+}
 
 /// Ease-out cubic — the single curve every new tween uses.
 fn motion_ease(t: f32) -> f32 {
@@ -10482,6 +10530,23 @@ impl eframe::App for PdfViewerApp {
         // from it (cheap — Arc-backed). Panels are shown in order on this
         // root Ui: top panels, bottom panel, side panel, central last.
         let ctx = ui.ctx().clone();
+        // ADR-069: resize grips for the undecorated window.
+        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                if let Some(dir) = resize_direction_at(pos, ctx.content_rect()) {
+                    use egui::viewport::ResizeDirection as D;
+                    ctx.set_cursor_icon(match dir {
+                        D::North | D::South => egui::CursorIcon::ResizeVertical,
+                        D::East | D::West => egui::CursorIcon::ResizeHorizontal,
+                        D::NorthWest | D::SouthEast => egui::CursorIcon::ResizeNwSe,
+                        _ => egui::CursorIcon::ResizeNeSw,
+                    });
+                    if ctx.input(|i| i.pointer.primary_pressed()) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                    }
+                }
+            }
+        }
         // ADR-067: tab switch, theme toggle and split toggle fade
         // through a canvas-coloured wash (content cut hidden under it).
         {
@@ -24871,7 +24936,9 @@ impl eframe::App for PdfViewerApp {
                 )
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
-                        let reserve = 84.0;
+                        // ADR-069: the tab strip is the custom title bar;
+                        // reserve room for the three window controls.
+                        let reserve = 84.0 + 3.0 * 30.0;
                         let (tab_w, visible_n) =
                             tab_layout(ui.available_width(), self.tabs.len(), reserve);
                         let mut visible: Vec<usize> = (0..visible_n.min(self.tabs.len())).collect();
@@ -24991,6 +25058,39 @@ impl eframe::App for PdfViewerApp {
                         if self.tabs.is_empty() {
                             ui.label("No PDF open");
                         }
+                        // ADR-069: window controls (no OS title bar) and
+                        // a drag region over the empty strip. Double-
+                        // click toggles maximise, as a title bar does.
+                        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let ctl = |t: &str| {
+                                egui::Button::new(t).min_size(egui::vec2(28.0, 24.0))
+                            };
+                            if ui.add(ctl("\u{00d7}")).on_hover_text("Close window").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            let max_glyph = if maximized { "\u{2750}" } else { "\u{25a1}" };
+                            if ui
+                                .add(ctl(max_glyph))
+                                .on_hover_text(if maximized { "Restore" } else { "Maximise" })
+                                .clicked()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                            }
+                            if ui.add(ctl("\u{2013}")).on_hover_text("Minimise").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                            let drag = ui.allocate_response(
+                                egui::vec2(ui.available_width().max(0.0), TAB_STRIP_H - 4.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if drag.drag_started() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+                            if drag.double_clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                            }
+                        });
                     });
                 });
         }
@@ -25267,16 +25367,14 @@ impl eframe::App for PdfViewerApp {
                         .response
                         .on_hover_text("Fit page to pane");
                         toolbar_count += 1;
-                        if ui
-                            .add(egui::Button::new("Dark").selected(self.dark_mode))
+                        if toggle_chip(ui, "Dark", self.dark_mode, self.dark_mode)
                             .on_hover_text("Dark mode (Ctrl+Shift+D)")
                             .clicked()
                         {
                             action = ToolbarAction::ToggleDark;
                         }
                         toolbar_count += 1;
-                        if ui
-                            .add(egui::Button::new("Split").selected(self.split.is_some()))
+                        if toggle_chip(ui, "Split", self.split.is_some(), self.dark_mode)
                             .on_hover_text("Split view (Ctrl+\\)")
                             .clicked()
                         {
@@ -25802,13 +25900,15 @@ impl eframe::App for PdfViewerApp {
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         for (glyph, label, tab, badge) in [
-                            ("T", "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0usize),
-                            ("O", "Outline (Ctrl+2)", LeftTab::Contents, 0),
-                            ("N", "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
-                            ("B", "Bookmarks (Ctrl+4)", LeftTab::Bookmarks, bookmarks_n),
+                            ("Pages", "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0usize),
+                            ("Outline", "Outline (Ctrl+2)", LeftTab::Contents, 0),
+                            ("Notes", "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
+                            ("Marks", "Bookmarks (Ctrl+4)", LeftTab::Bookmarks, bookmarks_n),
                         ] {
+                            // ADR-071: text captions; the count reads
+                            // "Notes 3" and the tooltip says what it is.
                             let text = if badge > 0 {
-                                format!("{glyph}{badge}")
+                                format!("{glyph} {badge}")
                             } else {
                                 glyph.to_string()
                             };
@@ -25816,7 +25916,7 @@ impl eframe::App for PdfViewerApp {
                                 .add(
                                     egui::Button::new(egui::RichText::new(text).strong())
                                         .selected(cur == tab && !self.sidebar_collapsed)
-                                        .min_size(egui::vec2(36.0, 36.0)),
+                                        .min_size(egui::vec2(ICON_RAIL_W - 10.0, 36.0)),
                                 )
                                 .on_hover_text(label);
                             rail_btn_rects.push((tab, btn_resp.rect));
@@ -26699,18 +26799,12 @@ impl eframe::App for PdfViewerApp {
         // its own bottom row above this strip (ADR-063) — the old
         // 24x4 progress nub here was too tiny to grab.
         if !self.fullscreen && !self.tabs.is_empty() {
-            let (page_label, bar_frac, zoom_label, fit_label, doc_label) = {
+            let (page_label, bar_frac, zoom_label, doc_label) = {
                 let tab = &self.tabs[self.active];
-                let zoom_label = match tab.zoom {
-                    ZoomMode::FitWidth => "Fit".to_string(),
-                    ZoomMode::FitPage => "Page".to_string(),
-                    ZoomMode::Fixed(p) => format!("{p:.0}%"),
-                };
-                let fit_label = match tab.zoom {
-                    ZoomMode::FitWidth => "Fit Width",
-                    ZoomMode::FitPage => "Fit Page",
-                    ZoomMode::Fixed(_) => "Custom zoom",
-                };
+                // ADR-070: the status strip always shows the effective
+                // percentage ("Fit width 112%"); fit modes live in the
+                // toolbar Fit menu only.
+                let zoom_label = zoom_status_label(tab.zoom, tab.effective_zoom_pct());
                 let doc_title = doc_info_title(&tab.metadata, &tab.path);
                 let title_short: String = if doc_title.chars().count() > 32 {
                     doc_title.chars().take(32).collect::<String>() + "\u{2026}"
@@ -26721,11 +26815,10 @@ impl eframe::App for PdfViewerApp {
                     format!("p. {}/{}", tab.page + 1, tab.n_pages()),
                     doc_progress(tab),
                     zoom_label,
-                    fit_label,
                     format!("{title_short} \u{2014} {} pages", tab.n_pages()),
                 )
             };
-            self.status_readout = format!("{page_label} \u{b7} {zoom_label} \u{b7} {fit_label}");
+            self.status_readout = format!("{page_label} \u{b7} {zoom_label}");
             self.selftest_page_indicator_shown = true;
             self.selftest_back_enabled = !self.nav_history.back.is_empty();
             self.selftest_forward_enabled = !self.nav_history.forward.is_empty();
@@ -26761,13 +26854,6 @@ impl eframe::App for PdfViewerApp {
                         ui.label(&zoom_label);
                         if ui.button("+").on_hover_text("Zoom in (+)").clicked() {
                             status_action = ToolbarAction::ZoomIn;
-                        }
-                        if ui
-                            .button(fit_label)
-                            .on_hover_text("Fit width (w) / fit page (p)")
-                            .clicked()
-                        {
-                            status_action = ToolbarAction::FitWidth;
                         }
                         if let Some(e) = &self.error {
                             ui.colored_label(Color32::RED, e);
@@ -26831,12 +26917,15 @@ impl eframe::App for PdfViewerApp {
                 )
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
+                        // ADR-070: the target label shows only while
+                        // dragging; at rest the status strip is the
+                        // one page readout.
                         let label_text = if dragging {
                             egui::RichText::new(&label)
                                 .strong()
                                 .color(accent_color(self.dark_mode))
                         } else {
-                            egui::RichText::new(&label)
+                            egui::RichText::new("")
                         };
                         ui.add_sized([110.0, SCRUB_BAR_H], egui::Label::new(label_text));
                         // Track takes the rest of the row; the
@@ -28476,7 +28565,7 @@ mod tests {
         // GLM layout zones are exact constants the panels use.
         assert_eq!(TAB_STRIP_H, 36.0);
         assert_eq!(TOOLBAR_H, 40.0);
-        assert_eq!(ICON_RAIL_W, 44.0);
+        assert_eq!(ICON_RAIL_W, 64.0);
         assert_eq!(SIDE_PANEL_W, 240.0);
         assert_eq!(DRAWER_W, 320.0);
         assert_eq!(STATUS_H, 28.0);
@@ -29887,5 +29976,18 @@ mod tests {
         assert_ne!(labels[0], labels[1], "similar names must not collide");
         assert!(labels[0].contains("01") && labels[1].contains("02"));
         assert_eq!(labels[2], "Other.pdf");
+    }
+
+    #[test]
+    fn resize_grip_regions_adr069() {
+        use egui::viewport::ResizeDirection as D;
+        let r = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 800.0));
+        assert_eq!(resize_direction_at(egui::pos2(500.0, 400.0), r), None);
+        assert_eq!(resize_direction_at(egui::pos2(2.0, 400.0), r), Some(D::West));
+        assert_eq!(resize_direction_at(egui::pos2(998.0, 400.0), r), Some(D::East));
+        assert_eq!(resize_direction_at(egui::pos2(500.0, 2.0), r), Some(D::North));
+        assert_eq!(resize_direction_at(egui::pos2(2.0, 2.0), r), Some(D::NorthWest));
+        assert_eq!(resize_direction_at(egui::pos2(998.0, 798.0), r), Some(D::SouthEast));
+        assert_eq!(resize_direction_at(egui::pos2(-5.0, 400.0), r), None);
     }
 }

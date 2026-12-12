@@ -167,8 +167,11 @@ fn main() {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1150.0, 780.0])
+            // ADR-069/072: no OS title bar — the tab strip is the
+            // title bar. Default window 1280x840 (was 1150x780).
+            .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([700.0, 450.0])
+            .with_decorations(false)
             .with_title("PDF Viewer"),
         ..Default::default()
     };
