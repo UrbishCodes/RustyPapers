@@ -1,16 +1,16 @@
-//! pdfviewer — minimal single-window tabbed PDF viewer.
+//! rustypapers (RustyPapers) — minimal single-window tabbed PDF viewer.
 //!
 //! Usage:
-//!   pdfviewer [file.pdf ...]        open PDFs as tabs (second launch hands
+//!   rustypapers [file.pdf ...]        open PDFs as tabs (second launch hands
 //!                                   paths to the running window instead)
-//!   pdfviewer --dump-page <pdf> <page-1based> <dpi> <out.png>
+//!   rustypapers --dump-page <pdf> <page-1based> <dpi> <out.png>
 //!                                   headless render (dev/test tool)
-//!   pdfviewer --pages <pdf>         print page count and exit
-//!   pdfviewer -- -weird.pdf         `--` ends flag parsing
+//!   rustypapers --pages <pdf>         print page count and exit
+//!   rustypapers -- -weird.pdf         `--` ends flag parsing
 
-use pdfviewer::app;
-use pdfviewer::pdf;
-use pdfviewer::single;
+use rustypapers::app;
+use rustypapers::pdf;
+use rustypapers::single;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ fn parse_cli(args: &[OsString]) -> Result<Cli, String> {
                 }
                 let pdf = args
                     .get(i + 1)
-                    .ok_or_else(|| "usage: pdfviewer --pages <file.pdf>".to_string())?;
+                    .ok_or_else(|| "usage: rustypapers --pages <file.pdf>".to_string())?;
                 action = Some(Cli::Pages(PathBuf::from(pdf)));
                 i += 1;
             }
@@ -72,7 +72,7 @@ fn parse_cli(args: &[OsString]) -> Result<Cli, String> {
                 let rest = args.get(i + 1..i + 5).filter(|r| r.len() == 4);
                 let Some(rest) = rest else {
                     return Err(
-                        "usage: pdfviewer --dump-page <file.pdf> <page-1based> <dpi> <out.png>"
+                        "usage: rustypapers --dump-page <file.pdf> <page-1based> <dpi> <out.png>"
                             .to_string(),
                     );
                 };
@@ -160,7 +160,7 @@ fn main() {
             std::process::exit(if failed { 1 } else { 0 });
         }
         Err(single::PrimaryError::BindFailed(msg)) => {
-            eprintln!("pdfviewer: single-instance disabled ({msg}); running standalone");
+            eprintln!("rustypapers: single-instance disabled ({msg}); running standalone");
             None // run anyway, no handoff
         }
     };
@@ -172,18 +172,19 @@ fn main() {
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([700.0, 450.0])
             .with_decorations(false)
-            .with_title("PDF Viewer"),
+            .with_title("RustyPapers"),
         ..Default::default()
     };
     let result = eframe::run_native(
-        "PDF Viewer",
+        "RustyPapers",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(app::PdfViewerApp::new(cc, pdf_args, handoff_rx)) as Box<dyn eframe::App>)
+            Ok(Box::new(app::RustyPapersApp::new(cc, pdf_args, handoff_rx))
+                as Box<dyn eframe::App>)
         }),
     );
     if let Err(e) = result {
-        eprintln!("pdfviewer failed to start: {e}");
+        eprintln!("rustypapers failed to start: {e}");
         std::process::exit(1);
     }
 }

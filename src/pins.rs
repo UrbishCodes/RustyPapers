@@ -43,8 +43,7 @@ pub fn load_records(dir: &Path) -> Vec<PinRecord> {
 
 pub fn save_records(dir: &Path, records: &[PinRecord]) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let json = serde_json::to_vec_pretty(records)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let json = serde_json::to_vec_pretty(records).map_err(|e| io::Error::other(e.to_string()))?;
     let tmp = dir.join("index.json.tmp");
     std::fs::write(&tmp, json)?;
     std::fs::rename(tmp, index_path(dir))
@@ -53,7 +52,15 @@ pub fn save_records(dir: &Path, records: &[PinRecord]) -> io::Result<()> {
 /// Copy a `w x h` RGBA rectangle at `(x, y)` out of a `sw x sh` RGBA
 /// buffer. The rectangle is clamped to the source; an empty result is
 /// returned when nothing overlaps.
-pub fn crop_rgba(src: &[u8], sw: usize, sh: usize, x: usize, y: usize, w: usize, h: usize) -> (usize, usize, Vec<u8>) {
+pub fn crop_rgba(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> (usize, usize, Vec<u8>) {
     let x = x.min(sw);
     let y = y.min(sh);
     let w = w.min(sw - x);
@@ -87,13 +94,15 @@ pub fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Result<(), Str
         }
     }
     let mut f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    surf.write_to_png(&mut f).map_err(|e| format!("png write: {e:?}"))
+    surf.write_to_png(&mut f)
+        .map_err(|e| format!("png write: {e:?}"))
 }
 
 /// Read a PNG written by `write_png` back to `(w, h, RGBA)`.
 pub fn read_png(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
     let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut surf = cairo::ImageSurface::create_from_png(&mut f).map_err(|e| format!("png read: {e:?}"))?;
+    let mut surf =
+        cairo::ImageSurface::create_from_png(&mut f).map_err(|e| format!("png read: {e:?}"))?;
     let (w, h) = (surf.width() as usize, surf.height() as usize);
     let stride = surf.stride() as usize;
     let data = surf.data().map_err(|e| format!("cairo data: {e:?}"))?;
@@ -103,7 +112,13 @@ pub fn read_png(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
             let s = row * stride + col * 4;
             let (b, g, r, a) = (data[s], data[s + 1], data[s + 2], data[s + 3]);
             // Un-premultiply so semi-transparent edges keep their colour.
-            let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255) / a as u32).min(255) as u8 };
+            let un = |c: u8| {
+                if a == 0 {
+                    0
+                } else {
+                    ((c as u32 * 255) / a as u32).min(255) as u8
+                }
+            };
             rgba.extend_from_slice(&[un(r), un(g), un(b), a]);
         }
     }
@@ -138,7 +153,14 @@ mod tests {
     fn index_round_trips_and_missing_is_empty() {
         let dir = std::env::temp_dir().join(format!("pv-pins-{}", std::process::id()));
         assert!(load_records(&dir).is_empty());
-        let recs = vec![PinRecord { id: 7, source: "a.pdf".into(), page: 3, w: 10, h: 20, png: "7.png".into() }];
+        let recs = vec![PinRecord {
+            id: 7,
+            source: "a.pdf".into(),
+            page: 3,
+            w: 10,
+            h: 20,
+            png: "7.png".into(),
+        }];
         save_records(&dir, &recs).unwrap();
         assert_eq!(load_records(&dir), recs);
         let _ = std::fs::remove_dir_all(&dir);
@@ -149,7 +171,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pv-png-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.png");
-        let rgba: Vec<u8> = vec![10, 20, 30, 255, 200, 100, 50, 255, 0, 0, 0, 255, 255, 255, 255, 255];
+        let rgba: Vec<u8> = vec![
+            10, 20, 30, 255, 200, 100, 50, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+        ];
         write_png(&path, 2, 2, &rgba).unwrap();
         let (w, h, back) = read_png(&path).unwrap();
         assert_eq!((w, h), (2, 2));

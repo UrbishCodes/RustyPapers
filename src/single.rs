@@ -1,6 +1,6 @@
 //! Single-instance handoff over a Unix socket.
 //!
-//! The first instance binds `$XDG_RUNTIME_DIR/pdfviewer.sock` (fallback:
+//! The first instance binds `$XDG_RUNTIME_DIR/rustypapers.sock` (fallback:
 //! the XDG data dir) and listens. Later invocations connect, send the
 //! absolute PDF path (one line of raw path bytes), and exit — the
 //! running window opens it as a new tab. A stale socket (previous
@@ -30,9 +30,10 @@ pub fn socket_path() -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            directories::ProjectDirs::from("", "", "pdfviewer").map(|d| d.data_dir().to_path_buf())
+            directories::ProjectDirs::from("", "", "rustypapers")
+                .map(|d| d.data_dir().to_path_buf())
         })?;
-    Some(base.join("pdfviewer.sock"))
+    Some(base.join("rustypapers.sock"))
 }
 
 pub enum PrimaryError {
@@ -132,8 +133,8 @@ mod tests {
         // never appear as the base. (Env is process-global, so only
         // assert the invariant that holds either way.)
         if let Some(p) = socket_path() {
-            assert_ne!(p, PathBuf::from("/tmp/pdfviewer.sock"));
-            assert_eq!(p.file_name().unwrap(), "pdfviewer.sock");
+            assert_ne!(p, PathBuf::from("/tmp/rustypapers.sock"));
+            assert_eq!(p.file_name().unwrap(), "rustypapers.sock");
         }
     }
 }

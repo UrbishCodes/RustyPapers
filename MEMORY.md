@@ -1,4 +1,4 @@
-# PDF Viewer — Project Memory
+# RustyPapers — Project Memory
 
 ## Current Status
 2026-12-12 — v31.1 colour match (v0.31.1, ADR-064): dark
@@ -96,7 +96,7 @@ ignored, dark/density migrated).
 - Design skill run (brief, references, tokens, DESIGN.md).
 - Dependency verification on crates.io (all current, see DEPENDENCIES.md).
 - Poppler C API verified against installed headers on the ASUS.
-- Full v1 source written + synced to ~/Projects/pdf-viewer on the ASUS.
+- Full v1 source written + synced to ~/Projects/RustyPapers on the ASUS.
 - egui 0.38 API migration (ADR-007): App::ui, Panel API, DroppedFile::path(),
   StrokeKind, id_source, let-chain removal, cairo surface borrow fix.
 - Test scripts written: scripts/crispness.sh, scripts/gui-test.sh.
@@ -220,7 +220,7 @@ ignored, dark/density migrated).
   sorted by page, click-to-jump scrolls to the highlight even
   mid-page, Ctrl+Shift+N toggles it. Persistence: one sidecar
   file per document
-  (`~/.local/share/pdfviewer/annotations/<fnv1a-hex>.json`,
+  (`~/.local/share/rustypapers/annotations/<fnv1a-hex>.json`,
   canonical path stored inside, mismatch → empty), never the
   source PDF; loads at tab open, survives tab switches, restarts
   and session restore. Deletion from the panel rewrites the
@@ -354,7 +354,7 @@ tabs were lost; recovered, review completed via direct upload.
 ## Checkpoint — Dell reboot, 2026-12-10 ~00:59 NPT (exFAT kernel fix)
 - STOPPED mid-round for the Dell reboot (running kernel 7.3.6-3-cachyos
   lacks the exFAT module; reboot into 7.3.8 so the ADATA drive mounts).
-  All in-progress files saved on the Dell in ~/Projects/pdf-viewer
+  All in-progress files saved on the Dell in ~/Projects/RustyPapers
   (verified byte-identical to the VM mirror before the reboot).
 - Mistral build round, item 1 (text selection + copy, ADR-011):
   HALF-DONE. Implemented and synced to the Dell: TextSelection /

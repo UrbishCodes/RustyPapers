@@ -1,4 +1,4 @@
-# PDF Viewer — Tasks
+# RustyPapers — Tasks
 
 ## Phase 0: Plan (done before code)
 - [x] PRD questions answered, stack decided, docs written
@@ -28,7 +28,7 @@
 
 ## Phase 6: Verify + ship
 - [x] TASK-011: Crispness comparison vs pdftoppm/Okular on the same PDF (visual)
-- [ ] TASK-012: GUI smoke test on ASUS display (all features, screenshot review) — PARTIAL 2026-12-09 ~17:02: headless self-test passed (search "compiler" 96 matches, next-match, bookmark saved to JSON, zoom 150%), single-instance handoff verified (2nd launch → 1 process), bookmark persistence verified. Automated screenshots BLOCKED: GNOME 51 denies the Shell Screenshot D-Bus API (AccessDenied); gui-test.sh shot() now skips with a note. **CRASH found 17:06: closing the last tab panicked (index out of bounds, app.rs:551) — stale `has_tabs` snapshot skipped the empty-state return and the toolbar indexed tabs[0]. Fixed 17:08 (live `self.tabs.is_empty()` check) + self-test step 4 regression (close last tab); rebuild green, clippy clean, gui-test re-run 17:09: step4 closed tab, 0 remaining, NO panic, handoff still 1 process. App relaunched on his screen (PID 871124, 2 tabs) for the manual visual check — awaiting his eyeball (tabs, thumbnails, crispness).** **DELL TEST 2026-12-09 ~17:22 (Urbish's call: test on Dell, FocusFlow stays on ASUS): binary transferred via SMB (ASUS GVfs mount of Dell [documents] share, sha256 c74d5180… verified both ends), installed at ~/Projects/pdf-viewer/target/release/pdfviewer on jarvish, ldd clean, poppler-glib 26.11.0 same as ASUS. Adapted script saved as scripts/gui-test-dell.sh. Self-test on Dell PASSED all steps incl. step4 (close last tab, 0 remaining, NO panic); handoff 1 process; bookmarks JSON written. Screenshots ALSO denied on Dell GNOME 51.2 (same AccessDenied). App left running on the Dell's screen (PID 379033, Wayland-connected) for his visual check.** **FIX + DELL RE-TEST 2026-12-09 ~17:48 (ADR-008): continuous scroll + zoom ladder + pixel snapping; build green (fmt/clippy clean, tests 3/3), binary transferred via SMB (sha256 c67d83cf… both ends). Dell self-test PASSED: step4 zoom ladder fit=130.0% out→125% in→150% (NOT 75%); steps 5–7 scroll y=39.6→51.7 page=2 (offset climbing, page derived); step8 close-last-tab NO panic; handoff 1 process. Screenshots still denied. Fixed app left OPEN on the Dell's screen (PID 383892, CDC notes + Compiler Design tabs) for his visual check of scrolling + 75% sharpness.**
+- [ ] TASK-012: GUI smoke test on ASUS display (all features, screenshot review) — PARTIAL 2026-12-09 ~17:02: headless self-test passed (search "compiler" 96 matches, next-match, bookmark saved to JSON, zoom 150%), single-instance handoff verified (2nd launch → 1 process), bookmark persistence verified. Automated screenshots BLOCKED: GNOME 51 denies the Shell Screenshot D-Bus API (AccessDenied); gui-test.sh shot() now skips with a note. **CRASH found 17:06: closing the last tab panicked (index out of bounds, app.rs:551) — stale `has_tabs` snapshot skipped the empty-state return and the toolbar indexed tabs[0]. Fixed 17:08 (live `self.tabs.is_empty()` check) + self-test step 4 regression (close last tab); rebuild green, clippy clean, gui-test re-run 17:09: step4 closed tab, 0 remaining, NO panic, handoff still 1 process. App relaunched on his screen (PID 871124, 2 tabs) for the manual visual check — awaiting his eyeball (tabs, thumbnails, crispness).** **DELL TEST 2026-12-09 ~17:22 (Urbish's call: test on Dell, FocusFlow stays on ASUS): binary transferred via SMB (ASUS GVfs mount of Dell [documents] share, sha256 c74d5180… verified both ends), installed at ~/Projects/RustyPapers/target/release/rustypapers on jarvish, ldd clean, poppler-glib 26.11.0 same as ASUS. Adapted script saved as scripts/gui-test-dell.sh. Self-test on Dell PASSED all steps incl. step4 (close last tab, 0 remaining, NO panic); handoff 1 process; bookmarks JSON written. Screenshots ALSO denied on Dell GNOME 51.2 (same AccessDenied). App left running on the Dell's screen (PID 379033, Wayland-connected) for his visual check.** **FIX + DELL RE-TEST 2026-12-09 ~17:48 (ADR-008): continuous scroll + zoom ladder + pixel snapping; build green (fmt/clippy clean, tests 3/3), binary transferred via SMB (sha256 c67d83cf… both ends). Dell self-test PASSED: step4 zoom ladder fit=130.0% out→125% in→150% (NOT 75%); steps 5–7 scroll y=39.6→51.7 page=2 (offset climbing, page derived); step8 close-last-tab NO panic; handoff 1 process. Screenshots still denied. Fixed app left OPEN on the Dell's screen (PID 383892, CDC notes + Compiler Design tabs) for his visual check of scrolling + 75% sharpness.**
 - [ ] TASK-013: Install binary + .desktop (NOT default handler), README, handover report
 
 ## Phase 7: v2 — global search, smooth scroll, viewport indicator, animations
@@ -230,7 +230,7 @@ how much is left to do.)
   Contents | Notes), sorted by page, click-to-jump scrolls to the
   highlight even mid-page, keyboard-toggleable with Ctrl+Shift+N.
   Persistence: one sidecar file per document
-  (`~/.local/share/pdfviewer/annotations/<fnv1a-hex>.json`,
+  (`~/.local/share/rustypapers/annotations/<fnv1a-hex>.json`,
   canonical path stored inside, mismatch → empty), never the
   source PDF; loads at tab open, survives tab switches, restarts
   and session restore. Deletion from the panel rewrites the
@@ -739,7 +739,7 @@ how much is left to do.)
   Design – Exam Strategy … — 10 pages", opens the Document info
   window through `open_doc_info`; CDC falls back to the stem
   "CDC-complete notes" + "Unknown author" (7 rows, no ModDate);
-  the Ghostscript fixture (`/tmp/pdfviewer-metadata-test.pdf`,
+  the Ghostscript fixture (`/tmp/rustypapers-metadata-test.pdf`,
   Title/Author/Subject/Keywords/Creator via pdfmarks) shows all
   10 rows with today's creation date; Esc closes, Ctrl+Shift+I
   reopens (real injected keys), Esc closes again; switching to

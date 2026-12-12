@@ -1,4 +1,4 @@
-# PDF Viewer — Test Plan
+# RustyPapers — Test Plan
 
 ## Static
 - `cargo build --release` clean, `cargo clippy` (warnings addressed, not ignored),
@@ -572,7 +572,7 @@ both machines) — visual checks are manual, with the app left open on screen.
   ok=true; step65 fullscreen on fullscreen=true canvas_left=8.0
   (rail hidden, expect < 40), off canvas_left=184.7
   fullscreen=false (rail back, expect > 100); step66 password
-  prompt shown path=Some("pdfviewer-protected-test.pdf"),
+  prompt shown path=Some("rustypapers-protected-test.pdf"),
   wrong password opened=false prompt_still_open=true, right
   password opened=true tabs=4 prompt_open=false, protected tab
   closed tabs=3 recent=3; step67 render health CDC
@@ -679,7 +679,7 @@ both machines) — visual checks are manual, with the app left open on screen.
   sorted=true ok=true, delete red id=2 deleted=true notes=1;
   step71 jump from page 5 landed=Some(0) page=1
   pending_highlight=Some(1); step72 sidecar
-  file=/home/urbish/.local/share/pdfviewer/annotations/05812e8fc852fc14.json
+  file=/home/urbish/.local/share/rustypapers/annotations/05812e8fc852fc14.json
   highlights=1 note="test note: compiler def"; steps 56–58 closed
   all three tabs, 0 remaining, NO panic; steps 36–38 as v6
   (session file tabs=3 active=0 recent=3) — then the app exited
@@ -1876,7 +1876,7 @@ both machines) — visual checks are manual, with the app left open on screen.
   (checked 2026-12-10: zero `/URI`, `/Link`, `/GoTo`), so link
   behaviour is tested against a deterministic fixture, never
   faked: `scripts/make-links-test-pdf.py` (no dependencies,
-  hand-built PDF 1.4) writes `/tmp/pdfviewer-links-test.pdf` —
+  hand-built PDF 1.4) writes `/tmp/rustypapers-links-test.pdf` —
   3 pages, Letter; p.1 internal link ("Go to page three", rect
   72,700–300,722) to p.3 `/XYZ 72 500 0` (frac ≈ 0.369) +
   external link ("Visit example.com", rect 72,650–300,672) to
@@ -2161,7 +2161,7 @@ both machines) — visual checks are manual, with the app left open on screen.
   tabs=3 stack=1, reopen re-prompted tabs=3, after password
   opened=true tabs=4 page_ok=true prompt_open=false, cleaned
   up tabs=3 recent=3; step 132 throwaway deleted tabs 4→3,
-  after reopen tabs=3 error=Some("/tmp/pdfviewer-reopen-
+  after reopen tabs=3 error=Some("/tmp/rustypapers-reopen-
   deleted.pdf no longer exists"); step 133 duplicate idx=3
   src_id=9 dup_id=15 page=2 zoom=FitWidth rot=0, duplicate
   closed tabs=3 stack=2, reopened tabs=4 same_path
@@ -2274,9 +2274,9 @@ both machines) — visual checks are manual, with the app left open on screen.
   notes shown CDC p.1 matches=96, hl1 id=1 p.1 noted=true,
   target_page=2, hl2 id=2 p.2 noted=true notes=2 sorted=true
   export_enabled=true; step 136 exported
-  path="/tmp/pdfviewer-export-test.md"
-  last=Some("/tmp/pdfviewer-export-test.md")
-  notice=Some("Exported 2 notes to pdfviewer-export-test.md")
+  path="/tmp/rustypapers-export-test.md"
+  last=Some("/tmp/rustypapers-export-test.md")
+  notice=Some("Exported 2 notes to rustypapers-export-test.md")
   enabled=true exact=true, direct ok=true exact=true; step 137
   deleted 2 highlights remaining=0, sidecar highlights=0
   export_enabled=false, no-op export file exists=false,
@@ -2497,11 +2497,11 @@ both machines) — visual checks are manual, with the app left open on screen.
   CreationDate = ModDate 2026-09-10); CSC365 book — Title "CSC365
   Compiler Design — Study Book", NO author (Producer "WeasyPrint
   68.0", NO dates). None of the three has an author, so the
-  fixture carries one: `/tmp/pdfviewer-metadata-test.pdf`
+  fixture carries one: `/tmp/rustypapers-metadata-test.pdf`
   (2 pages, Ghostscript pdfmarks — Title "Metadata Test
   Document", Author "Test Author", Subject "A test subject for
-  the document info view", Keywords "test, metadata, pdfviewer",
-  Creator "pdfviewer self-test"; Producer + both dates set by
+  the document info view", Keywords "test, metadata, rustypapers",
+  Creator "rustypapers self-test"; Producer + both dates set by
   Ghostscript itself). The v25 script creates it if missing.
 - The four required fields are always shown, with fallbacks:
   title → file stem, author → "Unknown author", page count and

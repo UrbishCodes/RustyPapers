@@ -1,6 +1,6 @@
 //! Session restore + recent files (ADR-014).
 //!
-//! One file, `~/.local/share/pdfviewer/session.json` — the same XDG data
+//! One file, `~/.local/share/rustypapers/session.json` — the same XDG data
 //! dir as `bookmarks.json` (ADR-005), one JSON file per concern, same
 //! serde_json pretty-print pattern as `BookmarkStore` (`src/store.rs`).
 //!

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RustyPapers
+GenericName=PDF Viewer
+Comment=Fast native PDF viewer — tabs in one window, search across documents
+Exec=rustypapers %F
+Icon=rustypapers
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupWMClass=RustyPapers

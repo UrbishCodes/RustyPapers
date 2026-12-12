@@ -1,4 +1,4 @@
-# PDF Viewer — Dependencies (verified 2026-12-09; renderer corrected 2026-12-11)
+# RustyPapers — Dependencies (verified 2026-12-09; renderer corrected 2026-12-11)
 
 Every crate below was checked on crates.io before building. Purpose is one
 line each. No filler.

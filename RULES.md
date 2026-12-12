@@ -1,4 +1,4 @@
-# PDF Viewer — Development Rules
+# RustyPapers — Development Rules
 
 ## General
 - Reuse existing code; do not duplicate logic. Keep functions small.
@@ -30,4 +30,4 @@
 
 ## Git
 - Small commits, descriptive unique messages. Repo lives on the ASUS at
-  `~/Projects/pdf-viewer` (built and run there). This VM copy is the mirror.
+  `~/Projects/RustyPapers` (built and run there). This VM copy is the mirror.

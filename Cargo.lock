@@ -2520,20 +2520,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4dcf6494b3c3efb17296ea83ed6b0040d857785b2806e66d61ef3f73f5e03ef"
 
 [[package]]
-name = "pdfviewer"
-version = "0.31.1"
-dependencies = [
- "cairo-rs",
- "directories",
- "eframe",
- "egui",
- "glib",
- "rfd",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "peniko"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2967,6 +2953,20 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rustypapers"
+version = "0.32.0"
+dependencies = [
+ "cairo-rs",
+ "directories",
+ "eframe",
+ "egui",
+ "glib",
+ "rfd",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "same-file"

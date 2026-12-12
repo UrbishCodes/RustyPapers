@@ -1,7 +1,7 @@
 //! Headless tests. They need a real PDF — point PDFVIEWER_TEST_PDF at one
 //! (e.g. a course-notes PDF on the ASUS). Tests skip gracefully when unset.
 
-use pdfviewer::pdf::{
+use rustypapers::pdf::{
     invert_luminance_rgba, outline_count, outline_first_leaf, Document, OutlineEntry,
 };
 use std::path::PathBuf;
@@ -145,7 +145,7 @@ fn test_links_pdf() -> Option<PathBuf> {
 /// and this fails loudly instead of silently mis-hitting clicks.
 #[test]
 fn links_probe() {
-    use pdfviewer::pdf::LinkTarget;
+    use rustypapers::pdf::LinkTarget;
     let Some(path) = test_links_pdf() else {
         eprintln!("skipped: set PDFVIEWER_TEST_LINKS_PDF");
         return;
@@ -181,7 +181,7 @@ fn links_probe() {
         .expect("p.1 internal link at y 700-722");
     assert_eq!(
         internal.rect,
-        pdfviewer::pdf::Rect {
+        rustypapers::pdf::Rect {
             x1: 72.0,
             y1: 700.0,
             x2: 300.0,
@@ -249,7 +249,7 @@ fn links_probe() {
 /// middle page at 200 DPI.
 #[test]
 fn worker_render_matches_main_thread() {
-    use pdfviewer::render::{RenderResult, RenderWorker, RequestOutcome};
+    use rustypapers::render::{RenderResult, RenderWorker, RequestOutcome};
     let Some(path) = test_pdf() else {
         eprintln!("skipped: set PDFVIEWER_TEST_PDF");
         return;
@@ -338,7 +338,7 @@ fn opens_and_counts_pages() {
 /// differently from the mapping helpers.
 #[test]
 fn rotated_render_matches_manual_rotation() {
-    use pdfviewer::pdf::rotate_rgba;
+    use rustypapers::pdf::rotate_rgba;
     let Some(path) = test_pdf() else {
         eprintln!("skipped: set PDFVIEWER_TEST_PDF");
         return;
@@ -370,7 +370,7 @@ fn rotated_render_matches_manual_rotation() {
 /// rotation path.
 #[test]
 fn worker_rotated_render_matches_main_thread() {
-    use pdfviewer::render::{RenderResult, RenderWorker, RequestOutcome};
+    use rustypapers::render::{RenderResult, RenderWorker, RequestOutcome};
     let Some(path) = test_pdf() else {
         eprintln!("skipped: set PDFVIEWER_TEST_PDF");
         return;
@@ -422,7 +422,7 @@ fn worker_rotated_render_matches_main_thread() {
 /// just in a unit test). Same two pages/scales as the light probe.
 #[test]
 fn worker_dark_render_matches_inverted_main_thread() {
-    use pdfviewer::render::{RenderResult, RenderWorker, RequestOutcome};
+    use rustypapers::render::{RenderResult, RenderWorker, RequestOutcome};
     let Some(path) = test_pdf() else {
         eprintln!("skipped: set PDFVIEWER_TEST_PDF");
         return;
@@ -596,8 +596,8 @@ fn dark_inversion_on_real_page_flips_luminance_and_keeps_hue() {
 /// skips gracefully when unset.
 #[test]
 fn worker_opens_protected_pdf_with_password() {
-    use pdfviewer::pdf::Document as PdfDoc;
-    use pdfviewer::render::{RenderResult, RenderWorker, RequestOutcome};
+    use rustypapers::pdf::Document as PdfDoc;
+    use rustypapers::render::{RenderResult, RenderWorker, RequestOutcome};
     let Some(path) = std::env::var_os("PDFVIEWER_TEST_PROTECTED_PDF").map(PathBuf::from) else {
         eprintln!("skipped: set PDFVIEWER_TEST_PROTECTED_PDF");
         return;
@@ -740,7 +740,7 @@ fn text_layout_matches_text_probe() {
 /// alphabetic word of 5+ letters on the page that find_text actually
 /// locates) instead of hardcoding one personal PDF's "Compiler" —
 /// any PDFVIEWER_TEST_PDF with text now works.
-fn derive_probe_word(page: &pdfviewer::pdf::Page, text: &str) -> String {
+fn derive_probe_word(page: &rustypapers::pdf::Page, text: &str) -> String {
     let mut seen = std::collections::HashSet::new();
     for word in text.split(|c: char| !c.is_alphabetic()) {
         if word.len() >= 5 && seen.insert(word.to_lowercase()) && !page.find(word).is_empty() {
@@ -859,8 +859,8 @@ fn find_text_returns_rects_in_bounds() {
 /// rect derivation the canvas and the self-test both rely on.
 #[test]
 fn annotation_highlight_rects_match_find() {
-    use pdfviewer::annotations::rects_for_range;
-    use pdfviewer::pdf::{rotate_rect, rotated_page_size};
+    use rustypapers::annotations::rects_for_range;
+    use rustypapers::pdf::{rotate_rect, rotated_page_size};
     let Some(path) = test_pdf() else {
         eprintln!("skipped: set PDFVIEWER_TEST_PDF");
         return;
@@ -1031,7 +1031,7 @@ fn thumbnail_upscale_sharpness_probe() {
     ] {
         // The width the app renders this thumbnail at (ppp = 1.0
         // headlessly), via the same helper `thumb_texture` uses.
-        let width_px = pdfviewer::app::thumb_render_width_px(iw, 1.0);
+        let width_px = rustypapers::app::thumb_render_width_px(iw, 1.0);
         let thumb = page
             .render(width_px as f64 / w_pt, 0)
             .expect("thumb-scale render");

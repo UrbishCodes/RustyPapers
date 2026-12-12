@@ -10,7 +10,7 @@
 //! defence, reused here).
 //!
 //! Persistence is one sidecar file per document, never the source
-//! PDF: `~/.local/share/pdfviewer/annotations/<hash>.json`, where
+//! PDF: `~/.local/share/rustypapers/annotations/<hash>.json`, where
 //! `<hash>` is a 64-bit FNV-1a hex of the document's canonical path
 //! (no new crate for one hash; FNV-1a is ample for a filename key,
 //! and the file also stores the canonical path inside — a load whose

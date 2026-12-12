@@ -5341,3 +5341,25 @@ off-black grey as before.
   glyph, and close exits the app.
 - Restoring from minimised needs the window manager's taskbar. Not
   tested here.
+
+## ADR-095: Rebrand to RustyPapers, v0.32.0 (2026-12-12)
+- The generic "pdfviewer" name is retired. Package, library and
+  binary are `rustypapers`; window title, empty-state heading and
+  desktop entry read "RustyPapers". Repository renamed
+  UrbishCodes/pdf-viewer -> UrbishCodes/RustyPapers (GitHub
+  redirects the old URL).
+- Data dir moves `~/.local/share/pdfviewer/` ->
+  `~/.local/share/rustypapers/`. First launch copies legacy data
+  (session, bookmarks, annotations, pins) into the new dir and
+  leaves the legacy dir in place as a backup (`store::
+  migrate_legacy_data_dir`, unit-tested). Single-instance socket
+  is now `rustypapers.sock`.
+- Kept for compatibility, deliberately: the `pdfviewer-hex-v1:`
+  path-key prefix (renaming it would orphan annotation sidecars
+  for non-UTF-8 filenames) and the `PDFVIEWER_SELFTEST*`
+  environment variables the GUI scripts use.
+- Packaging: `packaging/` carries the .desktop entry, SVG icon
+  and a per-user `install.sh` (binary to `~/.local/bin`, no sudo).
+  The installer does NOT set the default PDF handler.
+- Debt cleared in the same pass: `cargo fmt` applied (53 diffs)
+  and the one clippy lint (`io::Error::other`) fixed.

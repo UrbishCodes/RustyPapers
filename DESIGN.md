@@ -1,4 +1,4 @@
-# PDF Viewer — Design
+# RustyPapers — Design
 
 Synced 2026-12-12 to the GLM redesign (ADR-047..052), v29 fix
 round (ADR-054..056), find rework (ADR-057), v31 design

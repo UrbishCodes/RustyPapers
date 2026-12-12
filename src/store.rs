@@ -265,22 +265,71 @@ fn data_file_path() -> PathBuf {
 }
 
 /// The XDG data dir shared by bookmarks (`bookmarks.json`) and the
-/// session (`session.json`, ADR-014).
+/// session (`session.json`, ADR-014). Renamed with the RustyPapers
+/// rebrand (ADR-095): `~/.local/share/rustypapers/`. On first use,
+/// data from the pre-rebrand `~/.local/share/pdfviewer/` is copied
+/// across (the old dir is left in place as a backup, never deleted).
 pub(crate) fn data_dir() -> PathBuf {
-    if let Some(dirs) = directories::ProjectDirs::from("", "", "pdfviewer") {
-        return dirs.data_dir().to_path_buf();
+    let dir = if let Some(dirs) = directories::ProjectDirs::from("", "", "rustypapers") {
+        dirs.data_dir().to_path_buf()
+    } else if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        // L12: never fall back to a RELATIVE path — with HOME unset a
+        // relative ".local/share/..." would write under the current
+        // working directory, where the data then "vanishes" on the
+        // next launch from elsewhere.
+        PathBuf::from(home).join(".local/share/rustypapers")
+    } else {
+        eprintln!("[store] no XDG data dir and no HOME — using a temp data dir");
+        std::env::temp_dir().join("rustypapers-data")
+    };
+    migrate_legacy_data_dir(&dir);
+    dir
+}
+
+/// ADR-095 migration: if `new_dir` has no session/bookmarks yet and
+/// the legacy sibling `pdfviewer/` dir exists, copy its contents
+/// (session, bookmarks, annotations, pins) into `new_dir`. Copy,
+/// never move — the legacy dir stays as a backup. Best-effort: a
+/// failure logs and the app starts with whatever is in `new_dir`.
+fn migrate_legacy_data_dir(new_dir: &Path) {
+    let Some(parent) = new_dir.parent() else {
+        return;
+    };
+    let legacy = parent.join("pdfviewer");
+    if legacy == new_dir || !legacy.is_dir() {
+        return;
     }
-    // L12: never fall back to a RELATIVE path — with HOME unset the
-    // old ".local/share/pdfviewer" wrote under the current working
-    // directory, where the data then "vanished" on the next launch
-    // from elsewhere. Use an absolute $HOME-based path when HOME is
-    // set; otherwise an absolute temp-dir path (still findable, and
-    // the save error path reports failures instead of hiding them).
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        return PathBuf::from(home).join(".local/share/pdfviewer");
+    let already = new_dir.join("session.json").exists()
+        || new_dir.join("bookmarks.json").exists()
+        || new_dir.join("annotations").is_dir();
+    if already {
+        return;
     }
-    eprintln!("[store] no XDG data dir and no HOME — using a temp data dir");
-    std::env::temp_dir().join("pdfviewer-data")
+    match copy_dir_recursive(&legacy, new_dir) {
+        Ok(n) => eprintln!(
+            "[store] migrated {n} file(s) from {} to {} (legacy dir kept as backup)",
+            legacy.display(),
+            new_dir.display()
+        ),
+        Err(e) => eprintln!("[store] legacy data migration failed: {e}"),
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<usize> {
+    std::fs::create_dir_all(dst)?;
+    let mut copied = 0;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copied += copy_dir_recursive(&from, &to)?;
+        } else if !to.exists() {
+            std::fs::copy(&from, &to)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 #[cfg(test)]
@@ -419,6 +468,36 @@ mod tests {
     fn data_dir_is_always_absolute() {
         // L12.
         assert!(data_dir().is_absolute(), "{:?}", data_dir());
+    }
+
+    #[test]
+    fn legacy_data_dir_migrates_without_deleting_backup() {
+        // ADR-095: pre-rebrand pdfviewer/ data copies into
+        // rustypapers/ on first use; the legacy dir stays intact,
+        // and a second run does not overwrite migrated files.
+        let base =
+            std::env::temp_dir().join(format!("rustypapers-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = base.join("pdfviewer");
+        std::fs::create_dir_all(legacy.join("annotations")).unwrap();
+        std::fs::write(legacy.join("session.json"), b"{\"tabs\":[]}").unwrap();
+        std::fs::write(legacy.join("annotations/a.json"), b"[]").unwrap();
+        let new_dir = base.join("rustypapers");
+        migrate_legacy_data_dir(&new_dir);
+        assert_eq!(
+            std::fs::read(new_dir.join("session.json")).unwrap(),
+            b"{\"tabs\":[]}"
+        );
+        assert!(new_dir.join("annotations/a.json").exists());
+        assert!(legacy.join("session.json").exists(), "backup kept");
+        // Second run: existing data wins, nothing clobbered.
+        std::fs::write(new_dir.join("session.json"), b"newer").unwrap();
+        migrate_legacy_data_dir(&new_dir);
+        assert_eq!(
+            std::fs::read(new_dir.join("session.json")).unwrap(),
+            b"newer"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

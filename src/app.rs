@@ -138,7 +138,11 @@ fn state_layer_color(base: Color32, dark: bool, pressed: bool) -> Color32 {
 /// short query cannot pull in unrelated words.
 const GLOSSARY: &[&[&str]] = &[
     &["DAG", "directed acyclic graph"],
-    &["NFA", "nondeterministic finite automaton", "non-deterministic finite automaton"],
+    &[
+        "NFA",
+        "nondeterministic finite automaton",
+        "non-deterministic finite automaton",
+    ],
     &["DFA", "deterministic finite automaton"],
     &["CFG", "context-free grammar", "context free grammar"],
     &["BFS", "breadth-first search", "breadth first search"],
@@ -358,9 +362,8 @@ enum Glyph {
 fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Color32) {
     let s = Stroke::new(1.4, col);
     let pt = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);
-    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
-        egui::Rect::from_min_max(pt(x0, y0), pt(x1, y1))
-    };
+    let rect =
+        |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(pt(x0, y0), pt(x1, y1));
     match g {
         Glyph::Pages => {
             p.rect_stroke(rect(-6.5, -7.0, 6.5, 7.0), 2.0, s, egui::StrokeKind::Inside);
@@ -379,11 +382,23 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Col
             p.line_segment([pt(-3.5, 1.5), pt(3.5, 1.5)], s);
         }
         Glyph::Bookmark => {
-            let ribbon = vec![pt(-4.5, -7.0), pt(4.5, -7.0), pt(4.5, 7.0), pt(0.0, 3.0), pt(-4.5, 7.0)];
+            let ribbon = vec![
+                pt(-4.5, -7.0),
+                pt(4.5, -7.0),
+                pt(4.5, 7.0),
+                pt(0.0, 3.0),
+                pt(-4.5, 7.0),
+            ];
             p.add(egui::Shape::closed_line(ribbon, s));
         }
         Glyph::BookmarkOn => {
-            let ribbon = vec![pt(-4.5, -7.0), pt(4.5, -7.0), pt(4.5, 7.0), pt(0.0, 3.0), pt(-4.5, 7.0)];
+            let ribbon = vec![
+                pt(-4.5, -7.0),
+                pt(4.5, -7.0),
+                pt(4.5, 7.0),
+                pt(0.0, 3.0),
+                pt(-4.5, 7.0),
+            ];
             p.add(egui::Shape::convex_polygon(ribbon, col, Stroke::NONE));
         }
         Glyph::Open => {
@@ -433,7 +448,12 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Col
             p.line_segment([pt(-3.5, 0.0), pt(3.5, 0.0)], Stroke::new(1.2, col));
         }
         Glyph::Maximise => {
-            p.rect_stroke(rect(-3.0, -3.0, 3.0, 3.0), 0.5, Stroke::new(1.2, col), egui::StrokeKind::Inside);
+            p.rect_stroke(
+                rect(-3.0, -3.0, 3.0, 3.0),
+                0.5,
+                Stroke::new(1.2, col),
+                egui::StrokeKind::Inside,
+            );
         }
         Glyph::Restore => {
             let t = Stroke::new(1.2, col);
@@ -475,7 +495,11 @@ fn icon_button(
     enabled: bool,
     dark: bool,
 ) -> egui::Response {
-    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), sense);
     let p = ui.painter();
     let hot = enabled && resp.hovered();
@@ -506,16 +530,33 @@ fn icon_button(
 
 /// ADR-092: one rail item: a line icon over a small caption, a soft
 /// rounded hover, and a pine wash when selected.
-fn rail_item(ui: &mut egui::Ui, g: Glyph, caption: &str, selected: bool, dark: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ICON_RAIL_W - 10.0, 46.0), egui::Sense::click());
+fn rail_item(
+    ui: &mut egui::Ui,
+    g: Glyph,
+    caption: &str,
+    selected: bool,
+    dark: bool,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ICON_RAIL_W - 10.0, 46.0), egui::Sense::click());
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 8.0, pine_wash_color(dark));
     } else if resp.hovered() {
         p.rect_filled(rect, 8.0, surface_container_high_color(dark));
     }
-    let ink = if selected { accent_color(dark) } else { ink2_color(dark) };
-    paint_glyph(p, rect.center_top() + egui::vec2(0.0, 15.0), g, ink, surface_container_color(dark));
+    let ink = if selected {
+        accent_color(dark)
+    } else {
+        ink2_color(dark)
+    };
+    paint_glyph(
+        p,
+        rect.center_top() + egui::vec2(0.0, 15.0),
+        g,
+        ink,
+        surface_container_color(dark),
+    );
     p.text(
         rect.center_bottom() - egui::vec2(0.0, 5.0),
         Align2::CENTER_BOTTOM,
@@ -535,8 +576,16 @@ fn window_controls(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
     let items = [
         (Glyph::Close, "Close window", true),
         (
-            if maximized { Glyph::Restore } else { Glyph::Maximise },
-            if maximized { "Restore window" } else { "Maximise window" },
+            if maximized {
+                Glyph::Restore
+            } else {
+                Glyph::Maximise
+            },
+            if maximized {
+                "Restore window"
+            } else {
+                "Maximise window"
+            },
             false,
         ),
         (Glyph::Minimise, "Minimise window", false),
@@ -569,7 +618,9 @@ fn window_controls(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
 
 fn toggle_chip(ui: &mut egui::Ui, label: &str, on: bool, dark: bool) -> egui::Response {
     let mut btn = egui::Button::new(if on {
-        egui::RichText::new(label).strong().color(accent_color(dark))
+        egui::RichText::new(label)
+            .strong()
+            .color(accent_color(dark))
     } else {
         egui::RichText::new(label)
     });
@@ -604,7 +655,12 @@ struct Tween {
 
 impl Tween {
     fn new(at: f32, now: f64, secs: f32) -> Self {
-        Self { from: at, to: at, start: now, secs }
+        Self {
+            from: at,
+            to: at,
+            start: now,
+            secs,
+        }
     }
     fn value(&self, now: f64) -> f32 {
         let t = ((now - self.start) as f32 / self.secs).clamp(0.0, 1.0);
@@ -1041,7 +1097,12 @@ pub fn clamp_texture_scale(scale: f64, longest_pt: f64) -> f64 {
 /// ADR-086: map a screen-space selection inside `draw` (the page's
 /// on-screen rect) to pixel coordinates of a `w x h` page image.
 /// Returns `(x, y, w, h)`, rounded and clamped to the image.
-pub fn pin_crop_pixels(sel: egui::Rect, draw: egui::Rect, w: usize, h: usize) -> (usize, usize, usize, usize) {
+pub fn pin_crop_pixels(
+    sel: egui::Rect,
+    draw: egui::Rect,
+    w: usize,
+    h: usize,
+) -> (usize, usize, usize, usize) {
     if draw.width() <= 0.0 || draw.height() <= 0.0 {
         return (0, 0, 0, 0);
     }
@@ -2321,7 +2382,7 @@ fn format_citation(doc_name: &str, page_1based: usize, text: &str) -> String {
 /// document's file stem + the 1-based page the selection is on.
 /// `None` with no selection or empty text. Pure over `&Tab` (the
 /// `doc_progress` pattern) so the wiring is unit-testable without
-/// building the app; `PdfViewerApp::citation_text` applies it to
+/// building the app; `RustyPapersApp::citation_text` applies it to
 /// the active tab.
 fn tab_citation(tab: &Tab) -> Option<String> {
     let sel = tab.selection.as_ref().filter(|s| !s.text.is_empty())?;
@@ -2461,7 +2522,7 @@ const MAX_NAV_HISTORY: usize = 50;
 
 /// Back + forward stacks (ADR-028), pure so the push/pop/cap rules
 /// are unit-testable without building the app. The app owns one
-/// (`PdfViewerApp::nav_history`) and drives it from the jump sites.
+/// (`RustyPapersApp::nav_history`) and drives it from the jump sites.
 #[derive(Default)]
 struct NavHistory {
     back: Vec<NavEntry>,
@@ -2648,7 +2709,7 @@ impl ClosedTab {
 /// The closed-tab stack (LIFO): `close_tab` pushes, Ctrl+Shift+T
 /// pops. Pure so the push/pop/cap rules are unit-testable without
 /// building the app. The app owns one
-/// (`PdfViewerApp::closed_tabs`).
+/// (`RustyPapersApp::closed_tabs`).
 #[derive(Clone, Debug, Default)]
 struct ClosedTabStack {
     tabs: Vec<ClosedTab>,
@@ -3453,7 +3514,11 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("View", "W / P", "Fit width / fit page (Alt+W / Alt+P also)"),
     ("View", "+ / -", "Zoom in / out"),
     ("View", "Ctrl+Alt+S", "Collapse / expand side panel"),
-    ("Annotate", "H", "Highlight selection, last colour (Alt+H also)"),
+    (
+        "Annotate",
+        "H",
+        "Highlight selection, last colour (Alt+H also)",
+    ),
     ("Annotate", "N", "Note on selection (Alt+N also)"),
     ("Annotate", "Alt+drag", "Highlight while dragging"),
     ("Annotate", "Ctrl+D", "Bookmark current page"),
@@ -3763,7 +3828,7 @@ struct Tab {
     /// Mirror of the window find session (ADR-057): true only on
     /// the focused tab while find is open, so session saving and
     /// the F3 gate keep reading one flag. The session itself
-    /// (`PdfViewerApp::find`) owns query/case/UI state.
+    /// (`RustyPapersApp::find`) owns query/case/UI state.
     find_open: bool,
     /// Whether the per-doc find-results panel is open for this tab
     /// (ADR-036): default OFF — the panel is 320pt wide and would
@@ -4420,7 +4485,9 @@ impl Tab {
                         // overlaps the query; single-variant search
                         // stays linear.
                         if variants.len() == 1
-                            || !matches.iter().any(|(p, x): &(usize, Rect)| *p == i && *x == r)
+                            || !matches
+                                .iter()
+                                .any(|(p, x): &(usize, Rect)| *p == i && *x == r)
                         {
                             matches.push((i, r));
                         }
@@ -5119,7 +5186,7 @@ type SelftestTabSnapshot = (
     bool,
 );
 
-pub struct PdfViewerApp {
+pub struct RustyPapersApp {
     tabs: Vec<Tab>,
     active: usize,
     store: BookmarkStore,
@@ -5687,12 +5754,12 @@ pub struct PdfViewerApp {
     selftest_v29_anchor_offset_y: f32,
 }
 
-impl PdfViewerApp {
+impl RustyPapersApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial: Vec<PathBuf>,
         handoff_rx: Option<Receiver<PathBuf>>,
-    ) -> PdfViewerApp {
+    ) -> RustyPapersApp {
         // Dark mode (ADR-026): the saved mode decides the chrome
         // before the first frame — a relaunch restores the mode the
         // user was reading in, light by default on old session files
@@ -5783,7 +5850,7 @@ impl PdfViewerApp {
         } else {
             None
         };
-        let mut app = PdfViewerApp {
+        let mut app = RustyPapersApp {
             tabs: Vec::new(),
             active: 0,
             store: BookmarkStore::load(),
@@ -7243,9 +7310,9 @@ impl PdfViewerApp {
                 .arg(&dst2)
                 .output();
             let res = match out {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
-                    "OCR needs ocrmypdf: install it (sudo apt install ocrmypdf)".to_string(),
-                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err("OCR needs ocrmypdf: install it (sudo apt install ocrmypdf)".to_string())
+                }
                 Err(e) => Err(format!("OCR failed to start: {e}")),
                 Ok(o) if o.status.success() => Ok(dst2),
                 Ok(o) => Err(format!(
@@ -7333,7 +7400,9 @@ impl PdfViewerApp {
                     }
                 }
                 if resp.dragged() {
-                    if let (Some(d), Some(pos)) = (self.pin_drag.as_mut(), resp.interact_pointer_pos()) {
+                    if let (Some(d), Some(pos)) =
+                        (self.pin_drag.as_mut(), resp.interact_pointer_pos())
+                    {
                         d.1 = pos;
                     }
                 }
@@ -7439,7 +7508,8 @@ impl PdfViewerApp {
             }
             if let Ok((w, h, rgba)) = crate::pins::read_png(&dir.join(&rec.png)) {
                 let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                let tex = ctx.load_texture(format!("pin-{}", rec.id), img, egui::TextureOptions::LINEAR);
+                let tex =
+                    ctx.load_texture(format!("pin-{}", rec.id), img, egui::TextureOptions::LINEAR);
                 self.pin_textures.insert(rec.id, tex);
             }
         }
@@ -7461,7 +7531,16 @@ impl PdfViewerApp {
                             }
                             ui.vertical(|ui| {
                                 ui.label(format!("{} \u{00b7} p.{}", rec.source, rec.page + 1));
-                                if icon_button(ui, Glyph::Trash, "Delete this pin", false, true, self.dark_mode).clicked() {
+                                if icon_button(
+                                    ui,
+                                    Glyph::Trash,
+                                    "Delete this pin",
+                                    false,
+                                    true,
+                                    self.dark_mode,
+                                )
+                                .clicked()
+                                {
                                     delete = Some(rec.id);
                                 }
                             });
@@ -7489,12 +7568,14 @@ impl PdfViewerApp {
         let Some(path) = self.tabs.get(self.active).map(|t| t.path.clone()) else {
             return;
         };
-        let candidates: [(&str, &[&str]); 2] = [
-            ("evince", &["--print-dialog"]),
-            ("okular", &["--print"]),
-        ];
+        let candidates: [(&str, &[&str]); 2] =
+            [("evince", &["--print-dialog"]), ("okular", &["--print"])];
         for (bin, args) in candidates {
-            match std::process::Command::new(bin).args(args).arg(&path).spawn() {
+            match std::process::Command::new(bin)
+                .args(args)
+                .arg(&path)
+                .spawn()
+            {
                 Ok(_) => {
                     self.push_toast(ctx, format!("Print dialog opened in {bin}"), false);
                     return;
@@ -8995,9 +9076,7 @@ impl PdfViewerApp {
             }
             self.clear_other_emphasis(self.active);
             self.find_local_changed_at = Some(ctx.input(|i| i.time));
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                LIVE_LOCAL_DEBOUNCE_SECS,
-            ));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIVE_LOCAL_DEBOUNCE_SECS));
         }
     }
 
@@ -9009,9 +9088,7 @@ impl PdfViewerApp {
         };
         let now = ctx.input(|i| i.time);
         if now - changed_at < LIVE_LOCAL_DEBOUNCE_SECS {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                LIVE_LOCAL_DEBOUNCE_SECS,
-            ));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIVE_LOCAL_DEBOUNCE_SECS));
             return;
         }
         self.find_local_changed_at = None;
@@ -9131,7 +9208,12 @@ impl PdfViewerApp {
     /// The canvas matches on this — it never blocks waiting for a
     /// render. The cache key carries the rotation (ADR-016) and the
     /// mode (ADR-026): a rotated or dark page is a different texture.
-    fn page_texture(tab: &mut Tab, ctx: &egui::Context, page: usize, requested: f64) -> PageTexture {
+    fn page_texture(
+        tab: &mut Tab,
+        ctx: &egui::Context,
+        page: usize,
+        requested: f64,
+    ) -> PageTexture {
         // ADR-087: the texture side limit caps the render scale per page.
         let scale = match tab.doc.page(page) {
             Some(pg) => {
@@ -9140,7 +9222,12 @@ impl PdfViewerApp {
             }
             None => requested,
         };
-        let key = (page, crate::render::scale_key(scale), tab.rotation, tab.dark);
+        let key = (
+            page,
+            crate::render::scale_key(scale),
+            tab.rotation,
+            tab.dark,
+        );
         if let Some(h) = tab.render_cache.get(&key) {
             return PageTexture::Ready(h.clone());
         }
@@ -10039,14 +10126,27 @@ impl PdfViewerApp {
                 frame.show(ui, |ui| {
                     ui.set_width(bar_w - 16.0);
                     ui.horizontal(|ui| {
-                        if icon_button(ui, Glyph::Close, "Close find (Esc)", false, true, self.dark_mode).clicked() {
+                        if icon_button(
+                            ui,
+                            Glyph::Close,
+                            "Close find (Esc)",
+                            false,
+                            true,
+                            self.dark_mode,
+                        )
+                        .clicked()
+                        {
                             action = SearchAction::Close;
                         }
                         ui.label("Find:");
                         // ADR-076: the scope is always named on the bar
                         // ("This document" / "All documents"); clicking
                         // the chip switches scope.
-                        let scope_name = if global { "All documents" } else { "This document" };
+                        let scope_name = if global {
+                            "All documents"
+                        } else {
+                            "This document"
+                        };
                         if toggle_chip(ui, scope_name, true, self.dark_mode)
                             .on_hover_text("Search scope: click to switch")
                             .clicked()
@@ -10092,10 +10192,28 @@ impl PdfViewerApp {
                         if !count.is_empty() {
                             ui.label(&count);
                         }
-                        if icon_button(ui, Glyph::Down, "Next match (Enter / F3)", false, query_nonempty, self.dark_mode).clicked() {
+                        if icon_button(
+                            ui,
+                            Glyph::Down,
+                            "Next match (Enter / F3)",
+                            false,
+                            query_nonempty,
+                            self.dark_mode,
+                        )
+                        .clicked()
+                        {
                             action = SearchAction::Next;
                         }
-                        if icon_button(ui, Glyph::Up, "Previous match (Shift+Enter / Shift+F3)", false, query_nonempty, self.dark_mode).clicked() {
+                        if icon_button(
+                            ui,
+                            Glyph::Up,
+                            "Previous match (Shift+Enter / Shift+F3)",
+                            false,
+                            query_nonempty,
+                            self.dark_mode,
+                        )
+                        .clicked()
+                        {
                             action = SearchAction::Prev;
                         }
                         if icon_button(
@@ -10113,7 +10231,11 @@ impl PdfViewerApp {
                     });
                 });
             });
-        self.find_bar_rect = if open { Some(bar_resp.response.rect) } else { None };
+        self.find_bar_rect = if open {
+            Some(bar_resp.response.rect)
+        } else {
+            None
+        };
         if scope_toggle {
             self.switch_global_mode(!global);
         }
@@ -10219,7 +10341,11 @@ impl PdfViewerApp {
         let chip = |rect_origin: egui::Pos2, side: &str, idx: usize, focused: bool| {
             let title = ellipsize_middle(&self.tabs[idx].title, 28);
             let text = format!("{side} \u{00b7} {title}");
-            let color = if focused { accent_color(dark) } else { ink2_color(dark) };
+            let color = if focused {
+                accent_color(dark)
+            } else {
+                ink2_color(dark)
+            };
             let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), color);
             let size = galley.size() + egui::vec2(12.0, 6.0);
             let rect = egui::Rect::from_min_size(rect_origin, size);
@@ -10233,8 +10359,18 @@ impl PdfViewerApp {
             painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, color);
         };
         let left_focused = !sp.focus_right;
-        chip(left.min + egui::vec2(8.0, 8.0), "Left", sp.left, left_focused);
-        chip(right.min + egui::vec2(8.0, 8.0), "Right", sp.right, !left_focused);
+        chip(
+            left.min + egui::vec2(8.0, 8.0),
+            "Left",
+            sp.left,
+            left_focused,
+        );
+        chip(
+            right.min + egui::vec2(8.0, 8.0),
+            "Right",
+            sp.right,
+            !left_focused,
+        );
         // Divider handle: 8px band centred on the seam.
         let x = left.right();
         let handle = egui::Rect::from_min_max(
@@ -10277,10 +10413,7 @@ impl PdfViewerApp {
                 let mut dismiss = false;
                 let mut ocr_request: Option<PathBuf> = None;
                 let tab_path = self.tabs[tab_idx].path.clone();
-                let running = self
-                    .ocr_job
-                    .as_ref()
-                    .is_some_and(|(p, _)| *p == tab_path);
+                let running = self.ocr_job.as_ref().is_some_and(|(p, _)| *p == tab_path);
                 ui.horizontal(|ui| {
                     ui.label(
                         "Scanned PDF: no text layer, so search and selection are unavailable.",
@@ -11360,7 +11493,7 @@ impl PdfViewerApp {
     }
 }
 
-impl eframe::App for PdfViewerApp {
+impl eframe::App for RustyPapersApp {
     /// Clean exit (ADR-014): persist the session one last time.
     /// This is belt-and-braces — `maybe_save_session()` already
     /// writes on every state change, so a kill (SIGTERM) restores
@@ -24949,7 +25082,12 @@ impl eframe::App for PdfViewerApp {
         }
         // ADR-086: Alt+K arms figure-pin crop (drag over a figure).
         if !self.tabs.is_empty()
-            && ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift)
+            && ctx.input(|i| {
+                i.key_pressed(egui::Key::K)
+                    && i.modifiers.alt
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.shift
+            })
         {
             self.arm_pin_crop(&ctx);
         }
@@ -25238,13 +25376,28 @@ impl eframe::App for PdfViewerApp {
                     // widget has focus, so typing in a field stays text.
                     // '/' is punctuation and stays a plain key.
                     i.key_pressed(egui::Key::Slash) && !i.modifiers.ctrl && !i.modifiers.alt,
-                    i.key_pressed(egui::Key::G) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
-                    i.key_pressed(egui::Key::W) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
-                    i.key_pressed(egui::Key::P) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
+                    i.key_pressed(egui::Key::G)
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && (i.modifiers.alt || !focused),
+                    i.key_pressed(egui::Key::W)
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && (i.modifiers.alt || !focused),
+                    i.key_pressed(egui::Key::P)
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && (i.modifiers.alt || !focused),
                     // H highlights the current selection in the last
                     // colour; N notes it. No V/H tool switcher.
-                    i.key_pressed(egui::Key::H) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
-                    i.key_pressed(egui::Key::N) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
+                    i.key_pressed(egui::Key::H)
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && (i.modifiers.alt || !focused),
+                    i.key_pressed(egui::Key::N)
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && (i.modifiers.alt || !focused),
                     i.key_pressed(egui::Key::T) && i.modifiers.ctrl && !i.modifiers.shift,
                     i.key_pressed(egui::Key::G) && i.modifiers.ctrl,
                     i.key_pressed(egui::Key::Z) && i.modifiers.ctrl && !i.modifiers.shift,
@@ -26043,7 +26196,7 @@ impl eframe::App for PdfViewerApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(96.0);
                         ui.label(
-                            egui::RichText::new("PDF Viewer")
+                            egui::RichText::new("RustyPapers")
                                 .size(20.0)
                                 .strong()
                                 .color(accent_color(self.dark_mode)),
@@ -26637,7 +26790,12 @@ impl eframe::App for PdfViewerApp {
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
                                 for (glyph, label, tab, badge) in [
-                                    (Glyph::Pages, "Thumbnails (Ctrl+1)", LeftTab::Thumbnails, 0usize),
+                                    (
+                                        Glyph::Pages,
+                                        "Thumbnails (Ctrl+1)",
+                                        LeftTab::Thumbnails,
+                                        0usize,
+                                    ),
                                     (Glyph::Outline, "Outline (Ctrl+2)", LeftTab::Contents, 0),
                                     (Glyph::Notes, "Notes (Ctrl+3)", LeftTab::Notes, notes_n),
                                 ] {
@@ -26681,7 +26839,11 @@ impl eframe::App for PdfViewerApp {
                                 // ribbon + pine when this page is marked.
                                 if rail_item(
                                     ui,
-                                    if marked { Glyph::BookmarkOn } else { Glyph::Bookmark },
+                                    if marked {
+                                        Glyph::BookmarkOn
+                                    } else {
+                                        Glyph::Bookmark
+                                    },
                                     if marked { "Marked" } else { "Mark" },
                                     marked,
                                     dark,
@@ -26701,7 +26863,10 @@ impl eframe::App for PdfViewerApp {
                                 egui::Popup::menu(&fit_r).show(|ui| {
                                     if ui
                                         .selectable_label(
-                                            matches!(self.tabs[self.active].zoom, ZoomMode::FitWidth),
+                                            matches!(
+                                                self.tabs[self.active].zoom,
+                                                ZoomMode::FitWidth
+                                            ),
                                             "Fit width (W)",
                                         )
                                         .clicked()
@@ -26711,7 +26876,10 @@ impl eframe::App for PdfViewerApp {
                                     }
                                     if ui
                                         .selectable_label(
-                                            matches!(self.tabs[self.active].zoom, ZoomMode::FitPage),
+                                            matches!(
+                                                self.tabs[self.active].zoom,
+                                                ZoomMode::FitPage
+                                            ),
                                             "Fit page (P)",
                                         )
                                         .clicked()
@@ -26749,7 +26917,9 @@ impl eframe::App for PdfViewerApp {
                                     if ui
                                         .add_enabled(
                                             has_annotations,
-                                            egui::Button::new("Export notes\u{2026} (Ctrl+Shift+E)"),
+                                            egui::Button::new(
+                                                "Export notes\u{2026} (Ctrl+Shift+E)",
+                                            ),
                                         )
                                         .on_disabled_hover_text("No annotations to export")
                                         .clicked()
@@ -26825,7 +26995,9 @@ impl eframe::App for PdfViewerApp {
             if let Some((_, r)) = rail_btn_rects.iter().find(|(t, _)| *t == cur) {
                 let now = ctx.input(|i| i.time);
                 let target = r.top();
-                let tw = self.rail_slide.get_or_insert(Tween::new(target, now, MOTION_RAIL_SECS));
+                let tw = self
+                    .rail_slide
+                    .get_or_insert(Tween::new(target, now, MOTION_RAIL_SECS));
                 tw.retarget(target, now);
                 let y = tw.value(now);
                 if !tw.settled(now) {
@@ -30175,11 +30347,7 @@ mod tests {
 
     #[test]
     fn left_tab_saved_round_trips() {
-        for tab in [
-            LeftTab::Thumbnails,
-            LeftTab::Contents,
-            LeftTab::Notes,
-        ] {
+        for tab in [LeftTab::Thumbnails, LeftTab::Contents, LeftTab::Notes] {
             assert_eq!(saved_left_tab_to_left_tab(left_tab_to_saved(tab)), tab);
         }
         // The serde default (an old file without the key) is
@@ -30749,7 +30917,11 @@ mod tests {
             let l = |c: Color32| {
                 let f = |v: u8| {
                     let v = v as f64 / 255.0;
-                    if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                    if v <= 0.03928 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
                 };
                 0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
             };
@@ -30757,8 +30929,14 @@ mod tests {
             (x.max(y) + 0.05) / (x.min(y) + 0.05)
         };
         let (_, edge) = page_edge_colors(true);
-        assert!(ratio(edge, canvas_color(true)) >= 2.0, "dark edge vs canvas");
-        assert!(ratio(edge, page_slab_color(true)) >= 1.3, "dark edge vs page");
+        assert!(
+            ratio(edge, canvas_color(true)) >= 2.0,
+            "dark edge vs canvas"
+        );
+        assert!(
+            ratio(edge, page_slab_color(true)) >= 1.3,
+            "dark edge vs page"
+        );
     }
 
     #[test]
@@ -30781,7 +30959,11 @@ mod tests {
 
     #[test]
     fn tab_labels_keep_similar_names_distinct_adr068() {
-        let titles = ["Lecture 01 Compiler.pdf", "Lecture 02 Compiler.pdf", "Other.pdf"];
+        let titles = [
+            "Lecture 01 Compiler.pdf",
+            "Lecture 02 Compiler.pdf",
+            "Other.pdf",
+        ];
         let labels = tab_labels(&titles, 12);
         assert_ne!(labels[0], labels[1], "similar names must not collide");
         assert!(labels[0].contains("01") && labels[1].contains("02"));
@@ -30793,11 +30975,26 @@ mod tests {
         use egui::viewport::ResizeDirection as D;
         let r = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 800.0));
         assert_eq!(resize_direction_at(egui::pos2(500.0, 400.0), r), None);
-        assert_eq!(resize_direction_at(egui::pos2(2.0, 400.0), r), Some(D::West));
-        assert_eq!(resize_direction_at(egui::pos2(998.0, 400.0), r), Some(D::East));
-        assert_eq!(resize_direction_at(egui::pos2(500.0, 2.0), r), Some(D::North));
-        assert_eq!(resize_direction_at(egui::pos2(2.0, 2.0), r), Some(D::NorthWest));
-        assert_eq!(resize_direction_at(egui::pos2(998.0, 798.0), r), Some(D::SouthEast));
+        assert_eq!(
+            resize_direction_at(egui::pos2(2.0, 400.0), r),
+            Some(D::West)
+        );
+        assert_eq!(
+            resize_direction_at(egui::pos2(998.0, 400.0), r),
+            Some(D::East)
+        );
+        assert_eq!(
+            resize_direction_at(egui::pos2(500.0, 2.0), r),
+            Some(D::North)
+        );
+        assert_eq!(
+            resize_direction_at(egui::pos2(2.0, 2.0), r),
+            Some(D::NorthWest)
+        );
+        assert_eq!(
+            resize_direction_at(egui::pos2(998.0, 798.0), r),
+            Some(D::SouthEast)
+        );
         assert_eq!(resize_direction_at(egui::pos2(-5.0, 400.0), r), None);
     }
 
@@ -30809,7 +31006,11 @@ mod tests {
             let l = |c: Color32| {
                 let f = |v: u8| {
                     let v = v as f64 / 255.0;
-                    if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                    if v <= 0.03928 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
                 };
                 0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
             };
@@ -30820,11 +31021,30 @@ mod tests {
         let top = hc_override("surface_container_high").unwrap();
         assert!(ratio(ink, top) >= 15.0, "HC ink AAA on raised tier");
         assert!(ratio(ink, hc_override("canvas").unwrap()) >= 15.0);
-        assert!(ratio(hc_override("hairline").unwrap(), hc_override("canvas").unwrap()) >= 3.0);
-        assert!(ratio(hc_override("accent").unwrap(), hc_override("canvas").unwrap()) >= 7.0);
-        for t in ["canvas", "surface", "surface_container", "surface_container_high", "control"] {
+        assert!(
+            ratio(
+                hc_override("hairline").unwrap(),
+                hc_override("canvas").unwrap()
+            ) >= 3.0
+        );
+        assert!(
+            ratio(
+                hc_override("accent").unwrap(),
+                hc_override("canvas").unwrap()
+            ) >= 7.0
+        );
+        for t in [
+            "canvas",
+            "surface",
+            "surface_container",
+            "surface_container_high",
+            "control",
+        ] {
             let c = hc_override(t).unwrap();
-            assert!(c.r() > 0 && c.g() > 0 && c.b() > 0, "{t} must not be pure black");
+            assert!(
+                c.r() > 0 && c.g() > 0 && c.b() > 0,
+                "{t} must not be pure black"
+            );
         }
         assert!(hc_override("unknown").is_none());
     }
@@ -30832,7 +31052,9 @@ mod tests {
     #[test]
     fn glossary_expands_both_ways_adr084() {
         let v = glossary_variants("DAG");
-        assert!(v.contains(&"DAG".to_string()) && v.contains(&"directed acyclic graph".to_string()));
+        assert!(
+            v.contains(&"DAG".to_string()) && v.contains(&"directed acyclic graph".to_string())
+        );
         let w = glossary_variants("Directed Acyclic Graph");
         assert!(w.iter().any(|x| x == "DAG"), "reverse expansion: {w:?}");
         assert_eq!(glossary_variants("lexer"), vec!["lexer".to_string()]);

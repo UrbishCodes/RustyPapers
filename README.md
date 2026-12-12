@@ -1,4 +1,4 @@
-# pdfviewer
+# RustyPapers
 
 A fast, native PDF viewer for Linux — one window, many documents.
 Built with Rust, [egui](https://github.com/emilk/egui)/eframe, and
@@ -70,7 +70,7 @@ Debian/Ubuntu), a Wayland or X11 desktop.
 
 ```sh
 cargo build --release
-./target/release/pdfviewer [file.pdf ...]
+./target/release/rustypapers [file.pdf ...]
 ```
 
 CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,

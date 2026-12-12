@@ -1,4 +1,4 @@
-# PDF Viewer — Architecture
+# RustyPapers — Architecture
 
 Regenerated 2026-12-11 (v0.28.0, GLM redesign). Decision history:
 DECISIONS.md (ADR-001..052).
@@ -33,7 +33,7 @@ CLI arg / Open / drag-drop / single-instance handoff
 
 ## Folder structure
 ```
-pdf-viewer/
+RustyPapers/
   Cargo.toml            # minimal deps, justified in DEPENDENCIES.md
   src/
     main.rs             # CLI args, single-instance, eframe entry

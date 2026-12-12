@@ -6,17 +6,17 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use pdfviewer::single::{send_to_primary, socket_path, try_become_primary, PrimaryError};
+use rustypapers::single::{send_to_primary, socket_path, try_become_primary, PrimaryError};
 
 #[test]
 fn single_instance_handoff_round_trips() {
-    let dir = std::env::temp_dir().join(format!("pdfviewer-single-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rustypapers-single-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // The socket location derives from XDG_RUNTIME_DIR; point it at
     // the temp dir so the test never touches the real window.
     std::env::set_var("XDG_RUNTIME_DIR", &dir);
     let sock = socket_path().expect("socket path under temp runtime dir");
-    assert_eq!(sock, dir.join("pdfviewer.sock"));
+    assert_eq!(sock, dir.join("rustypapers.sock"));
     let _ = std::fs::remove_file(&sock);
 
     let (rx, bound) = match try_become_primary() {

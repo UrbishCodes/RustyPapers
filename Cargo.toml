@@ -1,16 +1,16 @@
 [package]
-name = "pdfviewer"
-version = "0.31.1"
+name = "rustypapers"
+version = "0.32.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
-description = "Minimal single-window tabbed PDF viewer (Poppler + egui)"
+description = "RustyPapers — minimal single-window tabbed PDF viewer (Poppler + egui)"
 
 [lib]
-name = "pdfviewer"
+name = "rustypapers"
 path = "src/lib.rs"
 
 [[bin]]
-name = "pdfviewer"
+name = "rustypapers"
 path = "src/main.rs"
 
 [dependencies]
