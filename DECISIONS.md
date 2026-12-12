@@ -5051,3 +5051,9 @@ off-black grey as before.
   so thumbnail text is no longer buried under teal.
 - Not done here: per-pixel photo-edge pass, split divider,
   ink gamma, high-contrast theme (see delivery notes).
+
+## ADR-066: R no longer rotates (2026-12-12)
+- Single-key R rotate removed: key handler, BINDINGS row, and
+  the v28 bindings test entry. Rotate stays in the ☰ menu,
+  unbound (`Rotate`). Reason: a typed or stray `r` must never
+  change the page; keyboard leak fix (step 5) depends on this.

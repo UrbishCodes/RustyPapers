@@ -2905,7 +2905,6 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("View", "Ctrl+Shift+D", "Dark mode"),
     ("View", "w / p", "Fit width / fit page"),
     ("View", "+ / -", "Zoom in / out"),
-    ("View", "R", "Rotate view 90 degrees"),
     ("View", "Ctrl+Alt+S", "Collapse / expand side panel"),
     ("Annotate", "H", "Highlight selection (last colour)"),
     ("Annotate", "N", "Note on selection"),
@@ -3585,7 +3584,7 @@ impl Tab {
         }
     }
 
-    /// Rotate the view 90° clockwise (the toolbar button / `R` key).
+    /// Rotate the view 90° clockwise (the ☰ menu item, ADR-066).
     fn rotate_cw(&mut self) {
         self.set_rotation(self.rotation + 1);
     }
@@ -24029,7 +24028,6 @@ impl eframe::App for PdfViewerApp {
                 f11,
                 ctrl_backslash,
                 f6,
-                rotate_key,
                 space,
                 shift_space,
                 home,
@@ -24105,7 +24103,6 @@ impl eframe::App for PdfViewerApp {
                     i.key_pressed(egui::Key::F11),
                     i.key_pressed(egui::Key::Backslash) && i.modifiers.ctrl,
                     i.key_pressed(egui::Key::F6),
-                    i.key_pressed(egui::Key::R) && !i.modifiers.ctrl && !i.modifiers.alt,
                     i.key_pressed(egui::Key::Space) && !i.modifiers.shift,
                     i.key_pressed(egui::Key::Space) && i.modifiers.shift,
                     i.key_pressed(egui::Key::Home),
@@ -24354,14 +24351,8 @@ impl eframe::App for PdfViewerApp {
                     let tab = &mut self.tabs[self.active];
                     tab.zoom_out();
                 }
-                if rotate_key {
-                    // R rotates the view 90° clockwise (ADR-016).
-                    // Gated on no text field having focus, like the
-                    // other single-letter-adjacent shortcuts above —
-                    // typing "r" in the find field must not rotate.
-                    let tab = &mut self.tabs[self.active];
-                    tab.rotate_cw();
-                }
+                // ADR-066: no single-key rotate. Rotate lives in
+                // the ☰ menu only (ADR-016 behaviour, unbound).
                 if space {
                     // Tap Space = page down (ADR-020); hold Space =
                     // temporary Hand tool. The page turn fires on
@@ -25116,7 +25107,7 @@ impl eframe::App for PdfViewerApp {
                         }
                         toolbar_count += 1;
                         ui.menu_button("\u{2630}", |ui| {
-                            if ui.button("Rotate (R)").clicked() {
+                            if ui.button("Rotate").clicked() {
                                 action = ToolbarAction::RotateCw;
                                 ui.close();
                             }
@@ -28513,7 +28504,6 @@ mod tests {
             "Ctrl+Tab / Ctrl+Shift+Tab",
             "Ctrl+Shift+F",
             "w / p",
-            "R",
             "H",
             "N",
             "/ or Ctrl+F",
