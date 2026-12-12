@@ -1570,36 +1570,18 @@ fn find_bar_count_text(
     }
 }
 
-/// Live find (ADR-060): typing in the find field searches at
-/// once — highlights + count update per keystroke, no Enter or
-/// Next press needed to start. Per-document search is
-/// synchronous Poppler over one document, so it runs on the
-/// keystroke; the All-documents scan is debounced briefly so
-/// fast typing does not restart the multi-document scan per
-/// character. A live run never jumps/scrolls and leaves no
-/// current match, so the first Enter lands on the first match
-/// (Shift+Enter on the last) and later Enters step. Pure.
-const LIVE_GLOBAL_DEBOUNCE_SECS: f64 = 0.25;
-
-/// ADR-090: per-document live find waits this long after the last
-/// keystroke. Each run walks every page of the ACTIVE document, so
-/// running it per character made fast typing stutter.
-const LIVE_LOCAL_DEBOUNCE_SECS: f64 = 0.15;
-
+/// Enter-gated find (ADR-102, superseding ADR-060/090 live
+/// search): typing in the find field does NO searching — the
+/// per-keystroke scan caused huge lag spikes on large PDFs.
+/// A search runs only on Enter / F3 / Next-Prev, on a scope
+/// button press, or on a match-case toggle. This pure helper
+/// says whether the field query still needs a run (it differs
+/// from the committed query or the case setting changed).
 /// ADR-091: height of the find row in the bottom panel stack.
 const FIND_BAR_H: f32 = 40.0;
 
-fn live_search_needed(
-    committed: &str,
-    query: &str,
-    committed_case: bool,
-    match_case: bool,
-) -> bool {
+fn find_run_needed(committed: &str, query: &str, committed_case: bool, match_case: bool) -> bool {
     committed != query.trim() || committed_case != match_case
-}
-
-fn live_global_due(changed_at: f64, now: f64) -> bool {
-    now - changed_at >= LIVE_GLOBAL_DEBOUNCE_SECS
 }
 
 /// Where Enter / Shift+Enter lands from the live state: no
@@ -5454,13 +5436,12 @@ impl Tab {
         self.search.emphasis = None;
     }
 
-    /// Live find (ADR-060): recompute matches for the query as
-    /// typed, WITHOUT jumping, scrolling, or clearing the
-    /// selection — highlights and the count update per
-    /// keystroke while the view stays put. No current match:
+    /// Recompute matches for the query WITHOUT jumping or
+    /// scrolling (used by the first Enter on an unrun query,
+    /// ADR-102). No current match:
     /// the first Enter lands on the first match, Shift+Enter
     /// on the last (see `find_step_target`).
-    fn live_search(&mut self) {
+    fn compute_search(&mut self) {
         let q = self.search.query.trim().to_string();
         self.search.committed = q.clone();
         self.search.committed_case = self.search.match_case;
@@ -6230,15 +6211,11 @@ pub struct RustyPapersApp {
     /// Live find (ADR-060): when the All-documents query last
     /// changed, for the debounce; and a step queued behind a
     /// global scan that Enter started (first Enter still lands
-    /// on a match once the scan completes).
-    find_live_changed_at: Option<f64>,
     find_pending_step: Option<bool>,
     find_options_rect: Option<egui::Rect>,
     /// Global search mode: find searches all open PDFs at once
     /// (Ctrl+Shift+F); usable from the floating bar (ADR-057).
     global_open: bool,
-    /// ADR-090: time of the last per-document find keystroke (debounce).
-    find_local_changed_at: Option<f64>,
     global: GlobalSearchState,
     /// Fullscreen / distraction-free mode (ADR-016): all panels hidden
     /// (tab strip, toolbar, search bar, left rail, right panel, status
@@ -6908,11 +6885,9 @@ impl RustyPapersApp {
             find: FindSession::default(),
             find_target: None,
             find_bar_rect: None,
-            find_live_changed_at: None,
             find_pending_step: None,
             find_options_rect: None,
             global_open: false,
-            find_local_changed_at: None,
             global: GlobalSearchState::default(),
             fullscreen: false,
             tool: Tool::default(),
@@ -10283,6 +10258,7 @@ impl RustyPapersApp {
         match scope {
             Some(true) => self.switch_global_mode(true),
             Some(false) if self.global_open => self.switch_global_mode(false),
+            Some(false) => self.set_global_open(false),
             _ => {}
         }
         for (i, t) in self.tabs.iter_mut().enumerate() {
@@ -10393,7 +10369,6 @@ impl RustyPapersApp {
     /// per-doc matches stay dimly highlighted until the next search.
     fn close_find(&mut self) {
         self.find.close();
-        self.find_live_changed_at = None;
         self.find_pending_step = None;
         self.find_target = None;
         for t in &mut self.tabs {
@@ -10494,94 +10469,33 @@ impl RustyPapersApp {
         self.tabs[self.active].jump_to_doc_frac(frac);
     }
 
-    /// The find field changed (ADR-060): search live. Per-
-    /// document runs on the keystroke; All-documents is
-    /// debounced (`pump_live_find`) so fast typing does not
-    /// restart the multi-document scan per character.
-    fn live_find_changed(&mut self, ctx: &egui::Context) {
+    /// Run the find NOW in the given scope (ADR-102): the scope
+    /// buttons do exactly what they say — "This document" runs
+    /// the per-document search, "All documents" runs the
+    /// all-documents scan, both immediately on the current
+    /// query, whether or not the scope changed. Switching scope
+    /// with a query present re-runs in the new scope; pressing
+    /// the already-active scope re-runs it. An empty query just
+    /// sets the scope.
+    fn run_find_now(&mut self, global_scope: bool) {
         if self.tabs.is_empty() {
+            self.set_global_open(global_scope);
             return;
         }
+        self.set_global_open(global_scope);
+        let q = self.tabs[self.active].search.query.trim().to_string();
         self.find.query = self.tabs[self.active].search.query.clone();
-        if self.global_open {
-            self.find_live_changed_at = Some(ctx.input(|i| i.time));
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                LIVE_GLOBAL_DEBOUNCE_SECS,
-            ));
+        if q.is_empty() {
+            return;
+        }
+        if global_scope {
+            self.start_global_search(q);
         } else {
             let case = self.find.match_case;
             let tab = &mut self.tabs[self.active];
             tab.search.match_case = case;
-            if live_search_needed(
-                &tab.search.committed,
-                &tab.search.query,
-                tab.search.committed_case,
-                case,
-            ) {
-                tab.live_search();
-            }
+            tab.run_search();
             self.clear_other_emphasis(self.active);
-            self.find_local_changed_at = Some(ctx.input(|i| i.time));
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIVE_LOCAL_DEBOUNCE_SECS));
-        }
-    }
-
-    /// ADR-090: fire the debounced per-document live search, on the
-    /// ACTIVE tab only. Other documents are never scanned by typing.
-    fn pump_live_local(&mut self, ctx: &egui::Context) {
-        let Some(changed_at) = self.find_local_changed_at else {
-            return;
-        };
-        let now = ctx.input(|i| i.time);
-        if now - changed_at < LIVE_LOCAL_DEBOUNCE_SECS {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIVE_LOCAL_DEBOUNCE_SECS));
-            return;
-        }
-        self.find_local_changed_at = None;
-        if self.tabs.is_empty() || self.global_open {
-            return;
-        }
-        let case = self.find.match_case;
-        let tab = &mut self.tabs[self.active];
-        tab.search.match_case = case;
-        if live_search_needed(
-            &tab.search.committed,
-            &tab.search.query,
-            tab.search.committed_case,
-            case,
-        ) {
-            tab.live_search();
-        }
-    }
-
-    /// Fire a debounced All-documents live search (ADR-060).
-    /// Called once per frame; a no-op until the debounce lapses.
-    fn pump_live_find(&mut self, ctx: &egui::Context) {
-        let Some(changed_at) = self.find_live_changed_at else {
-            return;
-        };
-        if !live_global_due(changed_at, ctx.input(|i| i.time)) {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                LIVE_GLOBAL_DEBOUNCE_SECS,
-            ));
-            return;
-        }
-        self.find_live_changed_at = None;
-        if self.tabs.is_empty() || !self.global_open {
-            return;
-        }
-        let typed = self.tabs[self.active].search.query.clone();
-        let q = typed.trim().to_string();
-        if live_search_needed(
-            &self.global.committed,
-            &q,
-            self.global.committed_case,
-            self.find.match_case,
-        ) {
-            self.start_global_search(q);
-            // The scan snapshots the trimmed query into every
-            // tab; the field keeps exactly what was typed.
-            self.tabs[self.active].search.query = typed;
         }
     }
 
@@ -10601,10 +10515,9 @@ impl RustyPapersApp {
                 return;
             }
             if q != self.global.committed || self.find.match_case != self.global.committed_case {
-                // Enter inside the live debounce window: start
-                // the scan now and queue the step behind it, so
-                // this first Enter still lands on a match.
-                self.find_live_changed_at = None;
+                // Enter with an unrun query: start the scan
+                // now and queue the step behind it, so this
+                // first Enter still lands on a match.
                 self.start_global_search(q);
                 self.find_pending_step = Some(forward);
             } else if forward {
@@ -10626,10 +10539,10 @@ impl RustyPapersApp {
             let tab = &mut self.tabs[self.active];
             tab.search.match_case = self.find.match_case;
             if q != tab.search.committed || tab.search.committed_case != self.find.match_case {
-                // Uncommitted (live search normally keeps this
-                // synced): recompute without jumping, then step
+                // Unrun query (typing never searches, ADR-102):
+                // compute without jumping, then step
                 // — first Enter = first match, Shift+Enter = last.
-                tab.live_search();
+                tab.compute_search();
             }
             if forward {
                 tab.next_match();
@@ -11505,7 +11418,8 @@ impl RustyPapersApp {
     /// or the toolbar toggle closes it. Options (opening upward
     /// from the bar) carries All-documents + Match case + Show
     /// results panel, so global search is fully usable without
-    /// the panel. Typing searches live (ADR-060); Enter steps.
+    /// the panel. Typing never searches (ADR-102); Enter runs
+    /// the search and steps, scope buttons run immediately.
     fn show_find_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.selftest_find_bar_shown = false;
         // ADR-067: the bar fades and rises on open, fades on close.
@@ -11565,10 +11479,28 @@ impl RustyPapersApp {
         };
         self.selftest_find_bar_count = count.clone();
         let query_nonempty = !self.tabs[self.active].search.query.trim().is_empty();
+        // ADR-102: typed-but-unrun query (typing never searches).
+        let query_unrun = query_nonempty
+            && if global {
+                find_run_needed(
+                    &self.global.committed,
+                    &self.tabs[self.active].search.query,
+                    self.global.committed_case,
+                    self.find.match_case,
+                )
+            } else {
+                let tab = &self.tabs[self.active];
+                find_run_needed(
+                    &tab.search.committed,
+                    &tab.search.query,
+                    tab.search.committed_case,
+                    self.find.match_case,
+                )
+            };
         let mut action = SearchAction::None;
         let mut query_changed = false;
         let mut toggle_options = false;
-        let mut scope_toggle = false;
+        let mut scope_click: Option<bool> = None;
         let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 6));
         // ADR-091: the find bar is a bottom panel (between the status
         // strip and the scrub row), not a floating Area. Pane clicks and
@@ -11605,19 +11537,23 @@ impl RustyPapersApp {
                             action = SearchAction::Close;
                         }
                         ui.label("Find:");
-                        // ADR-076: the scope is always named on the bar
-                        // ("This document" / "All documents"); clicking
-                        // the chip switches scope.
-                        let scope_name = if global {
-                            "All documents"
-                        } else {
-                            "This document"
-                        };
-                        if toggle_chip(ui, scope_name, true, self.dark_mode)
-                            .on_hover_text("Search scope: click to switch")
+                        // ADR-102: two explicit scope buttons —
+                        // each does exactly what it says and runs
+                        // the search immediately; the selected
+                        // one is the current scope. (The old
+                        // single chip named the current scope but
+                        // clicking it searched the OTHER scope.)
+                        if toggle_chip(ui, "This document", !global, self.dark_mode)
+                            .on_hover_text("Search this document now")
                             .clicked()
                         {
-                            scope_toggle = true;
+                            scope_click = Some(false);
+                        }
+                        if toggle_chip(ui, "All documents", global, self.dark_mode)
+                            .on_hover_text("Search all open documents now (Ctrl+Shift+F)")
+                            .clicked()
+                        {
+                            scope_click = Some(true);
                         }
                         let tab = &mut self.tabs[self.active];
                         // ADR-092: the field takes what is left after
@@ -11660,6 +11596,8 @@ impl RustyPapersApp {
                         }
                         if !count.is_empty() {
                             ui.label(&count);
+                        } else if query_unrun {
+                            ui.label(egui::RichText::new("Enter \u{21b5} to search").weak());
                         }
                         if icon_button(
                             ui,
@@ -11705,8 +11643,9 @@ impl RustyPapersApp {
         } else {
             None
         };
-        if scope_toggle {
-            self.switch_global_mode(!global);
+        if let Some(global_scope) = scope_click {
+            self.run_find_now(global_scope);
+            self.focus_search = true;
         }
         self.selftest_find_bar_shown = open;
         if toggle_options {
@@ -11741,14 +11680,22 @@ impl RustyPapersApp {
                 .show(ctx, |ui| {
                     opts_frame.show(ui, |ui| {
                         ui.set_width(216.0);
-                        let mut all_docs = global;
-                        if ui
-                            .checkbox(&mut all_docs, "All documents")
-                            .on_hover_text("Search all open documents (Ctrl+Shift+F)")
-                            .changed()
-                        {
-                            scope_change = Some(all_docs);
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Button::new("This document").selected(!global))
+                                .on_hover_text("Search this document now")
+                                .clicked()
+                            {
+                                scope_change = Some(false);
+                            }
+                            if ui
+                                .add(egui::Button::new("All documents").selected(global))
+                                .on_hover_text("Search all open documents now (Ctrl+Shift+F)")
+                                .clicked()
+                            {
+                                scope_change = Some(true);
+                            }
+                        });
                         let mut case = self.find.match_case;
                         if ui.checkbox(&mut case, "Match case").changed() {
                             case_change = Some(case);
@@ -11765,7 +11712,7 @@ impl RustyPapersApp {
                 });
             self.find_options_rect = Some(opts_resp.response.rect);
             if let Some(open) = scope_change {
-                self.switch_global_mode(open);
+                self.run_find_now(open);
                 self.focus_search = true;
             }
             if let Some(case) = case_change {
@@ -11776,8 +11723,11 @@ impl RustyPapersApp {
                 self.focus_search = true;
             }
         }
+        // ADR-102: typing alone never searches. The query is
+        // only synced so scope buttons / Enter see it; the run
+        // happens on Enter, Next/Prev, or a scope press.
         if query_changed {
-            self.live_find_changed(ctx);
+            self.find.query = self.tabs[self.active].search.query.clone();
         }
         match action {
             SearchAction::None => {}
@@ -26580,7 +26530,7 @@ impl eframe::App for RustyPapersApp {
                             self.find.toggle_options();
                             self.switch_global_mode(true);
                             self.tabs[self.active].search.query = "lexical".to_string();
-                            self.live_find_changed(&ctx);
+                            /* ADR-102: typing never searches */
                             if self.global.committed == "lexical" {
                                 eprintln!(
                                     "[selftest] step184 FAIL: global live search not debounced"
@@ -26900,8 +26850,6 @@ impl eframe::App for RustyPapersApp {
             }
         }
         // --- global search: incremental scan, a few pages per frame ------
-        self.pump_live_find(&ctx);
-        self.pump_live_local(&ctx);
         self.global_scan_step(&ctx);
         // --- background renders: drain finished worker results into the
         // texture cache (ADR-013) before the canvas runs, so textures
@@ -27377,9 +27325,8 @@ impl eframe::App for RustyPapersApp {
                 }
             }
             if ctrl_f && !self.tabs.is_empty() {
-                // ADR-057: floating bar, scope unchanged, panel
-                // stays only if already expanded.
-                self.open_find(None);
+                // ADR-102: default scope is this document.
+                self.open_find(Some(false));
             }
             if ctrl_shift_f && !self.tabs.is_empty() {
                 // ADR-057: floating bar with All-documents on
@@ -27623,9 +27570,9 @@ impl eframe::App for RustyPapersApp {
                     self.go_forward();
                 }
                 if slash && !ctrl_slash {
-                    // `/` opens find (ADR-020/057): floating bar,
-                    // focus in the find field.
-                    self.open_find(None);
+                    // `/` opens find (ADR-020/057) in this
+                    // document (ADR-102 default scope).
+                    self.open_find(Some(false));
                 }
                 if goto_key && !ctrl_g {
                     // `g` opens the go-to-page prompt (ADR-020) — the
@@ -28535,16 +28482,15 @@ impl eframe::App for RustyPapersApp {
                         ui.horizontal(|ui| {
                             if ui
                                 .add(egui::Button::new("This document").selected(!global))
+                                .on_hover_text("Search this document now")
                                 .clicked()
-                                && global
                             {
                                 scope_change = Some(false);
                             }
                             if ui
                                 .add(egui::Button::new("All documents").selected(global))
-                                .on_hover_text("Search all open documents (Ctrl+Shift+F)")
+                                .on_hover_text("Search all open documents now (Ctrl+Shift+F)")
                                 .clicked()
-                                && !global
                             {
                                 scope_change = Some(true);
                             }
@@ -28760,7 +28706,7 @@ impl eframe::App for RustyPapersApp {
                     .map(|(_, _, _, s)| s.clone())
                     .unwrap_or_default();
                 if let Some(open) = scope_change {
-                    self.switch_global_mode(open);
+                    self.run_find_now(open);
                     self.focus_search = true;
                 }
                 if let Some(case) = case_change {
@@ -28781,8 +28727,10 @@ impl eframe::App for RustyPapersApp {
                     let tab = &mut self.tabs[self.active];
                     tab.jump_to_match(idx);
                 }
+                // ADR-102: typing in the panel field never
+                // searches either; Enter or a scope press runs it.
                 if panel_query_changed {
-                    self.live_find_changed(&ctx);
+                    self.find.query = self.tabs[self.active].search.query.clone();
                 }
                 match search_action {
                     SearchAction::None => {}
@@ -32121,21 +32069,21 @@ mod tests {
     }
 
     #[test]
-    fn live_find_state_transitions() {
+    fn find_enter_gating_state_transitions() {
         // ADR-060: typing searches live; a live run is needed
         // exactly when the typed query/case differs from the
         // committed one (whitespace-only edits do not re-run).
-        assert!(live_search_needed("", "compiler", false, false));
-        assert!(live_search_needed("comp", "compiler", false, false));
-        assert!(!live_search_needed("compiler", "compiler", false, false));
-        assert!(!live_search_needed("compiler", " compiler ", false, false));
-        assert!(live_search_needed("compiler", "compiler", false, true));
-        assert!(live_search_needed("compiler", "", false, false));
+        // ADR-102 Enter-gating: a run is needed exactly when the
+        // typed query (trimmed) or case setting differs from the
+        // committed search; typing alone never runs it.
+        assert!(find_run_needed("", "compiler", false, false));
+        assert!(find_run_needed("comp", "compiler", false, false));
+        assert!(!find_run_needed("compiler", "compiler", false, false));
+        assert!(!find_run_needed("compiler", " compiler ", false, false));
+        assert!(find_run_needed("compiler", "compiler", false, true));
+        assert!(find_run_needed("compiler", "", false, false));
         // All-documents debounce: not due inside the window,
         // due at/after it.
-        assert!(!live_global_due(10.0, 10.1));
-        assert!(live_global_due(10.0, 10.0 + LIVE_GLOBAL_DEBOUNCE_SECS));
-        assert!(live_global_due(10.0, 11.0));
         // First Enter from the live state (no current) lands on
         // the first match; Shift+Enter on the last; then steps
         // wrap both ways.

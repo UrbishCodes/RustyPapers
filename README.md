@@ -46,10 +46,13 @@ at once.
 - **Floating find bar** — `Ctrl+F` / `/` searches the active
   document from a compact browser-style bar at the bottom of
   the window that never shifts the layout (split panes stay
-  put, pane clicks never dismiss it). Search is **live** as
-  you type; `Enter` jumps to the next match, `Shift+Enter`
-  to the previous. Options carries **All documents**
-  (`Ctrl+Shift+F`), Match case, and Show results panel; in
+  put, pane clicks never dismiss it). Typing never searches
+  (no lag spikes); `Enter` runs the search and jumps to the
+  next match, `Shift+Enter` to the previous. Explicit
+  **This document** / **All documents** scope buttons run that
+  scope immediately (default: this document; `Ctrl+Shift+F`
+  opens all-documents). Options carries Match case and Show
+  results panel; in
   All-documents mode the count always names and reflects the
   active document, following pane/tab focus. The expanded panel
   groups results by page or by document; in split view the
@@ -124,7 +127,7 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 Design and decision history live in the repo: `PRD.md`,
 `ARCHITECTURE.md`, `DESIGN.md`, `PRODUCT.md`, `DECISIONS.md`
-(101 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
+(102 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
 
 ## Status
 

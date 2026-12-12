@@ -5556,3 +5556,24 @@ off-black grey as before.
   manual zoom the label shows the actual percent and the next
   click advances from the nearest preset. Text tabs cycle
   100/125/150% font size.
+
+## ADR-102: Enter-gated search + explicit scope buttons, v0.35.0 (2026-12-12)
+- Search-as-you-type (ADR-060/090) is removed: typing in the find
+  field or results panel does no searching at all, in either
+  scope, for PDF and Markdown/text alike — the per-keystroke scan
+  caused huge lag spikes on large PDFs. A search runs on Enter /
+  F3 / Next-Prev (first Enter runs and lands on the first match,
+  Shift+Enter on the last), on a scope-button press, or on a
+  match-case toggle. An unrun query shows "Enter ↵ to search"
+  instead of a stale count.
+- Scope semantics fixed: the old single chip named the current
+  scope but clicking it searched the other one. The bar, Options
+  and results panel now carry two explicit buttons — "This
+  document" and "All documents" — the selected one is the
+  current scope, and pressing either runs that scope immediately
+  on the current query (switching scope re-runs in the new scope;
+  pressing the active scope re-runs it). Default scope is this
+  document: Ctrl+F and `/` open local scope, Ctrl+Shift+F opens
+  all-documents. Find bar position, per-tab find state, results
+  panel, match case, next/prev and mascot search moods are
+  unchanged.
