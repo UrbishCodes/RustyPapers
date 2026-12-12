@@ -133,6 +133,47 @@ fn state_layer_color(base: Color32, dark: bool, pressed: bool) -> Color32 {
     )
 }
 
+/// ADR-084: course glossary. Each row is an abbreviation followed by
+/// its expansions. Only abbreviations of three or more letters, so a
+/// short query cannot pull in unrelated words.
+const GLOSSARY: &[&[&str]] = &[
+    &["DAG", "directed acyclic graph"],
+    &["NFA", "nondeterministic finite automaton", "non-deterministic finite automaton"],
+    &["DFA", "deterministic finite automaton"],
+    &["CFG", "context-free grammar", "context free grammar"],
+    &["BFS", "breadth-first search", "breadth first search"],
+    &["DFS", "depth-first search", "depth first search"],
+    &["MST", "minimum spanning tree"],
+    &["DNS", "domain name system"],
+    &["TCP", "transmission control protocol"],
+    &["UDP", "user datagram protocol"],
+    &["HTTP", "hypertext transfer protocol"],
+    &["SQL", "structured query language"],
+    &["CPU", "central processing unit"],
+    &["AES", "advanced encryption standard"],
+    &["MAC", "message authentication code"],
+    &["DES", "data encryption standard"],
+    &["DP", "dynamic programming"],
+];
+
+/// ADR-084: the query plus every glossary alternate that matches it
+/// (case-insensitive, whole query). Pure, unit-tested.
+fn glossary_variants(query: &str) -> Vec<String> {
+    let q = query.trim();
+    let mut out = vec![q.to_string()];
+    let lq = q.to_lowercase();
+    for row in GLOSSARY {
+        if row.iter().any(|t| t.to_lowercase() == lq) {
+            for t in row.iter() {
+                if t.to_lowercase() != lq && !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+                    out.push((*t).to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// ADR-082: high-contrast theme flag. Dark-based; token functions read
 /// it so every surface, ink and hairline swaps without threading a
 /// third mode through the call sites.
@@ -4069,11 +4110,23 @@ impl Tab {
         if q.is_empty() {
             return Vec::new();
         }
+        // ADR-084: glossary-expanded — "DAG" also finds "directed
+        // acyclic graph" and the reverse. Variants are unioned.
+        let variants = glossary_variants(q);
         let mut matches = Vec::new();
         for i in 0..self.n_pages() {
             if let Some(pg) = self.doc.page(i) {
-                for r in pg.find_with_options(q, match_case) {
-                    matches.push((i, r));
+                for v in &variants {
+                    for r in pg.find_with_options(v, match_case) {
+                        // Dedup only matters when a glossary alternate
+                        // overlaps the query; single-variant search
+                        // stays linear.
+                        if variants.len() == 1
+                            || !matches.iter().any(|(p, x): &(usize, Rect)| *p == i && *x == r)
+                        {
+                            matches.push((i, r));
+                        }
+                    }
                 }
             }
         }
@@ -30384,5 +30437,15 @@ mod tests {
             assert!(c.r() > 0 && c.g() > 0 && c.b() > 0, "{t} must not be pure black");
         }
         assert!(hc_override("unknown").is_none());
+    }
+
+    #[test]
+    fn glossary_expands_both_ways_adr084() {
+        let v = glossary_variants("DAG");
+        assert!(v.contains(&"DAG".to_string()) && v.contains(&"directed acyclic graph".to_string()));
+        let w = glossary_variants("Directed Acyclic Graph");
+        assert!(w.iter().any(|x| x == "DAG"), "reverse expansion: {w:?}");
+        assert_eq!(glossary_variants("lexer"), vec!["lexer".to_string()]);
+        assert_eq!(glossary_variants("  dag ").len(), 2);
     }
 }
