@@ -36,8 +36,18 @@ if [ ! -f "$icon_root/index.theme" ] && \
     install -m644 /usr/share/icons/hicolor/index.theme \
         "$icon_root/index.theme"
 fi
+# Registering MimeTypes can silently promote this app to default
+# handler where the previous default was only a system default.
+# Capture the current defaults and restore them afterwards: the
+# installer never chooses the default handler (ADR-099/100).
+prev_pdf=$(xdg-mime query default application/pdf 2>/dev/null || true)
+prev_md=$(xdg-mime query default text/markdown 2>/dev/null || true)
+prev_txt=$(xdg-mime query default text/plain 2>/dev/null || true)
 command -v update-desktop-database >/dev/null && \
     update-desktop-database "$app_dir" || true
+[ -n "$prev_pdf" ] && xdg-mime default "$prev_pdf" application/pdf || true
+[ -n "$prev_md" ] && xdg-mime default "$prev_md" text/markdown || true
+[ -n "$prev_txt" ] && xdg-mime default "$prev_txt" text/plain || true
 command -v gtk-update-icon-cache >/dev/null && \
     gtk-update-icon-cache -f -q "$icon_root" || true
 touch "$app_dir" "$icon_root" "$icon_root/scalable/apps"
