@@ -2,6 +2,7 @@
 //! thumbnails, page canvas, status bar.
 
 use crate::annotations::{self, AnnotationKind, Highlight, HighlightColor};
+use crate::mascot::{Event as MascotEvent, Mascot};
 use crate::pdf::{self, OutlineEntry, Rect};
 use crate::render::{self, LruCache, RenderResult, RenderWorker, RequestOutcome};
 use crate::session::{
@@ -5186,6 +5187,25 @@ type SelftestTabSnapshot = (
     bool,
 );
 
+/// Previous-frame state for the mascot event observer (ADR-096).
+/// The mascot's integration notes list call sites (find, scroll,
+/// zoom, highlight, tab, theme, OCR, error); most of those live
+/// on `Tab` or deep in the frame, so instead of threading the
+/// mascot through every one, `mascot_observe` diffs this
+/// snapshot once per frame and fires the same events. OCR is
+/// hooked directly in `poll_ocr`, where the exit result is known.
+#[derive(Default)]
+struct MascotWatch {
+    tab_id: Option<u64>,
+    dark: bool,
+    zoom_pct: f32,
+    find_query: String,
+    find_pending_since: Option<f64>,
+    highlights: usize,
+    had_error: bool,
+    primed: bool,
+}
+
 pub struct RustyPapersApp {
     tabs: Vec<Tab>,
     active: usize,
@@ -5281,6 +5301,17 @@ pub struct RustyPapersApp {
     scroll_acceleration: bool,
     autoscroll_speed: f32,
     selftest_enabled: bool,
+    /// Rusty the crab mascot (ADR-096): procedural pet painted
+    /// per frame; `show_mascot` is the Settings toggle (default
+    /// on), pet count persists in session.json.
+    mascot: Mascot,
+    show_mascot: bool,
+    /// Previous-frame snapshot the mascot event observer diffs
+    /// against (tab, theme, zoom, find, highlights, error).
+    mascot_watch: MascotWatch,
+    /// Empty-state logo texture, decoded lazily from the embedded
+    /// PNG (assets/rustypapers-logo.png) on first empty frame.
+    logo_texture: Option<egui::TextureHandle>,
     command_palette: Option<CommandPalette>,
     /// Drawer width animation target state is derived from
     /// find_open each frame; this records the drawn width for
@@ -5785,6 +5816,8 @@ impl RustyPapersApp {
         let scroll_acceleration = session.scroll_acceleration();
         let autoscroll_speed = session.autoscroll_speed();
         let selftest_enabled = session.selftest_enabled();
+        let show_mascot = session.show_mascot();
+        let mascot_pets = session.pets();
         let highlight_color =
             HighlightColor::from_str(session.highlight_color()).unwrap_or(HighlightColor::Yellow);
         cc.egui_ctx.set_visuals(app_visuals(dark_mode));
@@ -5885,6 +5918,15 @@ impl RustyPapersApp {
             scroll_acceleration,
             autoscroll_speed,
             selftest_enabled,
+            mascot: {
+                let now = cc.egui_ctx.input(|i| i.time);
+                let mut m = Mascot::new(mascot_pets, now);
+                m.enabled = show_mascot;
+                m
+            },
+            show_mascot,
+            mascot_watch: MascotWatch::default(),
+            logo_texture: None,
             command_palette: None,
             drawer_drawn_width: 0.0,
             toolbar_control_count: 0,
@@ -6194,6 +6236,7 @@ impl RustyPapersApp {
         let mut h = DefaultHasher::new();
         self.active.hash(&mut h);
         self.dark_mode.hash(&mut h);
+        self.mascot.pets.hash(&mut h);
         (self.theme as u8).hash(&mut h);
         for t in &self.tabs {
             t.id.hash(&mut h);
@@ -6265,6 +6308,13 @@ impl RustyPapersApp {
         }
         if self.session.theme() != self.theme || self.session.dark_mode() != self.dark_mode {
             if let Err(e) = self.session.set_theme(self.theme, self.dark_mode) {
+                eprintln!("[session] save failed: {e}");
+                self.pending_toast = Some(format!("Session NOT saved: {e}"));
+            }
+        }
+        // Rusty pet count (ADR-096): persisted with the session.
+        if self.session.pets() != self.mascot.pets {
+            if let Err(e) = self.session.set_pets(self.mascot.pets) {
                 eprintln!("[session] save failed: {e}");
                 self.pending_toast = Some(format!("Session NOT saved: {e}"));
             }
@@ -7339,6 +7389,8 @@ impl RustyPapersApp {
         match res {
             Ok(Ok(dst)) => {
                 self.ocr_job = None;
+                let t = ctx.input(|i| i.time);
+                self.mascot.notify(MascotEvent::OcrDone(0), t);
                 let name = dst
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -7348,6 +7400,9 @@ impl RustyPapersApp {
             }
             Ok(Err(msg)) => {
                 self.ocr_job = None;
+                let t = ctx.input(|i| i.time);
+                self.mascot.notify(MascotEvent::OcrDone(1), t);
+                self.mascot.notify(MascotEvent::Error, t);
                 self.push_toast(ctx, msg, false);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -7634,6 +7689,105 @@ impl RustyPapersApp {
     fn toggle_sidebar(&mut self) {
         let collapsed = !self.sidebar_collapsed;
         self.set_sidebar_collapsed(collapsed);
+    }
+
+    fn set_show_mascot(&mut self, on: bool) {
+        self.show_mascot = on;
+        self.mascot.enabled = on;
+        if let Err(e) = self.session.set_show_mascot(on) {
+            eprintln!("[session] settings save failed: {e}");
+            self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+        }
+    }
+
+    /// Mascot event observer (ADR-096): diffs this frame against
+    /// the last and fires the integration-notes events. Called
+    /// once per frame before `mascot.show`. The first frame only
+    /// primes the snapshot (launch greeting is Mascot::new's
+    /// Excited, not a burst of synthetic events).
+    fn mascot_observe(&mut self, ctx: &egui::Context) {
+        if !self.show_mascot {
+            return;
+        }
+        let t = ctx.input(|i| i.time);
+        let tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+        let zoom_pct = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.effective_zoom_pct())
+            .unwrap_or(0.0);
+        let find_query = if self.global_open {
+            self.global.committed.clone()
+        } else {
+            self.tabs
+                .get(self.active)
+                .map(|tab| tab.search.committed.clone())
+                .unwrap_or_default()
+        };
+        let highlights: usize = self.tabs.iter().map(|tab| tab.highlights.len()).sum();
+        let had_error = self.error.is_some();
+        let w = &mut self.mascot_watch;
+        if !w.primed {
+            w.tab_id = tab_id;
+            w.dark = self.dark_mode;
+            w.zoom_pct = zoom_pct;
+            w.find_query = find_query;
+            w.highlights = highlights;
+            w.had_error = had_error;
+            w.primed = true;
+            return;
+        }
+        let scroll_dy = ctx.input(|i| i.smooth_scroll_delta.y);
+        if scroll_dy != 0.0 {
+            self.mascot.notify(MascotEvent::Scroll(scroll_dy), t);
+        }
+        if tab_id != w.tab_id {
+            if w.tab_id.is_some() && tab_id.is_some() {
+                self.mascot.notify(MascotEvent::TabChange, t);
+            }
+            w.tab_id = tab_id;
+            w.zoom_pct = zoom_pct;
+        } else if (zoom_pct - w.zoom_pct).abs() > 0.5 {
+            w.zoom_pct = zoom_pct;
+            self.mascot.notify(MascotEvent::Zoom(zoom_pct / 100.0), t);
+        }
+        if self.dark_mode && !w.dark {
+            self.mascot.notify(MascotEvent::ThemeDark, t);
+        }
+        w.dark = self.dark_mode;
+        if find_query != w.find_query {
+            w.find_query = find_query.clone();
+            if !find_query.is_empty() {
+                self.mascot.notify(MascotEvent::SearchStart, t);
+                w.find_pending_since = Some(t);
+            } else {
+                w.find_pending_since = None;
+            }
+        }
+        if let Some(since) = w.find_pending_since {
+            // Settled: debounce window passed and no global scan
+            // still running. Local search is synchronous, so its
+            // matches are already final.
+            if t - since > 0.45 && !self.global.scanning {
+                let hits = if self.global_open {
+                    !self.global.results.is_empty()
+                } else {
+                    self.tabs
+                        .get(self.active)
+                        .is_some_and(|tab| !tab.search.matches.is_empty())
+                };
+                self.mascot.notify(MascotEvent::SearchDone(hits), t);
+                w.find_pending_since = None;
+            }
+        }
+        if highlights > w.highlights {
+            self.mascot.notify(MascotEvent::Highlight, t);
+        }
+        w.highlights = highlights;
+        if had_error && !w.had_error {
+            self.mascot.notify(MascotEvent::Error, t);
+        }
+        w.had_error = had_error;
     }
 
     fn set_scroll_acceleration(&mut self, on: bool) {
@@ -9693,6 +9847,7 @@ impl RustyPapersApp {
         let mut accel = self.scroll_acceleration;
         let mut speed = self.autoscroll_speed;
         let mut selftest = self.selftest_enabled;
+        let mut mascot_on = self.show_mascot;
         let mut color = self.highlight_color;
         let data_dir = crate::store::data_dir().display().to_string();
         egui::Window::new("Settings")
@@ -9723,6 +9878,7 @@ impl RustyPapersApp {
                 );
                 ui.separator();
                 ui.heading("Reading");
+                ui.checkbox(&mut mascot_on, "Show Rusty the crab mascot");
                 ui.checkbox(&mut accel, "Scroll acceleration");
                 ui.horizontal(|ui| {
                     ui.label("Autoscroll speed");
@@ -9774,6 +9930,9 @@ impl RustyPapersApp {
         }
         if selftest != self.selftest_enabled {
             self.set_selftest_enabled(selftest);
+        }
+        if mascot_on != self.show_mascot {
+            self.set_show_mascot(mascot_on);
         }
         if color != self.highlight_color {
             self.set_highlight_color(color);
@@ -26190,17 +26349,45 @@ impl eframe::App for RustyPapersApp {
             let mut open_clicked = false;
             let mut reopen_clicked = false;
             let mut shown_recents = 0usize;
+            // ADR-096: brand logo (embedded PNG rendered from
+            // assets/rustypapers-logo.svg), decoded once via the
+            // existing cairo PNG path — no SVG loader dependency.
+            if self.logo_texture.is_none() {
+                const LOGO_PNG: &[u8] = include_bytes!("../assets/rustypapers-logo.png");
+                if let Ok((w, h, rgba)) = crate::pins::read_png_bytes(LOGO_PNG) {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                    self.logo_texture = Some(ctx.load_texture(
+                        "rustypapers-logo",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            let logo_texture = self.logo_texture.clone();
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(96.0);
-                        ui.label(
-                            egui::RichText::new("RustyPapers")
-                                .size(20.0)
-                                .strong()
-                                .color(accent_color(self.dark_mode)),
-                        );
+                        ui.add_space(48.0);
+                        if let Some(tex) = &logo_texture {
+                            // Off-white card behind the lockup: the
+                            // "Papers" half is dark brown and would
+                            // vanish on the dark canvas.
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(0xf7, 0xf5, 0xf0))
+                                .corner_radius(16.0)
+                                .inner_margin(egui::Margin::symmetric(20, 12))
+                                .show(ui, |ui| {
+                                    ui.add(egui::Image::new(tex).max_width(300.0));
+                                });
+                        } else {
+                            ui.label(
+                                egui::RichText::new("RustyPapers")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(accent_color(self.dark_mode)),
+                            );
+                        }
                         ui.add_space(16.0);
                         if !restorable.is_empty() {
                             let label = format!(
@@ -26298,6 +26485,8 @@ impl eframe::App for RustyPapersApp {
                     self.open_pdf(decoded);
                 }
             }
+            self.mascot_observe(&ctx);
+            self.mascot.show(&ctx);
             self.maybe_save_session(&ctx);
             return;
         }
@@ -28108,6 +28297,11 @@ impl eframe::App for RustyPapersApp {
             }
         }
         self.show_selection_popover(&ctx);
+        // Rusty the crab (ADR-096): after all main panels, every
+        // frame. Observer first so this frame's events land
+        // before he is drawn.
+        self.mascot_observe(&ctx);
+        self.mascot.show(&ctx);
         // The exit-fullscreen button draws above the has_tabs gate
         // (F9), so it exists in the empty state too.
         // Persist the session if anything changed this frame (open /

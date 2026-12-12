@@ -5363,3 +5363,27 @@ off-black grey as before.
   The installer does NOT set the default PDF handler.
 - Debt cleared in the same pass: `cargo fmt` applied (53 diffs)
   and the one clippy lint (`io::Error::other`) fixed.
+
+## ADR-096: Brand logo + Rusty mascot, v0.33.0 (2026-12-12)
+- Urbish supplied the logo/icon artwork (crab holding a PDF)
+  and a procedural mascot (`mascot.rs`, painted per frame, no
+  assets); both integrated as-is, no redesign. Icon replaces
+  `assets/rustypapers.svg`; small variant drives 32/16 px
+  hicolor PNGs, full icon the rest (256/128/64/48). Logo
+  lockup in `assets/`, README header, and the empty state —
+  embedded as a PNG rendered from the SVG and decoded through
+  the existing cairo PNG path (`pins::read_png_bytes`), so no
+  SVG-loader dependency was added.
+- Mascot wiring per the file's integration notes: constructed
+  with the persisted pet count, `show()` once per frame after
+  the main panels (empty state included), Settings toggle
+  `show_mascot` default ON, `pets` + `show_mascot` in
+  session.json with serde defaults (old files load shown, 0
+  pets). Event hooks: OCR is notified directly in `poll_ocr`
+  (exit result known there); the other notes call sites
+  (search start/done, scroll, zoom, highlight, tab change,
+  theme-dark, error) are fired by a per-frame observer
+  (`mascot_observe`) diffing tab/theme/zoom/find/highlight/
+  error state — those sites live on `Tab` or deep in the
+  frame, and threading the mascot through each would touch
+  far more code for the same behaviour.

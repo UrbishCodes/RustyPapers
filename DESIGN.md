@@ -185,3 +185,16 @@ placeholder `#2e2e31`; dark viewport wash alpha 36.
   "Figure pins" lists them with Delete (ADR-086).
 - Zoom ladder tops out at 800%; large pages clamp to the GPU
   texture limit (ADR-087).
+
+## Brand + mascot (ADR-096)
+- Logo/icon: Urbish's crab-holding-a-PDF artwork as supplied
+  (`assets/rustypapers-logo.svg`, `assets/rustypapers-icon.svg`,
+  small-size variant for ≤32 px). README header carries the
+  lockup; the empty state shows it on an off-white card (the
+  "Papers" half is dark brown and would vanish on dark canvas).
+- Rusty the crab mascot (`src/mascot.rs`): procedural, painted
+  per frame, bottom-right foreground. Moods react to search,
+  scroll, zoom, highlight, tab/theme change, OCR and errors;
+  sleeps after 45 s idle; click to pet (count persisted).
+  Settings → Reading toggles him; default on. He is the one
+  deliberate exception to the calm-chrome rule — brand, not UI.

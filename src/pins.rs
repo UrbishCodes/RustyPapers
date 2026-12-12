@@ -101,8 +101,19 @@ pub fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Result<(), Str
 /// Read a PNG written by `write_png` back to `(w, h, RGBA)`.
 pub fn read_png(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
     let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    read_png_stream(&mut f)
+}
+
+/// Decode PNG bytes (ADR-096: the embedded empty-state logo)
+/// to `(w, h, RGBA)` — same cairo path as `read_png`, no new
+/// image-decoding dependency.
+pub fn read_png_bytes(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    read_png_stream(&mut std::io::Cursor::new(bytes))
+}
+
+fn read_png_stream<R: std::io::Read>(src: &mut R) -> Result<(usize, usize, Vec<u8>), String> {
     let mut surf =
-        cairo::ImageSurface::create_from_png(&mut f).map_err(|e| format!("png read: {e:?}"))?;
+        cairo::ImageSurface::create_from_png(src).map_err(|e| format!("png read: {e:?}"))?;
     let (w, h) = (surf.width() as usize, surf.height() as usize);
     let stride = surf.stride() as usize;
     let data = surf.data().map_err(|e| format!("cairo data: {e:?}"))?;

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/rustypapers-logo.svg" alt="RustyPapers logo — Rusty the crab holding a PDF" width="420">
+</p>
+
 # RustyPapers
 
 A fast, native PDF viewer for Linux — one window, many documents.
@@ -61,6 +65,10 @@ at once.
   outline, recents), `w`/`p` fit width/page, `R` rotate, `[`/`]`
   page keys, `Ctrl+G` go-to, `Ctrl+,` Settings, `Ctrl+/` shortcut
   list generated from the one binding table.
+- **Rusty the crab** — a procedural mascot pet (no sprites,
+  painted per frame) who reads along in the corner: he searches,
+  snips highlights, gets dizzy past 800% zoom, sleeps when idle,
+  and counts pets when clicked. Toggle in Settings → Reading.
 
 ## Build & run
 

@@ -267,6 +267,14 @@ pub struct Session {
     /// unknown future value can fall back in the UI layer.
     #[serde(default = "default_highlight_color")]
     pub highlight_color: String,
+    /// Rusty the crab mascot (ADR-096): lifetime pet count.
+    /// Old session files default to 0.
+    #[serde(default)]
+    pub pets: u32,
+    /// Rusty the crab mascot (ADR-096): shown unless the user
+    /// turns him off in Settings. Old files default to shown.
+    #[serde(default = "default_true")]
+    pub show_mascot: bool,
 }
 
 impl Default for Session {
@@ -283,6 +291,8 @@ impl Default for Session {
             autoscroll_speed: default_autoscroll_speed(),
             selftest_enabled: true,
             highlight_color: default_highlight_color(),
+            pets: 0,
+            show_mascot: true,
         }
     }
 }
@@ -539,6 +549,32 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Rusty mascot pet count (ADR-096).
+    pub fn pets(&self) -> u32 {
+        self.session.pets
+    }
+
+    pub fn set_pets(&mut self, pets: u32) -> io::Result<()> {
+        if self.session.pets != pets {
+            self.session.pets = pets;
+            return self.save();
+        }
+        Ok(())
+    }
+
+    /// Rusty mascot visibility (ADR-096), default shown.
+    pub fn show_mascot(&self) -> bool {
+        self.session.show_mascot
+    }
+
+    pub fn set_show_mascot(&mut self, on: bool) -> io::Result<()> {
+        if self.session.show_mascot != on {
+            self.session.show_mascot = on;
+            return self.save();
+        }
+        Ok(())
+    }
+
     /// Persist atomically with one `.bak` generation (F1). Errors
     /// are returned, never swallowed. (Phase 2 debounces how often
     /// the app calls the mutators that land here — H4/F5.)
@@ -606,6 +642,8 @@ mod tests {
             autoscroll_speed: 1.0,
             selftest_enabled: true,
             highlight_color: "Pink".to_string(),
+            pets: 7,
+            show_mascot: false,
         }
     }
 
@@ -1005,6 +1043,28 @@ mod tests {
         std::fs::write(&path2, r#"{"tabs": [], "active": 0, "recent": []}"#).unwrap();
         let old = SessionStore::load_at(path2.clone());
         assert!(!old.dark_mode());
+        let _ = std::fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn mascot_pets_and_visibility_round_trip_and_default_on() {
+        // ADR-096: Rusty shows by default; old session files
+        // (no pets/show_mascot keys) restore shown with 0 pets.
+        let path = tmp_path("mascot");
+        let mut store = SessionStore::load_at(path.clone());
+        assert!(store.show_mascot());
+        assert_eq!(store.pets(), 0);
+        store.set_pets(42).unwrap();
+        store.set_show_mascot(false).unwrap();
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.pets(), 42);
+        assert!(!reloaded.show_mascot());
+        let _ = std::fs::remove_file(&path);
+        let path2 = tmp_path("mascot-old");
+        std::fs::write(&path2, r#"{"tabs": [], "active": 0, "recent": []}"#).unwrap();
+        let old = SessionStore::load_at(path2.clone());
+        assert!(old.show_mascot());
+        assert_eq!(old.pets(), 0);
         let _ = std::fs::remove_file(&path2);
     }
 }

@@ -3,6 +3,7 @@
 pub mod annotations;
 pub mod app;
 pub mod jsonfile;
+pub mod mascot;
 pub mod pathkey;
 pub mod pdf;
 pub mod pins;
