@@ -2,11 +2,12 @@
 //! thumbnails, page canvas, status bar.
 
 use crate::annotations::{self, AnnotationKind, Highlight, HighlightColor};
-use crate::mascot::{Event as MascotEvent, Mascot};
+use crate::mascot::{Event as MascotEvent, Mascot, Placement as MascotPlacement};
 use crate::pdf::{self, OutlineEntry, Rect};
 use crate::render::{self, LruCache, RenderResult, RenderWorker, RequestOutcome};
 use crate::session::{
-    SavedFind, SavedLeftTab, SavedSelection, SavedTab, SavedTheme, SavedZoom, SessionStore,
+    SavedFind, SavedLeftTab, SavedMascotPlacement, SavedSelection, SavedTab, SavedTheme, SavedZoom,
+    SessionStore,
 };
 use crate::store::{auto_label, Bookmark, BookmarkStore};
 use egui::{Align, Align2, Color32, FontId, Stroke};
@@ -16,11 +17,18 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 
-const PINE: Color32 = Color32::from_rgb(0x0c, 0x3b, 0x3c);
-
-/// Light-teal accent for dark mode: pine #0c3b3c is near-invisible
-/// on a dark surface, so pine-as-accent on dark uses this instead.
-const PINE_LIGHT: Color32 = Color32::from_rgb(0x5f, 0xb8, 0xa6);
+/// Brand accent tokens (ADR-097, rust identity): the crab carries
+/// the brand. Light "Paper" accent #C63C10, dark "Shell" accent
+/// #FF7A33, high-contrast accent #FF9100. Surfaces are unchanged.
+const ACCENT_LIGHT: Color32 = Color32::from_rgb(0xc6, 0x3c, 0x10);
+const ACCENT_DARK: Color32 = Color32::from_rgb(0xff, 0x7a, 0x33);
+const ACCENT_HC: Color32 = Color32::from_rgb(0xff, 0x91, 0x00);
+/// Accent-strong: pressed / hover fill family per theme.
+const ACCENT_STRONG_LIGHT: Color32 = Color32::from_rgb(0xa3, 0x30, 0x0c);
+const ACCENT_STRONG_DARK: Color32 = Color32::from_rgb(0xf4, 0x51, 0x1e);
+const ACCENT_STRONG_HC: Color32 = Color32::from_rgb(0xff, 0xb7, 0x4d);
+/// Danger: the logo PDF-badge red (close-hover, errors).
+const DANGER: Color32 = Color32::from_rgb(0xe5, 0x39, 0x35);
 
 // GLM Table 12 colour tokens + Material-style tonal surfaces
 // (ADR-052/053). Dark palette re-matched 2026-12-12 (ADR-064)
@@ -32,9 +40,9 @@ const PINE_LIGHT: Color32 = Color32::from_rgb(0x5f, 0xb8, 0xa6);
 // chrome muted #a6a39d, page heading text #e4e7ec, page muted
 // #808a9a. Derived only where the sample has no value: dark
 // hover = control +6/channel (#303030), pressed = +12
-// (#363636). Light theme unchanged. Pine stays the one accent
-// in both search scopes (Folio's orange is their brand, not a
-// surface colour); the amber global identity is retired.
+// (#363636). Light theme unchanged. The rust accent (ADR-097)
+// is the one accent in both search scopes; the amber global
+// identity stays retired.
 
 /// Base chrome surface (toolbar).
 fn surface_color(dark: bool) -> Color32 {
@@ -110,7 +118,7 @@ fn control_color(dark: bool) -> Color32 {
     }
 }
 
-/// State layer (Material): light = pine overlay blended over a
+/// State layer (Material): light = accent overlay blended over a
 /// surface for hover (8%) and pressed (12%); dark = neutral
 /// derived steps above the sampled control surface, hover
 /// +6/channel (#2a2a2a -> #303030), pressed +12 (-> #363636),
@@ -205,7 +213,7 @@ fn hc_override(token: &str) -> Option<Color32> {
         "ink" => Color32::from_rgb(0xff, 0xff, 0xff),
         "ink2" => Color32::from_rgb(0xe6, 0xe6, 0xe6),
         "hairline" => Color32::from_rgb(0x80, 0x80, 0x80),
-        "accent" => Color32::from_rgb(0x7f, 0xf0, 0xd8),
+        "accent" => ACCENT_HC,
         _ => return None,
     })
 }
@@ -269,17 +277,153 @@ fn hairline_color(dark: bool) -> Color32 {
     }
 }
 
-fn pine_wash_color(dark: bool) -> Color32 {
-    let a = if dark { 36 } else { 20 }; // pine 14% / 8%
+/// Accent-wash: translucent accent fill for on-state chips, rail
+/// selection and text selection (ADR-097).
+fn accent_wash_color(dark: bool) -> Color32 {
+    let a = if dark { 36 } else { 20 }; // accent 14% / 8%
     let c = accent_color(dark);
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+/// Accent-strong per theme (ADR-097).
+fn accent_strong_color(dark: bool) -> Color32 {
+    if dark && high_contrast() {
+        ACCENT_STRONG_HC
+    } else if dark {
+        ACCENT_STRONG_DARK
+    } else {
+        ACCENT_STRONG_LIGHT
+    }
+}
+
+/// Accent as small text on chrome: light uses accent-strong so
+/// chip/rail/link labels clear AA on the beige tiers and on
+/// accent-wash (plain #C63C10 is 4.2:1 on container, 3.8:1 on
+/// wash); dark/HC accent already clears AA. Bars, rings, thumbs
+/// and underlines keep the plain accent (non-text, >= 3:1).
+fn accent_text_color(dark: bool) -> Color32 {
+    if dark {
+        accent_color(dark)
+    } else {
+        ACCENT_STRONG_LIGHT
+    }
+}
+
+/// Primary-button (fill, label) per theme and state (ADR-097):
+/// light #C63C10 + white, hover/pressed accent-strong; dark
+/// #FF7A33 + #2E1A0F, hover/pressed #F4511E; high-contrast
+/// strong #FFB74D + black, hover #FF9100. Pure, unit-tested
+/// for AA contrast.
+fn primary_button_colors(dark: bool, hot: bool) -> (Color32, Color32) {
+    if dark && high_contrast() {
+        (
+            if hot { ACCENT_HC } else { ACCENT_STRONG_HC },
+            Color32::BLACK,
+        )
+    } else if dark {
+        (
+            if hot { ACCENT_STRONG_DARK } else { ACCENT_DARK },
+            Color32::from_rgb(0x2e, 0x1a, 0x0f),
+        )
+    } else {
+        (
+            if hot {
+                ACCENT_STRONG_LIGHT
+            } else {
+                ACCENT_LIGHT
+            },
+            Color32::WHITE,
+        )
+    }
+}
+
+/// Focus ring (ADR-097): 2px accent, 3px white in high contrast.
+fn focus_ring(dark: bool) -> Stroke {
+    if dark && high_contrast() {
+        Stroke::new(3.0, Color32::WHITE)
+    } else {
+        Stroke::new(2.0, accent_color(dark))
+    }
+}
+
+/// Paint the focus ring around a focused custom control.
+fn paint_focus_ring(ui: &egui::Ui, rect: egui::Rect, dark: bool) {
+    ui.painter().rect_stroke(
+        rect.expand(1.0),
+        6.0,
+        focus_ring(dark),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// Primary button (ADR-097): accent fill, AA label, hover/pressed
+/// in the accent-strong family, disabled at 40% and inert, focus
+/// ring when keyboard-focused. Enter/Space activate via egui's
+/// click sense, like a stock button.
+fn primary_button(ui: &mut egui::Ui, label: &str, dark: bool, enabled: bool) -> egui::Response {
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let size = egui::vec2((galley.size().x + 32.0).max(72.0), 32.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hot = enabled && (resp.hovered() || resp.is_pointer_button_down_on());
+    let (fill, text) = primary_button_colors(dark, hot);
+    let (fill, text) = if enabled {
+        (fill, text)
+    } else {
+        (fill.gamma_multiply(0.4), text.gamma_multiply(0.4))
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, fill);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.0),
+        text,
+    );
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, dark);
+    }
+    resp
+}
+
+/// Loading spinner (ADR-097): a rotating rust gear, never pulsing
+/// dots. `phase` is seconds; one revolution per second.
+fn paint_gear_spinner(ui: &egui::Ui, center: egui::Pos2, radius: f32, dark: bool) {
+    let t = ui.input(|i| i.time) as f32;
+    ui.ctx().request_repaint();
+    let col = accent_color(dark);
+    let p = ui.painter();
+    for i in 0..8 {
+        let a = t * std::f32::consts::TAU + i as f32 * std::f32::consts::TAU / 8.0;
+        let dir = egui::vec2(a.cos(), a.sin());
+        p.line_segment(
+            [center + dir * radius * 0.55, center + dir * radius],
+            Stroke::new(radius * 0.38, col),
+        );
+    }
+    p.circle_filled(center, radius * 0.62, col);
+    p.circle_filled(center, radius * 0.28, surface_container_color(dark));
+}
+
+/// Inline gear spinner widget (16px) for loading rows.
+fn gear_spinner(ui: &mut egui::Ui, dark: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    paint_gear_spinner(ui, rect.center(), 7.0, dark);
+}
+
 /// Zone geometry (GLM Table 9): one chrome, fixed zone sizes.
-const TAB_STRIP_H: f32 = 40.0;
+const TAB_STRIP_H: f32 = 36.0;
 /// ADR-088: toolbar now shares the title row (TAB_STRIP_H); kept for the layout asserts.
 #[cfg(test)]
-const TOOLBAR_H: f32 = 40.0;
+const TOOLBAR_H: f32 = 36.0;
 const ICON_RAIL_W: f32 = 64.0;
 const SIDE_PANEL_W: f32 = 240.0;
 const DRAWER_W: f32 = 320.0;
@@ -330,8 +474,8 @@ fn resize_direction_at(
     })
 }
 
-/// ADR-073: a toolbar on/off chip. "On" is a pine wash fill with
-/// pine text and a pine outline — the stock `selected` fill was too
+/// ADR-073: a toolbar on/off chip. "On" is a accent wash fill with
+/// accent text and a accent outline — the stock `selected` fill was too
 /// close to the toolbar to read as state.
 /// ADR-092: line glyphs painted with strokes (no font dependency,
 /// theme-coloured). Used by the rail and the window controls.
@@ -486,7 +630,7 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Col
 }
 
 /// Icon-only button (Linux, flat): a visible resting fill and hairline
-/// so it reads as a control, a soft hover, and a pine wash when on.
+/// so it reads as a control, a soft hover, and a accent wash when on.
 /// `enabled == false` paints it dimmed and inert.
 fn icon_button(
     ui: &mut egui::Ui,
@@ -505,7 +649,7 @@ fn icon_button(
     let p = ui.painter();
     let hot = enabled && resp.hovered();
     let fill = if selected {
-        pine_wash_color(dark)
+        accent_wash_color(dark)
     } else if hot {
         surface_container_high_color(dark)
     } else {
@@ -521,16 +665,19 @@ fn icon_button(
     let ink = if !enabled {
         ink2_color(dark).gamma_multiply(0.45)
     } else if selected {
-        accent_color(dark)
+        accent_text_color(dark)
     } else {
         ink_color(dark)
     };
     paint_glyph(p, rect.center(), g, ink, fill);
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, dark);
+    }
     resp.on_hover_text(tip)
 }
 
 /// ADR-092: one rail item: a line icon over a small caption, a soft
-/// rounded hover, and a pine wash when selected.
+/// rounded hover, and a accent wash when selected.
 fn rail_item(
     ui: &mut egui::Ui,
     g: Glyph,
@@ -542,12 +689,12 @@ fn rail_item(
         ui.allocate_exact_size(egui::vec2(ICON_RAIL_W - 10.0, 46.0), egui::Sense::click());
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, 8.0, pine_wash_color(dark));
+        p.rect_filled(rect, 8.0, accent_wash_color(dark));
     } else if resp.hovered() {
         p.rect_filled(rect, 8.0, surface_container_high_color(dark));
     }
     let ink = if selected {
-        accent_color(dark)
+        accent_text_color(dark)
     } else {
         ink2_color(dark)
     };
@@ -565,6 +712,9 @@ fn rail_item(
         FontId::proportional(10.0),
         ink,
     );
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, dark);
+    }
     resp
 }
 
@@ -598,7 +748,7 @@ fn window_controls(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
         let bg = surface_container_color(dark);
         let p = ui.painter();
         let (fill, ink) = match (hot, is_close) {
-            (true, true) => (Color32::from_rgb(196, 43, 28), Color32::WHITE),
+            (true, true) => (DANGER, Color32::WHITE),
             (true, false) => (surface_container_high_color(dark), ink_color(dark)),
             (false, _) => (Color32::TRANSPARENT, ink2_color(dark)),
         };
@@ -621,16 +771,20 @@ fn toggle_chip(ui: &mut egui::Ui, label: &str, on: bool, dark: bool) -> egui::Re
     let mut btn = egui::Button::new(if on {
         egui::RichText::new(label)
             .strong()
-            .color(accent_color(dark))
+            .color(accent_text_color(dark))
     } else {
         egui::RichText::new(label)
     });
     if on {
         btn = btn
-            .fill(pine_wash_color(dark))
+            .fill(accent_wash_color(dark))
             .stroke(Stroke::new(1.0, accent_color(dark)));
     }
-    ui.add(btn)
+    let resp = ui.add(btn);
+    if resp.has_focus() {
+        paint_focus_ring(ui, resp.rect, dark);
+    }
+    resp
 }
 
 /// Ease-out cubic — the single curve every new tween uses.
@@ -685,10 +839,11 @@ fn app_visuals(dark: bool) -> egui::Visuals {
     } else {
         egui::Visuals::light()
     };
-    let accent = accent_color(dark);
-    visuals.selection.bg_fill = pine_wash_color(dark);
-    visuals.selection.stroke = Stroke::new(1.0, accent);
-    visuals.hyperlink_color = accent;
+    visuals.selection.bg_fill = accent_wash_color(dark);
+    visuals.selection.stroke = focus_ring(dark);
+    visuals.hyperlink_color = accent_text_color(dark);
+    visuals.error_fg_color = DANGER;
+    visuals.warn_fg_color = DANGER;
     if dark {
         // ADR-079: dark text ink gamma 0.75 (was egui's default
         // coverage curve, ~gamma 0.5): thinner glyphs, no halo.
@@ -730,8 +885,8 @@ fn app_visuals(dark: bool) -> egui::Visuals {
     visuals.widgets.inactive.weak_bg_fill = control_color(dark);
     visuals.widgets.hovered.bg_fill = surface_container_high_color(dark);
     visuals.widgets.hovered.weak_bg_fill = surface_container_high_color(dark);
-    visuals.widgets.active.bg_fill = pine_wash_color(dark);
-    visuals.widgets.active.weak_bg_fill = pine_wash_color(dark);
+    visuals.widgets.active.bg_fill = accent_wash_color(dark);
+    visuals.widgets.active.weak_bg_fill = accent_wash_color(dark);
     for widget in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -751,6 +906,9 @@ fn app_visuals(dark: bool) -> egui::Visuals {
     ] {
         widget.bg_stroke = Stroke::new(1.0, hairline_color(dark));
     }
+    // Focused/pressed controls carry the accent focus ring
+    // (ADR-097; 3px white in high contrast).
+    visuals.widgets.active.bg_stroke = focus_ring(dark);
     visuals
 }
 
@@ -785,9 +943,9 @@ fn accent_color(dark: bool) -> Color32 {
         }
     }
     if dark {
-        PINE_LIGHT
+        ACCENT_DARK
     } else {
-        PINE
+        ACCENT_LIGHT
     }
 }
 
@@ -829,7 +987,7 @@ fn failed_page_colors(dark: bool) -> (Color32, Color32) {
             Color32::from_rgb(255, 120, 120),
         )
     } else {
-        (Color32::from_gray(230), Color32::RED)
+        (Color32::from_gray(230), DANGER)
     }
 }
 
@@ -905,7 +1063,7 @@ fn step_counter_text(
     }
 }
 
-/// Outline for the current match: pine in BOTH scopes (GLM
+/// Outline for the current match: accent in BOTH scopes (GLM
 /// redesign — the amber identity is retired; scope lives in the
 /// drawer's segmented control).
 fn match_current_outline_color(dark: bool) -> Color32 {
@@ -913,7 +1071,7 @@ fn match_current_outline_color(dark: bool) -> Color32 {
 }
 
 /// Fill + optional outline for a search-match highlight: identical
-/// in both scopes. Current = match-cur fill + pine outline; dim =
+/// in both scopes. Current = match-cur fill + accent outline; dim =
 /// match fill, no outline. Pure, unit-tested.
 fn match_highlight_style(is_current: bool, dark: bool) -> (Color32, Option<Stroke>) {
     if is_current {
@@ -1428,7 +1586,7 @@ const LIVE_GLOBAL_DEBOUNCE_SECS: f64 = 0.25;
 const LIVE_LOCAL_DEBOUNCE_SECS: f64 = 0.15;
 
 /// ADR-091: height of the find row in the bottom panel stack.
-const FIND_BAR_H: f32 = 44.0;
+const FIND_BAR_H: f32 = 40.0;
 
 fn live_search_needed(
     committed: &str,
@@ -1672,6 +1830,20 @@ fn global_resume_needed(committed: &str, done: bool, scanning: bool) -> bool {
 const SESSION_SAVE_DEBOUNCE_MS: u128 = 250;
 fn session_save_due(dirty: bool, since_last_save_ms: Option<u128>) -> bool {
     dirty && since_last_save_ms.is_none_or(|ms| ms >= SESSION_SAVE_DEBOUNCE_MS)
+}
+
+/// Pet-count persistence cadence: pets change on every click, and
+/// each `set_pets` is a full atomic session write (temp + fsync +
+/// rename + .bak). Writing per pet made rapid petting hammer the
+/// disk on the UI thread (lag spikes, freeze after stopping).
+/// Instead the count persists at most every 2 s while petting —
+/// first pet after launch writes promptly (`None` = never saved) —
+/// and always on exit/close via `save_session_now`, so a clean
+/// quit never loses pets; a hard kill loses at most 2 s of them.
+/// Pure, unit-tested.
+const PETS_SAVE_INTERVAL_MS: u128 = 2_000;
+fn pets_save_due(changed: bool, since_last_save_ms: Option<u128>) -> bool {
+    changed && since_last_save_ms.is_none_or(|ms| ms >= PETS_SAVE_INTERVAL_MS)
 }
 
 /// Undo coalescing boundary (F10/M4): merge a keystroke into the top
@@ -1960,32 +2132,28 @@ fn viewport_overlay_rect(
 }
 
 /// Stroke for the current page's thumbnail border (v15 / Mistral Tier 2
-/// "thumbnail strip behavior"): 2.0pt pine — twice the viewport overlay's
+/// "thumbnail strip behavior"): 2.0pt accent — twice the viewport overlay's
 /// 1.0pt outline, so the current page stands out in the rail at a glance.
 /// Non-current thumbnails get no border at all (only the overlay outline
 /// when visible), so the current page is unambiguous. In dark mode the
-/// light teal (ADR-026): pine on a dark thumbnail disappears.
+/// dark accent (ADR-026/097): the light accent on a dark
+/// thumbnail disappears.
 fn thumb_current_border_stroke(dark: bool) -> Stroke {
     Stroke::new(2.0, accent_color(dark))
 }
 
 /// Thumbnail viewport-indicator colours (ADR-009 geometry, ADR-026
-/// dark mode): translucent pine fill + 1pt pine outline in light
-/// mode; the light teal in dark mode — pine over an inverted (dark)
+/// dark mode): translucent accent fill + 1pt accent outline in light
+/// mode; the dark accent in dark mode — accent over an inverted (dark)
 /// thumbnail is invisible, so both the fill and the outline lighten.
 /// Pure, unit-tested.
 fn viewport_overlay_colors(dark: bool) -> (Color32, Stroke) {
-    if dark {
-        (
-            Color32::from_rgba_unmultiplied(0x5f, 0xb8, 0xa6, 36),
-            Stroke::new(1.0, PINE_LIGHT),
-        )
-    } else {
-        (
-            Color32::from_rgba_unmultiplied(0x0c, 0x3b, 0x3c, 64),
-            Stroke::new(1.0, PINE),
-        )
-    }
+    let c = accent_color(dark);
+    let a = if dark { 36 } else { 64 };
+    (
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a),
+        Stroke::new(1.0, c),
+    )
 }
 
 /// Thumbnail placeholder while a thumb has no texture (ADR-026):
@@ -2154,6 +2322,24 @@ fn zoom_from_saved(zoom: SavedZoom) -> ZoomMode {
         SavedZoom::FitWidth => ZoomMode::FitWidth,
         SavedZoom::FitPage => ZoomMode::FitPage,
         SavedZoom::Fixed(p) => ZoomMode::Fixed(p),
+    }
+}
+
+/// `mascot::Placement` ↔ `session::SavedMascotPlacement`: Rusty
+/// restores docked in the sidebar or floating where he was left.
+fn mascot_placement_to_saved(placement: MascotPlacement) -> SavedMascotPlacement {
+    match placement {
+        MascotPlacement::Bottom => SavedMascotPlacement::Bottom,
+        MascotPlacement::Sidebar => SavedMascotPlacement::Sidebar,
+        MascotPlacement::Free(pos) => SavedMascotPlacement::Free { x: pos.x, y: pos.y },
+    }
+}
+
+fn mascot_placement_from_saved(placement: SavedMascotPlacement) -> MascotPlacement {
+    match placement.sanitised() {
+        SavedMascotPlacement::Bottom => MascotPlacement::Bottom,
+        SavedMascotPlacement::Sidebar => MascotPlacement::Sidebar,
+        SavedMascotPlacement::Free { x, y } => MascotPlacement::Free(egui::pos2(x, y)),
     }
 }
 
@@ -3204,12 +3390,12 @@ struct FindRowStyle {
     font_id: egui::FontId,
     text_color: egui::Color32,
     weak_color: egui::Color32,
-    pine: egui::Color32,
+    accent: egui::Color32,
 }
 
 /// LayoutJob for one find-results row (ADR-036): "Page N · M matches"
-/// in pine on the first line, then the snippet with the match itself
-/// in pine on a soft pine wash. The query is found in the collapsed
+/// in accent on the first line, then the snippet with the match itself
+/// in accent on a soft accent wash. The query is found in the collapsed
 /// snippet by `split_snippet_for_query`; when it is not there (the
 /// fallback snippet) the row renders plain. Unit-tested on the text
 /// and the match span's colour.
@@ -3229,7 +3415,7 @@ fn find_group_row_job(
             if count == 1 { "" } else { "es" }
         ),
         0.0,
-        egui::text::TextFormat::simple(style.font_id.clone(), style.pine),
+        egui::text::TextFormat::simple(style.font_id.clone(), style.accent),
     );
     job.append(
         "\n",
@@ -3245,8 +3431,13 @@ fn find_group_row_job(
         );
     }
     if let Some(m) = matched {
-        let mut mf = egui::text::TextFormat::simple(style.font_id.clone(), style.pine);
-        mf.background = egui::Color32::from_rgba_unmultiplied(77, 168, 155, 40);
+        let mut mf = egui::text::TextFormat::simple(style.font_id.clone(), style.accent);
+        mf.background = egui::Color32::from_rgba_unmultiplied(
+            style.accent.r(),
+            style.accent.g(),
+            style.accent.b(),
+            40,
+        );
         job.append(&m, 0.0, mf);
     }
     if !after.is_empty() {
@@ -5204,6 +5395,10 @@ struct MascotWatch {
     highlights: usize,
     had_error: bool,
     primed: bool,
+    /// Active tab's scroll offset last frame; diffs drive the
+    /// mascot's scroll-sway for wheel, trackpad, keyboard and
+    /// scrollbar alike (only when the PDF actually moves).
+    scroll_y: f32,
 }
 
 pub struct RustyPapersApp {
@@ -5376,6 +5571,9 @@ pub struct RustyPapersApp {
     session_dirty: bool,
     session_last_save: Option<std::time::Instant>,
     session_saved_fingerprint: Option<u64>,
+    /// Last pet-count write; throttles `set_pets` to
+    /// PETS_SAVE_INTERVAL_MS during a petting burst.
+    mascot_pets_last_save: Option<std::time::Instant>,
     /// Tab drag-reorder press origin (F8/M7).
     tab_drag_origin: Option<egui::Pos2>,
     /// Self-test livelock guard (L17): (step, since when).
@@ -5818,8 +6016,15 @@ impl RustyPapersApp {
         let selftest_enabled = session.selftest_enabled();
         let show_mascot = session.show_mascot();
         let mascot_pets = session.pets();
-        let highlight_color =
-            HighlightColor::from_str(session.highlight_color()).unwrap_or(HighlightColor::Yellow);
+        let mascot_placement = session.mascot_placement();
+        let mascot_peek = session.mascot_peek();
+        // ADR-097: new highlights default to Rust. A stored
+        // legacy colour (pre-rust swatch set) maps to Rust too —
+        // old annotations keep their stored colours untouched.
+        let highlight_color = match HighlightColor::from_str(session.highlight_color()) {
+            Ok(c) if annotations::HIGHLIGHT_COLORS.contains(&c) => c,
+            _ => HighlightColor::Rust,
+        };
         cc.egui_ctx.set_visuals(app_visuals(dark_mode));
         apply_type_tokens(&cc.egui_ctx);
         // Self-test start step: the v6 restore run
@@ -5922,6 +6127,8 @@ impl RustyPapersApp {
                 let now = cc.egui_ctx.input(|i| i.time);
                 let mut m = Mascot::new(mascot_pets, now);
                 m.enabled = show_mascot;
+                m.placement = mascot_placement_from_saved(mascot_placement);
+                m.peek = mascot_peek;
                 m
             },
             show_mascot,
@@ -5960,6 +6167,7 @@ impl RustyPapersApp {
             session_dirty: false,
             session_last_save: None,
             session_saved_fingerprint: None,
+            mascot_pets_last_save: None,
             tab_drag_origin: None,
             selftest_step_since: None,
             undo_stack: Vec::new(),
@@ -6236,7 +6444,17 @@ impl RustyPapersApp {
         let mut h = DefaultHasher::new();
         self.active.hash(&mut h);
         self.dark_mode.hash(&mut h);
-        self.mascot.pets.hash(&mut h);
+        // Pets deliberately NOT hashed: the count changes per click
+        // and is not part of the tab snapshot, so hashing it made
+        // every pet mark the session dirty and rewrite the whole
+        // snapshot on the 250 ms debounce throughout a burst. Pets
+        // persist separately on the PETS_SAVE_INTERVAL_MS cadence
+        // (and forced on exit) — see save_mascot_state_now.
+        self.mascot.peek.hash(&mut h);
+        // Placement kind only: free coordinates change every drag
+        // frame and persist on pointer release (maybe_save_session),
+        // like the rail width, instead of rewriting per frame.
+        matches!(self.mascot.placement, MascotPlacement::Free(_)).hash(&mut h);
         (self.theme as u8).hash(&mut h);
         for t in &self.tabs {
             t.id.hash(&mut h);
@@ -6282,9 +6500,12 @@ impl RustyPapersApp {
     }
 
     /// Write the session now, unconditionally (F5): exit, window
-    /// close, and the self-test's explicit force-save. Errors toast
-    /// (queued — no ctx needed) instead of vanishing.
-    fn save_session_now(&mut self) {
+    /// close, and the self-test's explicit force-save pass
+    /// `force_pets = true` so the pet count is never lost on a
+    /// clean quit; the debounced mid-session save passes false and
+    /// pets keep their slower cadence. Errors toast (queued — no
+    /// ctx needed) instead of vanishing.
+    fn save_session_now(&mut self, force_pets: bool) {
         // Bypass the debounce, not the change check: writing an
         // unchanged session on exit would resurrect a session file
         // deleted under the running app (the GUI script's pkill +
@@ -6312,14 +6533,48 @@ impl RustyPapersApp {
                 self.pending_toast = Some(format!("Session NOT saved: {e}"));
             }
         }
-        // Rusty pet count (ADR-096): persisted with the session.
-        if self.session.pets() != self.mascot.pets {
+        self.save_mascot_state_now(force_pets);
+        self.save_rail_width_now();
+    }
+
+    /// Persist Rusty's pet count, placement and peek preference
+    /// when they moved (ADR-096). Placement/peek write promptly
+    /// (free-drag coordinates land here on pointer release via
+    /// `maybe_save_session`); the pet count writes at most every
+    /// PETS_SAVE_INTERVAL_MS unless `force_pets` (exit/close), so
+    /// rapid petting cannot turn into a per-click fsync storm.
+    /// Returns ms until a pending pet-count write is due, if any,
+    /// so the caller can schedule the repaint that lands it.
+    fn save_mascot_state_now(&mut self, force_pets: bool) -> Option<u128> {
+        let pets_changed = self.session.pets() != self.mascot.pets;
+        let since_pets = self.mascot_pets_last_save.map(|t| t.elapsed().as_millis());
+        let mut pets_wait = None;
+        if (force_pets && pets_changed) || pets_save_due(pets_changed, since_pets) {
+            // Stamp before writing: on error the retry waits for
+            // the next cadence tick (or exit) instead of toasting
+            // every frame.
+            self.mascot_pets_last_save = Some(std::time::Instant::now());
             if let Err(e) = self.session.set_pets(self.mascot.pets) {
                 eprintln!("[session] save failed: {e}");
                 self.pending_toast = Some(format!("Session NOT saved: {e}"));
             }
+        } else if pets_changed {
+            pets_wait = Some(PETS_SAVE_INTERVAL_MS.saturating_sub(since_pets.unwrap_or(0)));
         }
-        self.save_rail_width_now();
+        let placement = mascot_placement_to_saved(self.mascot.placement);
+        if self.session.mascot_placement() != placement {
+            if let Err(e) = self.session.set_mascot_placement(placement) {
+                eprintln!("[session] save failed: {e}");
+                self.pending_toast = Some(format!("Session NOT saved: {e}"));
+            }
+        }
+        if self.session.mascot_peek() != self.mascot.peek {
+            if let Err(e) = self.session.set_mascot_peek(self.mascot.peek) {
+                eprintln!("[session] save failed: {e}");
+                self.pending_toast = Some(format!("Session NOT saved: {e}"));
+            }
+        }
+        pets_wait
     }
 
     /// Persist the laid-out rail width when it moved (ADR-021).
@@ -6352,7 +6607,7 @@ impl RustyPapersApp {
         }
         let since = self.session_last_save.map(|t| t.elapsed().as_millis());
         if session_save_due(self.session_dirty, since) {
-            self.save_session_now();
+            self.save_session_now(false);
         } else if self.session_dirty {
             let wait = SESSION_SAVE_DEBOUNCE_MS.saturating_sub(since.unwrap_or(0));
             ctx.request_repaint_after(std::time::Duration::from_millis(wait as u64 + 1));
@@ -6362,6 +6617,13 @@ impl RustyPapersApp {
         // any later frame with the pointer up) writes it once.
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.save_rail_width_now();
+            // Rusty's free-drag coordinates likewise persist once
+            // the pointer is up, not on every drag frame. The pet
+            // count rides its slower cadence; schedule the repaint
+            // that lands a pending count even if input stops.
+            if let Some(wait) = self.save_mascot_state_now(false) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(wait as u64 + 1));
+            }
         }
     }
 
@@ -7376,6 +7638,9 @@ impl RustyPapersApp {
             let _ = tx.send(res);
         });
         self.ocr_job = Some((src, rx));
+        // Rusty gets his laptop out while OCR runs (Working mood).
+        let t = ctx.input(|i| i.time);
+        self.mascot.notify(MascotEvent::OcrStart, t);
         self.push_toast(ctx, "OCR running in the background", false);
         ctx.request_repaint();
     }
@@ -7691,9 +7956,14 @@ impl RustyPapersApp {
         self.set_sidebar_collapsed(collapsed);
     }
 
-    fn set_show_mascot(&mut self, on: bool) {
+    fn set_show_mascot(&mut self, on: bool, t: f64) {
         self.show_mascot = on;
-        self.mascot.enabled = on;
+        // Off = fully disabled (no timers/hooks/repaints); on =
+        // timers reset so nothing fires instantly (see mascot.rs).
+        self.mascot.set_enabled(on, t);
+        // Re-prime the observer so re-enabling doesn't fire a
+        // burst of synthetic events from the stale snapshot.
+        self.mascot_watch.primed = false;
         if let Err(e) = self.session.set_show_mascot(on) {
             eprintln!("[session] settings save failed: {e}");
             self.pending_toast = Some(format!("Settings NOT saved: {e}"));
@@ -7702,7 +7972,7 @@ impl RustyPapersApp {
 
     /// Mascot event observer (ADR-096): diffs this frame against
     /// the last and fires the integration-notes events. Called
-    /// once per frame before `mascot.show`. The first frame only
+    /// once per frame before `mascot.update`. The first frame only
     /// primes the snapshot (launch greeting is Mascot::new's
     /// Excited, not a burst of synthetic events).
     fn mascot_observe(&mut self, ctx: &egui::Context) {
@@ -7734,13 +8004,33 @@ impl RustyPapersApp {
             w.find_query = find_query;
             w.highlights = highlights;
             w.had_error = had_error;
+            w.scroll_y = self
+                .tabs
+                .get(self.active)
+                .map(|tab| tab.scroll_offset.y)
+                .unwrap_or(0.0);
             w.primed = true;
             return;
         }
-        let scroll_dy = ctx.input(|i| i.smooth_scroll_delta.y);
-        if scroll_dy != 0.0 {
-            self.mascot.notify(MascotEvent::Scroll(scroll_dy), t);
+        // Scroll-sway feed: diff the active tab's real scroll offset
+        // so keyboard paging and scrollbar drags count too, and
+        // wheel ticks at the document end (no movement) don't.
+        // Offset grows scrolling down; mascot delta is egui-style
+        // (negative = down), hence the sign flip. Tab switches and
+        // zoom re-layouts move the offset without scrolling, so
+        // they reset the baseline instead of firing.
+        let scroll_y = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.scroll_offset.y)
+            .unwrap_or(0.0);
+        if tab_id == w.tab_id && (zoom_pct - w.zoom_pct).abs() <= 0.5 {
+            let moved = scroll_y - w.scroll_y;
+            if moved.abs() > 0.5 {
+                self.mascot.notify(MascotEvent::Scroll(-moved), t);
+            }
         }
+        w.scroll_y = scroll_y;
         if tab_id != w.tab_id {
             if w.tab_id.is_some() && tab_id.is_some() {
                 self.mascot.notify(MascotEvent::TabChange, t);
@@ -7763,6 +8053,10 @@ impl RustyPapersApp {
             } else {
                 w.find_pending_since = None;
             }
+        }
+        if self.global.scanning {
+            // Long global scan: Rusty works on his laptop meanwhile.
+            self.mascot.notify(MascotEvent::Working, t);
         }
         if let Some(since) = w.find_pending_since {
             // Settled: debounce window passed and no global scan
@@ -9932,7 +10226,7 @@ impl RustyPapersApp {
             self.set_selftest_enabled(selftest);
         }
         if mascot_on != self.show_mascot {
-            self.set_show_mascot(mascot_on);
+            self.set_show_mascot(mascot_on, ctx.input(|i| i.time));
         }
         if color != self.highlight_color {
             self.set_highlight_color(color);
@@ -10348,6 +10642,9 @@ impl RustyPapersApp {
                                 SearchAction::RunOrNext
                             };
                         }
+                        if self.global.scanning {
+                            gear_spinner(ui, self.dark_mode);
+                        }
                         if !count.is_empty() {
                             ui.label(&count);
                         }
@@ -10485,7 +10782,7 @@ impl RustyPapersApp {
 
     /// ADR-074: split chrome painted after both panes, so the pane
     /// fills cannot cover it. Each pane gets a name chip ("Left ·
-    /// file.pdf", pine when focused) and the divider gets a visible
+    /// file.pdf", accent when focused) and the divider gets a visible
     /// 8px handle with a three-dot grip — the stock resize seam is
     /// a 1px line.
     fn paint_split_chrome(
@@ -10501,7 +10798,7 @@ impl RustyPapersApp {
             let title = ellipsize_middle(&self.tabs[idx].title, 28);
             let text = format!("{side} \u{00b7} {title}");
             let color = if focused {
-                accent_color(dark)
+                accent_text_color(dark)
             } else {
                 ink2_color(dark)
             };
@@ -10578,8 +10875,9 @@ impl RustyPapersApp {
                         "Scanned PDF: no text layer, so search and selection are unavailable.",
                     );
                     if running {
+                        gear_spinner(ui, self.dark_mode);
                         ui.label("OCR running\u{2026}");
-                    } else if ui.small_button("Run OCR").clicked() {
+                    } else if primary_button(ui, "Run OCR", self.dark_mode, true).clicked() {
                         ocr_request = Some(tab_path.clone());
                     }
                     if ui.small_button("Dismiss").clicked() {
@@ -11445,7 +11743,7 @@ impl RustyPapersApp {
                 15.0,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 200),
             );
-            painter.circle_stroke(anchor, 15.0, Stroke::new(2.0, PINE));
+            painter.circle_stroke(anchor, 15.0, Stroke::new(2.0, ACCENT_LIGHT));
             let up = vec![
                 egui::pos2(anchor.x, anchor.y - 11.0),
                 egui::pos2(anchor.x - 5.0, anchor.y - 4.0),
@@ -11456,8 +11754,12 @@ impl RustyPapersApp {
                 egui::pos2(anchor.x - 5.0, anchor.y + 4.0),
                 egui::pos2(anchor.x + 5.0, anchor.y + 4.0),
             ];
-            painter.add(egui::Shape::convex_polygon(up, PINE, Stroke::NONE));
-            painter.add(egui::Shape::convex_polygon(down, PINE, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(up, ACCENT_LIGHT, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(
+                down,
+                ACCENT_LIGHT,
+                Stroke::NONE,
+            ));
         }
         // Viewport centre in SCREEN coordinates (allocated rects are
         // screen coords: the content Ui sits at inner_rect.min -
@@ -11660,7 +11962,7 @@ impl eframe::App for RustyPapersApp {
     fn on_exit(&mut self) {
         // Unconditional (F5): the debounce window must not lose
         // the last state on a clean quit.
-        self.save_session_now();
+        self.save_session_now(true);
     }
 
     /// Background of any pixel no panel paints (ADR-015, bug 1):
@@ -11701,6 +12003,15 @@ impl eframe::App for RustyPapersApp {
         // Every panel paints over this.
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
+        // Rusty the crab (ADR-096): observer events land, then the
+        // mascot ticks (mood/peek/activity) before any drawing.
+        // He is drawn docked in the sidebar's bottom panel and/or
+        // floating at the end of the frame, per his placement.
+        if self.show_mascot {
+            self.mascot_observe(&ctx);
+            self.mascot.suppressed = self.fullscreen;
+            self.mascot.update(&ctx);
+        }
         // --- scripted self-test driver (env-gated, see struct docs) -------
         // Pacing gate: with PDFVIEWER_SELFTEST_DELAY_MS set, hold each
         // step on screen for that long so the run is watchable.
@@ -12461,7 +12772,7 @@ impl eframe::App for RustyPapersApp {
                 38 => {
                     // Explicit force-save: the file is read back
                     // immediately below, debounce must not defer it.
-                    self.save_session_now();
+                    self.save_session_now(true);
                     let path = self.session.path().to_path_buf();
                     match std::fs::read_to_string(&path) {
                         Ok(text) => match serde_json::from_str::<crate::session::Session>(&text) {
@@ -22514,7 +22825,7 @@ impl eframe::App for RustyPapersApp {
                         || stroke.map(|s| s.color) != Some(match_current_outline_color(dark))
                     {
                         eprintln!(
-                            "[selftest] step146 FAIL: current style fill={fill:?} stroke={stroke:?} is not match-cur + pine outline"
+                            "[selftest] step146 FAIL: current style fill={fill:?} stroke={stroke:?} is not match-cur + accent outline"
                         );
                     }
                     if fill != gfill {
@@ -25229,7 +25540,7 @@ impl eframe::App for RustyPapersApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.save_session_now();
+            self.save_session_now(true);
         }
         let has_tabs = !self.tabs.is_empty();
         let focused = ctx.memory(|m| m.focused().is_some());
@@ -25930,10 +26241,10 @@ impl eframe::App for RustyPapersApp {
                         submit = Some(input.input.clone());
                     }
                     if let Some(e) = &error {
-                        ui.colored_label(Color32::RED, e);
+                        ui.colored_label(DANGER, e);
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Open").clicked() {
+                        if primary_button(ui, "Open", self.dark_mode, true).clicked() {
                             submit = Some(self.password_prompt.as_ref().unwrap().input.clone());
                         }
                         if ui.button("Cancel").clicked() {
@@ -26003,16 +26314,17 @@ impl eframe::App for RustyPapersApp {
                         submit = Some(input.input.clone());
                     }
                     if let Some(e) = live_error.as_ref().or(error.as_ref()) {
-                        ui.colored_label(Color32::RED, e);
+                        ui.colored_label(DANGER, e);
                     }
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                live_error.is_none() && !current_input.trim().is_empty(),
-                                egui::Button::new("Go"),
-                            )
-                            .on_disabled_hover_text(format!("Enter a page number 1–{n_pages}"))
-                            .clicked()
+                        if primary_button(
+                            ui,
+                            "Go",
+                            self.dark_mode,
+                            live_error.is_none() && !current_input.trim().is_empty(),
+                        )
+                        .on_disabled_hover_text(format!("Enter a page number 1–{n_pages}"))
+                        .clicked()
                         {
                             submit = Some(self.goto_prompt.as_ref().unwrap().input.clone());
                         }
@@ -26164,7 +26476,7 @@ impl eframe::App for RustyPapersApp {
                             };
                             let btn = egui::Button::new(rich)
                                 .fill(if active {
-                                    ui.visuals().widgets.active.bg_fill
+                                    surface_container_high_color(self.dark_mode)
                                 } else {
                                     Color32::TRANSPARENT
                                 })
@@ -26176,7 +26488,7 @@ impl eframe::App for RustyPapersApp {
                                 tab.path.display()
                             ));
                             if active {
-                                // Pine underline (active tab token).
+                                // Accent underline (active tab token).
                                 ui.painter().line_segment(
                                     [
                                         egui::pos2(resp.rect.left(), resp.rect.bottom()),
@@ -26385,24 +26697,24 @@ impl eframe::App for RustyPapersApp {
                                 egui::RichText::new("RustyPapers")
                                     .size(20.0)
                                     .strong()
-                                    .color(accent_color(self.dark_mode)),
+                                    .color(accent_text_color(self.dark_mode)),
                             );
                         }
                         ui.add_space(16.0);
-                        if !restorable.is_empty() {
-                            let label = format!(
-                                "Restore last session ({} doc{})",
-                                restorable.len(),
-                                if restorable.len() == 1 { "" } else { "s" }
-                            );
-                            if ui.button(label).clicked() {
-                                restore_clicked = true;
+                        // ADR-097 empty state: Open PDF is the
+                        // primary action; Restore last session (n)
+                        // sits beside it as the secondary.
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, "Open PDF", self.dark_mode, true).clicked() {
+                                open_clicked = true;
                             }
-                            ui.add_space(8.0);
-                        }
-                        if ui.button("Open PDF\u{2026}").clicked() {
-                            open_clicked = true;
-                        }
+                            if !restorable.is_empty() {
+                                let label = format!("Restore last session ({})", restorable.len());
+                                if ui.button(label).clicked() {
+                                    restore_clicked = true;
+                                }
+                            }
+                        });
                         if !recent.is_empty() {
                             ui.add_space(16.0);
                             for (i, p) in recent.iter().take(6).enumerate() {
@@ -26459,7 +26771,7 @@ impl eframe::App for RustyPapersApp {
                         });
                         if let Some(e) = &self.error {
                             ui.add_space(12.0);
-                            ui.colored_label(Color32::RED, e);
+                            ui.colored_label(DANGER, e);
                         }
                     });
                 });
@@ -26485,8 +26797,11 @@ impl eframe::App for RustyPapersApp {
                     self.open_pdf(decoded);
                 }
             }
-            self.mascot_observe(&ctx);
-            self.mascot.show(&ctx);
+            // Empty state: bottom-dock and floating Rusty show;
+            // sidebar-docked is hidden (no sidebar here).
+            if self.show_mascot {
+                self.mascot.show_floating(&ctx);
+            }
             self.maybe_save_session(&ctx);
             return;
         }
@@ -26764,7 +27079,7 @@ impl eframe::App for RustyPapersApp {
                                             )
                                             .on_hover_text("Jump to this match");
                                         if is_current {
-                                            // Pine outline, both scopes.
+                                            // Accent outline, both scopes.
                                             ui.painter().rect_stroke(
                                                 resp.rect,
                                                 4.0,
@@ -26796,7 +27111,7 @@ impl eframe::App for RustyPapersApp {
                                         font_id,
                                         text_color: ui.visuals().text_color(),
                                         weak_color: ui.visuals().weak_text_color(),
-                                        pine: accent_color(self.dark_mode),
+                                        accent: accent_text_color(self.dark_mode),
                                     };
                                     let current = self.tabs[self.active].search.current;
                                     for (page, c, first_idx, snippet) in &groups {
@@ -26944,7 +27259,7 @@ impl eframe::App for RustyPapersApp {
         let mut open_goto_sidebar = false;
         let mut note_edit_action: Option<(u64, String)> = None;
         // Icon rail (44px, always when not fullscreen): T/O/N/B
-        // 36px targets, active = pine 3px left bar, collapse
+        // 36px targets, active = accent 3px left bar, collapse
         // chevron at the bottom. Clicking the active tab collapses
         // the panel to the rail; clicking another expands to it.
         let mut rail_rect = egui::Rect::NOTHING;
@@ -27025,7 +27340,7 @@ impl eframe::App for RustyPapersApp {
                                 toolbar_count += 1;
                                 // One toggle adds and removes the
                                 // current page's bookmark: filled
-                                // ribbon + pine when this page is marked.
+                                // ribbon + accent when this page is marked.
                                 if rail_item(
                                     ui,
                                     if marked {
@@ -27179,7 +27494,7 @@ impl eframe::App for RustyPapersApp {
             if pins_window_request {
                 self.pins_open = true;
             }
-            // ADR-067: one pine 3px bar slides to the active rail tab
+            // ADR-067: one accent 3px bar slides to the active rail tab
             // (shared curve, 120 ms) instead of appearing per button.
             if let Some((_, r)) = rail_btn_rects.iter().find(|(t, _)| *t == cur) {
                 let now = ctx.input(|i| i.time);
@@ -27246,6 +27561,35 @@ impl eframe::App for RustyPapersApp {
                     )
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 16.0).max(40.0));
+                        // Rusty dock (ADR-096): reserve the sidebar's
+                        // bottom strip first, so the panel content
+                        // above gets the remaining height. Only
+                        // while he is shown and docked — floating or
+                        // disabled leaves no blank strip behind.
+                        if self.show_mascot
+                            && self.mascot.placement == MascotPlacement::Sidebar
+                        {
+                            egui::Panel::bottom("rusty_dock")
+                                .resizable(false)
+                                .exact_size(104.0)
+                                .frame(
+                                    egui::Frame::new()
+                                        .fill(surface_container_low_color(self.dark_mode))
+                                        .inner_margin(egui::Margin::symmetric(0, 4)),
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(
+                                            ((ui.available_width() - 140.0) / 2.0).max(0.0),
+                                        );
+                                        self.mascot.show_docked(ui);
+                                    });
+                                });
+                        } else if self.show_mascot {
+                            // Floating: keep the sidebar bounds fresh
+                            // so dropping him back here re-docks.
+                            self.mascot.note_sidebar_rect(ui.max_rect());
+                        }
                         let cur = self.tabs[self.active].left_tab;
                         ui.horizontal(|ui| {
                             ui.heading(match cur {
@@ -27476,11 +27820,11 @@ impl eframe::App for RustyPapersApp {
                                                         thumb_placeholder_color(false),
                                                     );
                                                 }
-                                                // Viewport indicator: translucent pine over the
+                                                // Viewport indicator: translucent accent over the
                                                 // part of this thumbnail that is currently
                                                 // visible in the main view — mid-page positions
                                                 // included, not just whole pages. In dark mode
-                                                // the light teal (ADR-026): pine over an
+                                                // the dark accent (ADR-026/097): accent over an
                                                 // inverted thumbnail disappears.
                                                 if let Some(ov) = overlay {
                                                     let (ov_fill, ov_stroke) =
@@ -27967,7 +28311,7 @@ impl eframe::App for RustyPapersApp {
                             status_action = ToolbarAction::ZoomIn;
                         }
                         if let Some(e) = &self.error {
-                            ui.colored_label(Color32::RED, e);
+                            ui.colored_label(DANGER, e);
                         }
                         if let Some(n) = &self.export_notice {
                             let hover = self
@@ -28054,7 +28398,7 @@ impl eframe::App for RustyPapersApp {
                         let label_text = if dragging {
                             egui::RichText::new(&label)
                                 .strong()
-                                .color(accent_color(self.dark_mode))
+                                .color(accent_text_color(self.dark_mode))
                         } else {
                             egui::RichText::new("")
                         };
@@ -28086,41 +28430,59 @@ impl eframe::App for RustyPapersApp {
                                 accent_color(self.dark_mode),
                             );
                         }
+                        // ADR-097: ticks are shape-coded, never
+                        // colour-only — bookmark = accent
+                        // ribbon-notch, highlight = amber square,
+                        // search hit = orange dot.
                         for (t, kind) in &scrub_ticks {
                             let x = track.left() + t * track.width();
-                            let color = match kind {
-                                0 => accent_color(self.dark_mode),
-                                1 => Color32::from_rgb(0xff, 0xd7, 0x5e),
-                                _ => Color32::from_rgb(0xff, 0x9f, 0x1c),
-                            };
-                            painter.line_segment(
-                                [
-                                    egui::pos2(x, track.top() - 3.0),
-                                    egui::pos2(x, track.bottom() + 3.0),
-                                ],
-                                Stroke::new(2.0, color),
-                            );
+                            let cy = track.center().y;
+                            match kind {
+                                0 => {
+                                    let ribbon = vec![
+                                        egui::pos2(x - 3.0, cy - 6.0),
+                                        egui::pos2(x + 3.0, cy - 6.0),
+                                        egui::pos2(x + 3.0, cy + 5.0),
+                                        egui::pos2(x, cy + 2.0),
+                                        egui::pos2(x - 3.0, cy + 5.0),
+                                    ];
+                                    painter.add(egui::Shape::convex_polygon(
+                                        ribbon,
+                                        accent_color(self.dark_mode),
+                                        Stroke::NONE,
+                                    ));
+                                }
+                                1 => {
+                                    painter.rect_filled(
+                                        egui::Rect::from_center_size(
+                                            egui::pos2(x, cy),
+                                            egui::vec2(6.0, 6.0),
+                                        ),
+                                        0.0,
+                                        Color32::from_rgb(0xff, 0xd7, 0x5e),
+                                    );
+                                }
+                                _ => {
+                                    painter.circle_filled(
+                                        egui::pos2(x, cy),
+                                        3.0,
+                                        Color32::from_rgb(0xff, 0x9f, 0x1c),
+                                    );
+                                }
+                            }
                         }
                         let thumb = egui::Rect::from_center_size(
                             egui::pos2(cx, rect.center().y),
                             egui::vec2(SCRUB_THUMB_W, SCRUB_THUMB_H),
                         );
+                        // Scrub thumb is accent-filled (ADR-097);
+                        // hover/drag move to accent-strong.
                         let thumb_fill = if resp.dragged() || resp.hovered() {
-                            state_layer_color(
-                                surface_container_high_color(self.dark_mode),
-                                self.dark_mode,
-                                resp.dragged(),
-                            )
+                            accent_strong_color(self.dark_mode)
                         } else {
-                            surface_container_high_color(self.dark_mode)
+                            accent_color(self.dark_mode)
                         };
                         painter.rect_filled(thumb, 4.0, thumb_fill);
-                        painter.rect_stroke(
-                            thumb,
-                            4.0,
-                            Stroke::new(1.5, accent_color(self.dark_mode)),
-                            egui::StrokeKind::Middle,
-                        );
                         if resp.hovered() || resp.dragged() {
                             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
@@ -28297,11 +28659,11 @@ impl eframe::App for RustyPapersApp {
             }
         }
         self.show_selection_popover(&ctx);
-        // Rusty the crab (ADR-096): after all main panels, every
-        // frame. Observer first so this frame's events land
-        // before he is drawn.
-        self.mascot_observe(&ctx);
-        self.mascot.show(&ctx);
+        // Rusty the crab (ADR-096): overlay copy after all main
+        // panels (bottom dock / floating; no-op in the sidebar).
+        if self.show_mascot {
+            self.mascot.show_floating(&ctx);
+        }
         // The exit-fullscreen button draws above the has_tabs gate
         // (F9), so it exists in the empty state too.
         // Persist the session if anything changed this frame (open /
@@ -29239,19 +29601,19 @@ mod tests {
     #[test]
     fn thumb_current_border_is_stronger_than_overlay() {
         // The current page's border must be visibly stronger than the
-        // 1.0pt viewport-overlay outline (Mistral Tier 2): 2.0pt pine,
+        // 1.0pt viewport-overlay outline (Mistral Tier 2): 2.0pt accent,
         // and non-current thumbnails get no border at all — only the
         // overlay outline when visible — so the current page is
         // unambiguous in the rail. In dark mode the same 2.0pt width
-        // in the light teal (ADR-026): pine on a dark thumbnail
+        // dark accent in dark mode (ADR-026/097)
         // disappears.
         let border = thumb_current_border_stroke(false);
         assert_eq!(border.width, 2.0);
-        assert_eq!(border.color, PINE);
+        assert_eq!(border.color, ACCENT_LIGHT);
         assert!(border.width > 1.0);
         let dark_border = thumb_current_border_stroke(true);
         assert_eq!(dark_border.width, 2.0);
-        assert_eq!(dark_border.color, PINE_LIGHT);
+        assert_eq!(dark_border.color, ACCENT_DARK);
     }
 
     #[test]
@@ -29706,8 +30068,8 @@ mod tests {
     }
 
     #[test]
-    fn find_group_row_job_has_pine_header_and_match_span() {
-        let pine = egui::Color32::from_rgb(0x0c, 0x3b, 0x3c);
+    fn find_group_row_job_has_accent_header_and_match_span() {
+        let accent = ACCENT_LIGHT;
         let job = find_group_row_job(
             2,
             3,
@@ -29717,7 +30079,7 @@ mod tests {
                 font_id: egui::FontId::default(),
                 text_color: egui::Color32::BLACK,
                 weak_color: egui::Color32::GRAY,
-                pine,
+                accent,
             },
         );
         assert!(
@@ -29730,33 +30092,35 @@ mod tests {
             "job text was {:?}",
             job.text
         );
-        // Exactly two spans carry the pine colour: the header and the
+        // Exactly two spans carry the accent colour: the header and the
         // match itself (the "\n" is weak, the rest is the text colour).
-        let pine_spans = job
+        let accent_spans = job
             .sections
             .iter()
-            .filter(|s| s.format.color == pine)
+            .filter(|s| s.format.color == accent)
             .count();
-        assert_eq!(pine_spans, 2, "pine spans were {pine_spans}");
+        assert_eq!(accent_spans, 2, "accent spans were {accent_spans}");
     }
 
     #[test]
     fn v28_zone_geometry_and_tokens() {
         // GLM layout zones are exact constants the panels use.
-        assert_eq!(TAB_STRIP_H, 40.0);
-        assert_eq!(TOOLBAR_H, 40.0);
+        assert_eq!(TAB_STRIP_H, 36.0);
+        assert_eq!(TOOLBAR_H, 36.0);
         assert_eq!(ICON_RAIL_W, 64.0);
         assert_eq!(SIDE_PANEL_W, 240.0);
         assert_eq!(DRAWER_W, 320.0);
         assert_eq!(STATUS_H, 28.0);
-        // Paper canvas + pine identity, both themes.
+        assert_eq!(SCRUB_BAR_H, 24.0);
+        assert_eq!(FIND_BAR_H, 40.0);
+        // Paper canvas + accent identity, both themes.
         assert_eq!(canvas_color(false), Color32::from_rgb(0xe3, 0xdf, 0xd4));
         assert_ne!(canvas_color(true), canvas_color(false));
-        assert_eq!(accent_color(false), PINE);
+        assert_eq!(accent_color(false), ACCENT_LIGHT);
         assert_ne!(ink_color(false), ink2_color(false));
         assert_ne!(hairline_color(false), hairline_color(true));
         // Tonal surfaces (ADR-053/064): never pure black/white;
-        // state layers move (light: toward pine; dark: neutral
+        // state layers move (light: toward accent; dark: neutral
         // derived steps). Light tiers are distinct; dark tiers
         // repeat only where the sampled reference repeats
         // (surface == container-low == sidebar #1d1d1d).
@@ -29879,6 +30243,101 @@ mod tests {
             assert!(ratio(ink_color(false), tier) >= 4.5);
             assert!(ratio(ink2_color(false), tier) >= 4.5);
         }
+    }
+
+    #[test]
+    fn rust_accent_pairings_clear_aa_adr097() {
+        // ADR-097 brand tokens pinned exactly, surfaces unchanged.
+        assert_eq!(ACCENT_LIGHT, Color32::from_rgb(0xc6, 0x3c, 0x10));
+        assert_eq!(ACCENT_DARK, Color32::from_rgb(0xff, 0x7a, 0x33));
+        assert_eq!(ACCENT_HC, Color32::from_rgb(0xff, 0x91, 0x00));
+        assert_eq!(
+            accent_strong_color(false),
+            Color32::from_rgb(0xa3, 0x30, 0x0c)
+        );
+        assert_eq!(
+            accent_strong_color(true),
+            Color32::from_rgb(0xf4, 0x51, 0x1e)
+        );
+        assert_eq!(DANGER, Color32::from_rgb(0xe5, 0x39, 0x35));
+        // match token #ffd75e at 140 alpha (premultiplied storage
+        // rounds the blue channel by one on the way back).
+        assert_eq!(match_all_color().a(), 140);
+        // WCAG contrast ratio helper (same maths as the zone test).
+        let lum = |c: Color32| {
+            let f = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        };
+        let ratio = |a: Color32, b: Color32| {
+            let (la, lb) = (lum(a), lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+        // Primary button label on fill, rest + hover, both themes.
+        for dark in [false, true] {
+            for hot in [false, true] {
+                let (fill, text) = primary_button_colors(dark, hot);
+                assert!(
+                    ratio(text, fill) >= 4.5,
+                    "primary dark={dark} hot={hot}: {:.2}",
+                    ratio(text, fill)
+                );
+            }
+        }
+        // High-contrast primary: black on strong, black on accent.
+        assert!(ratio(Color32::BLACK, ACCENT_STRONG_HC) >= 4.5);
+        assert!(ratio(Color32::BLACK, ACCENT_HC) >= 4.5);
+        assert!(ratio(ACCENT_HC, Color32::from_rgb(0x14, 0x14, 0x14)) >= 4.5);
+        // Accent text (chips/links/rail) AA on chrome tiers and on
+        // accent-wash composited over the container tier.
+        let composite = |fg: Color32, bg: Color32| {
+            let a = fg.a() as f32 / 255.0;
+            let mix = |f: u8, b: u8| (f as f32 * a + b as f32 * (1.0 - a)).round() as u8;
+            Color32::from_rgb(
+                mix(fg.r(), bg.r()),
+                mix(fg.g(), bg.g()),
+                mix(fg.b(), bg.b()),
+            )
+        };
+        for dark in [false, true] {
+            for tier in [
+                surface_color(dark),
+                surface_container_low_color(dark),
+                surface_container_color(dark),
+                surface_container_high_color(dark),
+                composite(accent_wash_color(dark), surface_container_color(dark)),
+            ] {
+                assert!(
+                    ratio(accent_text_color(dark), tier) >= 4.5,
+                    "accent text dark={dark} on {tier:?}: {:.2}",
+                    ratio(accent_text_color(dark), tier)
+                );
+            }
+            // Non-text accent (bars/rings/thumb/underline) >= 3:1
+            // on the container tier it sits on.
+            assert!(ratio(accent_color(dark), surface_container_color(dark)) >= 3.0);
+            assert!(ratio(accent_color(dark), canvas_color(dark)) >= 3.0);
+        }
+        // Focus ring: 2px accent, 3px white in high contrast.
+        assert_eq!(focus_ring(false).width, 2.0);
+        assert_eq!(focus_ring(false).color, ACCENT_LIGHT);
+        assert_eq!(focus_ring(true).color, ACCENT_DARK);
+        // Highlight swatches: Rust first/default, exact spec order.
+        assert_eq!(annotations::HIGHLIGHT_COLORS[0], HighlightColor::Rust);
+        assert_eq!(
+            annotations::HIGHLIGHT_COLORS.map(|c| c.label()),
+            ["Rust", "Amber", "Moss", "Sky", "Plum", "Slate"]
+        );
+        assert_eq!(
+            HighlightColor::Rust.stroke_color(),
+            Color32::from_rgb(0xf4, 0x51, 0x1e)
+        );
     }
 
     #[test]
@@ -30038,7 +30497,7 @@ mod tests {
 
     #[test]
     fn match_highlight_style_current_is_stronger() {
-        // One look in both scopes: current = match-cur fill + pine
+        // One look in both scopes: current = match-cur fill + accent
         // outline; dim = match fill, no outline.
         for dark in [false, true] {
             let (cur_fill, cur_stroke) = match_highlight_style(true, dark);
@@ -30052,12 +30511,12 @@ mod tests {
             );
             assert!(dim_stroke.is_none());
         }
-        assert_eq!(match_current_outline_color(false), PINE);
+        assert_eq!(match_current_outline_color(false), ACCENT_LIGHT);
     }
     #[test]
     fn find_styles_are_unified_across_scopes() {
         // v28: one drawer, one look — the current match is
-        // match-cur + pine outline whichever scope produced it.
+        // match-cur + accent outline whichever scope produced it.
         for dark in [false, true] {
             let (cur, stroke) = match_highlight_style(true, dark);
             assert_eq!(cur, match_current_color(dark));
@@ -30102,9 +30561,9 @@ mod tests {
         // ADR-026 audit, pinned: every overlay colour that sits on a
         // page must stay distinguishable in dark mode — a colour that
         // is dark-on-light becomes light-on-dark, and the accent
-        // switches from pine to the light teal.
-        assert_eq!(accent_color(false), PINE);
-        assert_eq!(accent_color(true), PINE_LIGHT);
+        // switches from the light accent to the dark accent.
+        assert_eq!(accent_color(false), ACCENT_LIGHT);
+        assert_eq!(accent_color(true), ACCENT_DARK);
         assert_ne!(accent_color(true), accent_color(false));
         // Selection: the dark fill is brighter AND more opaque than
         // the light one (light blue at 110 alpha over near-black is
@@ -30118,7 +30577,7 @@ mod tests {
         let (dark_fill, dark_stroke) = viewport_overlay_colors(true);
         assert_ne!(dark_fill, light_fill);
         assert_ne!(dark_stroke.color, light_stroke.color);
-        assert_eq!(dark_stroke.color, PINE_LIGHT);
+        assert_eq!(dark_stroke.color, ACCENT_DARK);
         // Slabs: the dark pending-page slab is the dark page-surface
         // token, not white (a white flash in a dark view).
         assert_eq!(page_slab_color(false), Color32::from_rgb(0xfc, 0xfa, 0xf5));
@@ -30723,7 +31182,7 @@ mod tests {
         // The pill and its modes are deleted; the toolbar is the
         // only command surface and it carries exactly 7 controls
         // (asserted live in selftest step 160).
-        assert_eq!(TOOLBAR_H, 40.0);
+        assert_eq!(TOOLBAR_H, 36.0);
         assert_eq!(STATUS_H, 28.0);
     }
 
@@ -31007,6 +31466,21 @@ mod tests {
         assert!(!session_save_due(true, Some(249)));
         assert!(session_save_due(true, Some(250)));
         assert!(session_save_due(true, Some(10_000)));
+    }
+
+    #[test]
+    fn pets_save_cadence_boundary() {
+        // Unchanged count never writes, however long since last.
+        assert!(!pets_save_due(false, None));
+        assert!(!pets_save_due(false, Some(60_000)));
+        // First pet after launch writes promptly.
+        assert!(pets_save_due(true, None));
+        // A burst inside the interval writes nothing more...
+        assert!(!pets_save_due(true, Some(0)));
+        assert!(!pets_save_due(true, Some(1_999)));
+        // ...until the 2 s cadence tick.
+        assert!(pets_save_due(true, Some(2_000)));
+        assert!(pets_save_due(true, Some(60_000)));
     }
 
     #[test]

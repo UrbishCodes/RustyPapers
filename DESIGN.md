@@ -7,7 +7,7 @@ contrast (ADR-065), R-rotate removal (ADR-066), motion (ADR-067),
 tab identity (ADR-068), custom title bar (ADR-069), readouts
 (ADR-070), rail captions (ADR-071), window size (ADR-072), chips
 (ADR-073), split chrome (ADR-074), typed-text routing (ADR-075),
-find scope chip (ADR-076).
+find scope chip (ADR-076), rust identity (ADR-097).
 One chrome;
 the pill and chrome modes are deleted.
 
@@ -28,18 +28,18 @@ the pill and chrome modes are deleted.
   (ADR-094): minimise, maximise/restore, close; close turns red on
   hover. The empty strip between them drags the window.
   Edges and corners resize (6 px grips).
-- Title row (40 px): tabs, +. The 7 tool controls
+- Title row (36 px, ADR-097): tabs, +. The 7 tool controls
   moved to the icon rail (ADR-092) so tab changes cannot push them
   out of frame: Open / Find / Mark / Fit / Dark / Split / More
   (Rotate, Export notes, Document info, Shortcuts, Settings, Print,
-  Figure pin, Figure pins). Dark and Split show on/off as a pine
+  Figure pin, Figure pins). Dark and Split show on/off as an accent-wash
   chip (ADR-073). Tools are not toolbar buttons: Select is
   the default drag, Alt+drag highlights, H highlights the selection,
   N notes it (ADR-089).
   Rotate has no key (ADR-066).
 - Icon rail 64: captioned view targets (Thumbnails, Outline, Notes;
   count as "Notes 3"), a divider, then the tool row above
-  (line icons with small captions, ADR-092). One pine 3px bar slides
+  (line icons with small captions, ADR-092). One accent 3px bar slides
   to the active tab (ADR-067/071). Collapse chevron at the bottom.
   The rail scrolls when the window is short, so nothing is clipped.
 - Side panel 240, collapsible to the rail, resizable 180-320
@@ -47,8 +47,8 @@ the pill and chrome modes are deleted.
   persists. Outline auto-syncs and scrolls into view; Notes group
   by page. Thumbnails are a single
   column at a fixed size (150pt, ADR-056 — no density setting),
-  current page pine border + viewport overlay.
-- Find (ADR-057/060/061/076/090/091/092): scope chip "This document"
+  current page accent border + viewport overlay.
+- Find (40 px, ADR-097; ADR-057/060/061/076/090/091/092): scope chip "This document"
   / "All documents", then a field, count, Next/Previous, Options
   (All documents / Match case / Show results panel). The bar is a
   bottom panel between the status strip and the scrub row, not a
@@ -92,7 +92,7 @@ the pill and chrome modes are deleted.
   popover float. At most 8 always-visible controls.
 - Bookmarks (ADR-093): no sidebar list. The rail's Mark item adds
   the current page's bookmark and removes it on the next click
-  (filled ribbon + pine when marked). Ctrl+D does the same.
+  (filled ribbon + accent when marked). Ctrl+D does the same.
 - Icon buttons (ADR-093): controls with an icon only (close, next,
   previous, options, pin delete) use the painted 26x24 icon button
   with a resting fill and hairline. Text buttons keep the same
@@ -103,19 +103,30 @@ the pill and chrome modes are deleted.
   the PDF canvas, and never over an egui widget or popover.
 
 ## Tokens
-- Colour (light/dark): canvas, page, ink, ink-2, hairline, pine
-  `#0c3b3c` (dark accent `#5fb8a6`), pine-wash, match `#ffd75e`,
-  match-cur `#ff9f1c`/`#ffb74d`, select.
+- Colour (light/dark, ADR-097 rust identity): canvas, page, ink,
+  ink-2, hairline, accent — light "Paper" `#C63C10`, dark "Shell"
+  `#FF7A33`, high-contrast `#FF9100` — accent-strong
+  `#A3300C`/`#F4511E`/`#FFB74D`, accent-wash, danger `#E53935`,
+  match `#ffd75e`, match-cur `#ff9f1c`/`#ffb74d`, select.
+  Accent applies to bars, rings, scrub thumb, links, chips,
+  active-tab underline, rail indicator and the Mark ribbon.
+  Small accent text on chrome uses accent-strong in light mode
+  so it clears AA on the beige tiers and on accent-wash
+  (unit-tested); primary buttons are accent fill with white
+  (light) / `#2E1A0F` (dark) / black on strong (high-contrast)
+  labels, hover in the accent-strong family, disabled at 40%.
+  Focus ring 2px accent (high-contrast 3px white). Loading is a
+  rotating rust gear, never pulsing dots.
 - Tonal surfaces (ADR-053, Urbish): never pure black/white.
   Material-style tiers — `surface`,
   `surface-container-low/-container/-high`, `on-surface`, state
   layers. Light (unchanged): off-white `#f7f5f0` with grey
   tiers `#f1eee7`/`#eae6dc`/`#e2ddd1`, canvas `#e3dfd4`, page
-  paper `#fcfaf5`, hover/pressed pine overlay 8%/12%.
+  paper `#fcfaf5`, hover/pressed accent overlay 8%/12%.
   Dark (ADR-064): sampled programmatically from Urbish's
   Folio dark-theme reference screenshot (1920x1080, "match
-  this colour", 2026-12-12). Pine stays the accent — Folio's
-  orange is their brand, not a surface colour.
+  this colour", 2026-12-12). Surfaces stay sampled-neutral;
+  the rust accent (ADR-097) is our brand, not a surface colour.
 
   | Sampled zone | Hex | Token / use |
   |---|---|---|
@@ -144,13 +155,22 @@ the pill and chrome modes are deleted.
 - One elevation level.
 
 ## Components
-- Selection popover: 6 swatches, Underline, Note (N), Copy,
-  Bookmark. Toasts bottom-left, max 3, 5s, Undo where relevant.
+- Selection popover: 6 swatches (Rust default, Amber, Moss,
+  Sky, Plum, Slate; legacy annotation colours still load),
+  Underline, Note (N), Copy, Bookmark. Toasts bottom-left,
+  max 3, 5s, Undo where relevant.
+- On/off chips: accent-wash fill, accent outline, accent text.
+  Active tab: raised fill + 2px accent underline. Scrub ticks
+  are shape-coded, never colour-only: bookmark = accent
+  ribbon-notch, highlight = amber square, search hit = orange
+  dot; the scrub thumb is accent-filled.
 - Go-to/password: centred modals, dim scrim, uniform validation;
   password shows the filename.
-- Empty state: wordmark, Restore last session (n docs), Open PDF,
-  up to 6 recents (`name — folder · p.last`, keys 1/2/3), muted
-  "or drop a PDF anywhere".
+- Empty state: logo card + wordmark (mascot present), Open PDF
+  primary beside Restore last session (n), numbered recents
+  (`name — folder · p.last`, keys 1/2/3), muted "or drop a PDF
+  anywhere". A scanned PDF's banner offers one-click Run OCR
+  as the primary action.
 - Settings: one window — Theme, Rail, Reading (scroll
   acceleration, autoscroll speed), Advanced.
 - Keyboard: one binding table generates Ctrl+/ help; Ctrl+K
@@ -159,7 +179,7 @@ the pill and chrome modes are deleted.
   works. Typed letters do not open Find (ADR-075 reversed).
 
 ## Never list
-- No gradients, no purple/blue identity colour, no italic-serif
+- No gradients, no purple/blue/teal identity colour, no italic-serif
   display type, no emoji icons, no pulsing dots, no card-grid
   dashboard, no placeholder copy, no second toolbar.
 
@@ -173,8 +193,8 @@ placeholder `#2e2e31`; dark viewport wash alpha 36.
 - Thumbnails stay on light paper in dark mode (ADR-077). Light
   ink-2 is darker (#444844) for contrast (ADR-078).
 - Ink gamma 0.75 for dark text rendering (ADR-079).
-- Scrub track ticks: bookmarks (pine), highlights (#ffd75e), hits
-  (#ff9f1c) (ADR-080). Hovering a thumbnail shows a 320 pt preview
+- Scrub track ticks: bookmarks, highlights, hits (ADR-080),
+  shape-coded per ADR-097. Hovering a thumbnail shows a 320 pt preview
   (ADR-081).
 - High-contrast theme: third option, dark-based, pure white ink
   and no pure black surfaces (ADR-082).
@@ -186,15 +206,23 @@ placeholder `#2e2e31`; dark viewport wash alpha 36.
 - Zoom ladder tops out at 800%; large pages clamp to the GPU
   texture limit (ADR-087).
 
-## Brand + mascot (ADR-096)
+## Brand + mascot (ADR-096/098/099)
 - Logo/icon: Urbish's crab-holding-a-PDF artwork as supplied
   (`assets/rustypapers-logo.svg`, `assets/rustypapers-icon.svg`,
   small-size variant for ≤32 px). README header carries the
   lockup; the empty state shows it on an off-white card (the
   "Papers" half is dark brown and would vanish on dark canvas).
-- Rusty the crab mascot (`src/mascot.rs`): procedural, painted
-  per frame, bottom-right foreground. Moods react to search,
-  scroll, zoom, highlight, tab/theme change, OCR and errors;
-  sleeps after 45 s idle; click to pet (count persisted).
-  Settings → Reading toggles him; default on. He is the one
-  deliberate exception to the calm-chrome rule — brand, not UI.
+- Rusty the crab mascot (`src/mascot.rs`): logo-true procedural
+  geometry, painted with egui. Default home is bottom-centre,
+  peeking from the window edge; sidebar dock and floating drag
+  remain available. He crab-walks sideways with PDF scrolling,
+  reacts to search, highlighting, OCR, errors and zoom, cycles
+  through props, gets grumpy when neglected, occasionally digs
+  over to the cursor, sleeps when idle, and counts pets.
+  Settings → Reading toggles him; default on. Adaptive repaint
+  keeps idle cost low, and turning him off disables timers,
+  hooks, observer work, and repaint requests entirely. He is
+  the one deliberate exception to the calm-chrome rule — brand,
+  not UI.
+- Voice rule (ADR-097): the mascot expresses, the words stay
+  factual — "Restored 3 tabs", "0 matches", never cutesy copy.

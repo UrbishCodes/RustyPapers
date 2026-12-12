@@ -1,6 +1,14 @@
 # RustyPapers — Project Memory
 
 ## Current Status
+2026-12-12 — rust identity (ADR-097, local build, no version
+bump, no push): pine retired for rust accent #C63C10 light /
+#FF7A33 dark / #FF9100 HC, accent-strong + danger #E53935,
+surfaces unchanged; primary buttons, accent-wash chips,
+raised active tab + 2px underline, Rust-default highlight
+swatches (legacy colours loadable), shape-coded scrub ticks,
+gear spinner, focus ring 2px (HC 3px white), title bar 36 /
+find 40. Mascot untouched.
 2026-12-12 — v31.1 colour match (v0.31.1, ADR-064): dark
 palette sampled from Urbish's Folio reference screenshot —
 canvas #161617, tab strip #1c1c1c, chrome/sidebar #1d1d1d,

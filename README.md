@@ -40,7 +40,11 @@ at once.
   active document, following pane/tab focus. The expanded panel
   groups results by page or by document; in split view the
   inactive PDF collapses to a clickable strip.
-- **Annotations** — highlights (6 colours), underlines, notes,
+- **Rust identity** — the crab carries the brand: rust accent
+  (`#C63C10` light, `#FF7A33` dark) on quiet warm-paper / Folio
+  dark surfaces, shape-coded scrub ticks, gear loading spinner.
+- **Annotations** — highlights (6 colours, Rust by default),
+  underlines, notes,
   bookmarks; selection popover, `H` highlight / `N` note /
   `Alt`+drag highlight; undo/redo; export notes to Markdown.
   Stored as sidecar JSON, never modifying the PDF; all state
@@ -62,13 +66,19 @@ at once.
   theme Light/Dark/Auto, fullscreen, rotate, password prompt,
   internal links with back-navigation, scanned-PDF banner.
 - **Keyboard-first** — `Ctrl+K` command palette (pages, tabs,
-  outline, recents), `w`/`p` fit width/page, `R` rotate, `[`/`]`
-  page keys, `Ctrl+G` go-to, `Ctrl+,` Settings, `Ctrl+/` shortcut
-  list generated from the one binding table.
-- **Rusty the crab** — a procedural mascot pet (no sprites,
-  painted per frame) who reads along in the corner: he searches,
-  snips highlights, gets dizzy past 800% zoom, sleeps when idle,
-  and counts pets when clicked. Toggle in Settings → Reading.
+  outline, recents), `w`/`p` fit width/page, `[`/`]` page keys,
+  `Ctrl+G` go-to, `Ctrl+P` print, `Ctrl+,` Settings, `Ctrl+/`
+  shortcut list generated from the one binding table.
+- **Study tools** — one-click OCR for scanned PDFs, glossary-
+  expanded search, figure pins (`Alt+K`), and zoom to 800%.
+- **Rusty the crab** — a logo-true procedural mascot pet (no
+  sprites) who docks at the bottom centre or sidebar, peeks when
+  idle, crab-walks sideways as you scroll, reacts to search,
+  highlighting, OCR, errors and zoom, cycles through small props,
+  gets grumpy when neglected, occasionally digs over to visit the
+  cursor, sleeps when idle, and counts pets when clicked. Toggle
+  in Settings → Reading; turning him off disables his timers,
+  hooks, and repaint requests entirely.
 
 ## Build & run
 
@@ -86,14 +96,13 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 ## Testing
 
-- `cargo test --release` — 228 unit tests + 4 binary tests + 17
-  render tests + 1 single-instance handoff test.
+- `cargo test --release` — 262 library tests + 4 binary tests +
+  17 render tests + 1 single-instance handoff test.
 - A scripted GUI self-test driver is built into the app
-  (env-gated: `PDFVIEWER_SELFTEST=1`). It injects real keystrokes
-  and drags and asserts steps 0-187 across search, split view,
-  annotations, the floating find bar, zoom anchoring, the
-  scrub bar, and more — see `scripts/gui-test-v31-1-dell.sh`
-  and `TEST_PLAN.md`.
+  (env-gated: `PDFVIEWER_SELFTEST=1`). The newest scripted suite
+  is `scripts/gui-test-v31-1-dell.sh` (steps 0-187); it predates
+  the later chrome/mascot work and needs a refresh before it can
+  serve as a release gate again. See `TEST_PLAN.md`.
   `PDFVIEWER_SELFTEST_DELAY_MS=500` paces the steps so a human
   can watch the run.
 
@@ -101,10 +110,12 @@ CLI helpers: `--pages <file>`, `--dump-page <file> <page> <dpi> <out.png>`,
 
 Design and decision history live in the repo: `PRD.md`,
 `ARCHITECTURE.md`, `DESIGN.md`, `PRODUCT.md`, `DECISIONS.md`
-(64 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
+(99 ADRs), `DEPENDENCIES.md`, `TEST_PLAN.md`, `TASKS.md`.
 
 ## Status
 
-Daily-driver quality on GNOME Wayland. Known gaps: printing is
-not implemented yet (needs OS print-dialog integration), and
-zoom tops out at 400% (higher needs progressive rendering).
+Daily-driver quality on GNOME Wayland. Known gaps: print is
+delegated to the OS print dialog (evince/okular), zoom tops out
+at 800% with whole-page rendering rather than tiling, figure pins
+cannot yet be reopened/exported, and the scripted GUI suite needs
+refreshing for the current chrome and mascot.

@@ -31,13 +31,21 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-/// The fixed annotation colour set. The Qwen spec's six swatches
-/// are offered in the UI; Red remains parseable so annotations made
-/// by earlier builds keep loading. Serialised as `"Yellow"` etc.;
-/// an unknown string on load skips that entry instead of failing
-/// the whole file (see `StoredHighlight`).
+/// The fixed annotation colour set. ADR-097 offers six brand
+/// swatches in the UI (Rust default, Amber, Moss, Sky, Plum,
+/// Slate); the legacy colours remain parseable so annotations
+/// made by earlier builds keep loading with their colours
+/// untouched. Serialised as `"Rust"` etc.; an unknown string on
+/// load skips that entry instead of failing the whole file (see
+/// `StoredHighlight`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HighlightColor {
+    Rust,
+    Amber,
+    Moss,
+    Sky,
+    Plum,
+    Slate,
     Yellow,
     Red,
     Green,
@@ -84,6 +92,12 @@ impl HighlightColor {
     /// selected.
     pub fn fill(&self) -> egui::Color32 {
         match self {
+            HighlightColor::Rust => egui::Color32::from_rgba_unmultiplied(244, 81, 30, 110),
+            HighlightColor::Amber => egui::Color32::from_rgba_unmultiplied(255, 215, 94, 125),
+            HighlightColor::Moss => egui::Color32::from_rgba_unmultiplied(124, 179, 66, 110),
+            HighlightColor::Sky => egui::Color32::from_rgba_unmultiplied(79, 195, 247, 110),
+            HighlightColor::Plum => egui::Color32::from_rgba_unmultiplied(186, 104, 200, 110),
+            HighlightColor::Slate => egui::Color32::from_rgba_unmultiplied(144, 164, 174, 120),
             HighlightColor::Yellow => egui::Color32::from_rgba_unmultiplied(255, 235, 59, 120),
             HighlightColor::Red => egui::Color32::from_rgba_unmultiplied(244, 67, 54, 110),
             HighlightColor::Green => egui::Color32::from_rgba_unmultiplied(76, 175, 80, 110),
@@ -97,6 +111,12 @@ impl HighlightColor {
     /// Opaque colour for swatches and underline strokes.
     pub fn stroke_color(&self) -> egui::Color32 {
         match self {
+            HighlightColor::Rust => egui::Color32::from_rgb(244, 81, 30),
+            HighlightColor::Amber => egui::Color32::from_rgb(255, 215, 94),
+            HighlightColor::Moss => egui::Color32::from_rgb(124, 179, 66),
+            HighlightColor::Sky => egui::Color32::from_rgb(79, 195, 247),
+            HighlightColor::Plum => egui::Color32::from_rgb(186, 104, 200),
+            HighlightColor::Slate => egui::Color32::from_rgb(144, 164, 174),
             HighlightColor::Yellow => egui::Color32::from_rgb(202, 138, 4),
             HighlightColor::Red => egui::Color32::from_rgb(220, 38, 38),
             HighlightColor::Green => egui::Color32::from_rgb(22, 163, 74),
@@ -110,6 +130,12 @@ impl HighlightColor {
     /// Short label for the Notes panel's colour buttons.
     pub fn label(&self) -> &'static str {
         match self {
+            HighlightColor::Rust => "Rust",
+            HighlightColor::Amber => "Amber",
+            HighlightColor::Moss => "Moss",
+            HighlightColor::Sky => "Sky",
+            HighlightColor::Plum => "Plum",
+            HighlightColor::Slate => "Slate",
             HighlightColor::Yellow => "Yellow",
             HighlightColor::Red => "Red",
             HighlightColor::Green => "Green",
@@ -130,6 +156,12 @@ impl FromStr for HighlightColor {
 
     fn from_str(s: &str) -> Result<HighlightColor, ()> {
         match s {
+            "Rust" => Ok(HighlightColor::Rust),
+            "Amber" => Ok(HighlightColor::Amber),
+            "Moss" => Ok(HighlightColor::Moss),
+            "Sky" => Ok(HighlightColor::Sky),
+            "Plum" => Ok(HighlightColor::Plum),
+            "Slate" => Ok(HighlightColor::Slate),
             "Yellow" => Ok(HighlightColor::Yellow),
             "Red" => Ok(HighlightColor::Red),
             "Green" => Ok(HighlightColor::Green),
@@ -143,15 +175,16 @@ impl FromStr for HighlightColor {
 }
 
 /// The six colours offered by the selection popover / Notes panel,
-/// in spec order. Red is intentionally not offered for new marks
-/// but remains loadable for old sidecars.
+/// in ADR-097 order, Rust first (the default for new highlights).
+/// Legacy colours are not offered for new marks but remain
+/// loadable for old sidecars.
 pub const HIGHLIGHT_COLORS: [HighlightColor; 6] = [
-    HighlightColor::Yellow,
-    HighlightColor::Green,
-    HighlightColor::Blue,
-    HighlightColor::Pink,
-    HighlightColor::Orange,
-    HighlightColor::Purple,
+    HighlightColor::Rust,
+    HighlightColor::Amber,
+    HighlightColor::Moss,
+    HighlightColor::Sky,
+    HighlightColor::Plum,
+    HighlightColor::Slate,
 ];
 
 /// One persistent highlight: a half-open char range into one page's

@@ -10,6 +10,7 @@
 
 use rustypapers::app;
 use rustypapers::pdf;
+use rustypapers::pins;
 use rustypapers::single;
 
 use std::ffi::OsString;
@@ -110,7 +111,7 @@ fn main() {
     let cli = match parse_cli(&args) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("pdfviewer: {e}");
+            eprintln!("rustypapers: {e}");
             std::process::exit(2);
         }
     };
@@ -118,11 +119,11 @@ fn main() {
     // --- headless dev tools (run before single-instance handling) --------
     let pdf_args: Vec<PathBuf> = match cli {
         Cli::Help => {
-            println!("pdfviewer — minimal tabbed PDF viewer");
-            println!("  pdfviewer [file.pdf ...]   open PDFs as tabs");
-            println!("  pdfviewer --dump-page <pdf> <page> <dpi> <out.png>");
-            println!("  pdfviewer --pages <pdf>");
-            println!("  pdfviewer -- -weird.pdf    open a file whose name starts with '-'");
+            println!("RustyPapers — minimal tabbed PDF viewer");
+            println!("  rustypapers [file.pdf ...]   open PDFs as tabs");
+            println!("  rustypapers --dump-page <pdf> <page> <dpi> <out.png>");
+            println!("  rustypapers --pages <pdf>");
+            println!("  rustypapers -- -weird.pdf    open a file whose name starts with '-'");
             return;
         }
         Cli::Pages(p) => match pdf::Document::open(&p) {
@@ -153,7 +154,7 @@ fn main() {
             let mut failed = false;
             for p in &pdf_args {
                 if let Err(e) = single::send_to_primary(p) {
-                    eprintln!("pdfviewer: {e}");
+                    eprintln!("rustypapers: {e}");
                     failed = true;
                 }
             }
@@ -165,14 +166,22 @@ fn main() {
         }
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        // ADR-069/072: no OS title bar — the tab strip is the
+        // title bar. Default window 1280x840 (was 1150x780).
+        .with_inner_size([1280.0, 840.0])
+        .with_min_inner_size([700.0, 450.0])
+        .with_decorations(false)
+        .with_title("RustyPapers")
+        // Match rustypapers.desktop so GNOME/Wayland associates the
+        // window with the installed entry (and its icon) instead of
+        // falling back to a cached/generic icon.
+        .with_app_id("rustypapers");
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            // ADR-069/072: no OS title bar — the tab strip is the
-            // title bar. Default window 1280x840 (was 1150x780).
-            .with_inner_size([1280.0, 840.0])
-            .with_min_inner_size([700.0, 450.0])
-            .with_decorations(false)
-            .with_title("RustyPapers"),
+        viewport,
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -187,6 +196,19 @@ fn main() {
         eprintln!("rustypapers failed to start: {e}");
         std::process::exit(1);
     }
+}
+
+/// Window/taskbar icon: Urbish's crab (assets/rustypapers-icon-256.png,
+/// rendered from his rustypapers-icon.svg), embedded so the dock shows
+/// his icon even before the desktop-entry association resolves.
+fn window_icon() -> Option<egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/rustypapers-icon-256.png");
+    let (width, height, rgba) = pins::read_png_bytes(ICON_PNG).ok()?;
+    Some(egui::IconData {
+        rgba,
+        width: width as u32,
+        height: height as u32,
+    })
 }
 
 /// Render one page to a PNG file. Returns a process exit code.

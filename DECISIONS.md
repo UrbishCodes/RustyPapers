@@ -5387,3 +5387,105 @@ off-black grey as before.
   error state — those sites live on `Tab` or deep in the
   frame, and threading the mascot through each would touch
   far more code for the same behaviour.
+
+## ADR-097: Rust identity — pine retired (2026-12-12)
+- Brand tokens: accent light "Paper" `#C63C10`, dark "Shell"
+  `#FF7A33`, high-contrast `#FF9100`; accent-strong
+  `#A3300C` / `#F4511E` / `#FFB74D`; primary-button labels
+  white on light accent, `#2E1A0F` on dark accent, black on
+  high-contrast strong; danger `#E53935` (logo PDF-badge red).
+  Search match/current kept (`#ffd75e` / `#ff9f1c`, dark
+  `#ffb74d`). Surfaces unchanged: warm-paper light tiers and
+  the sampled Folio dark tiers (`#161617`/`#1d1d1d`/`#2a2a2a`).
+  Token renamed `pine` -> `accent`, `pine-wash` ->
+  `accent-wash` in code and current docs; historical ADRs keep
+  their original wording. Supersedes the pine-accent parts of
+  ADR-026/051/053/064/071/073/080/082/092/093. Never-list:
+  "no purple/blue identity" -> "no purple/blue/teal identity".
+  (The proposal called this ADR-095; 095 is the rebrand and
+  096 the logo/mascot, so this is 097. Its mascot section is
+  not adopted — the shipped mascot is ahead of it.)
+- Accent applies to bars, rings, scrub thumb (accent fill,
+  accent-strong on hover/drag), links, chips, active-tab
+  underline (raised fill + 2px underline), rail indicator and
+  the Mark ribbon. Small accent text on chrome uses
+  accent-strong in light mode: plain `#C63C10` is 4.2:1 on the
+  container tier and 3.8:1 on accent-wash, below AA for small
+  text; accent-strong clears AA on every tier and on wash.
+  Dark/HC accent text clears AA as-is. Primary buttons:
+  accent fill, hover/pressed in the accent-strong family,
+  disabled at 40% and inert (Open PDF, Run OCR, password Open,
+  go-to Go). On/off chips keep the accent-wash treatment.
+  Focus ring 2px accent, high-contrast 3px white. Loading is
+  a rotating rust gear (OCR running, global search scanning);
+  no pulsing dots. Contrast pairings are unit-tested
+  (`rust_accent_pairings_clear_aa_adr097`).
+- Highlight swatches are now Rust (default) / Amber / Moss /
+  Sky / Plum / Slate with the proposal's exact hues. Legacy
+  colours (Yellow/Red/Green/Blue/Pink/Orange/Purple) remain
+  parseable so existing annotations load with their colours
+  untouched; a stored legacy highlight-colour preference maps
+  to Rust on load, so new highlights default to Rust.
+- Scrub ticks are shape-coded, never colour-only: bookmark =
+  accent ribbon-notch, highlight = amber square, search hit =
+  orange dot.
+- Empty state: logo card + wordmark and mascot kept; Open PDF
+  is the primary button beside Restore last session (n);
+  numbered recents (keys 1/2/3) and the drop hint stay. The
+  scanned-PDF banner's Run OCR is the primary action there.
+- Layout zones per proposal where they differed: title bar
+  36 (was 40), find bar 40 (was 44); rail 64 captioned, panel
+  240 (180-320), scrub 24 and status 28 already matched.
+  Cursor stays arrow on chrome and I-beam only on the canvas,
+  with the existing functional exceptions (resize grips and
+  divider, scrub drag, link hand, grab) kept as affordances.
+- Voice rule: the mascot expresses, the words stay factual.
+- Local build only; no version bump (stays v0.33.0).
+
+
+## ADR-098: Logo-true Rusty behaviours (2026-12-12)
+- The mascot geometry is baked from Urbish's supplied icon SVG
+  (flattened/triangulated paths, vertex-colour gradients, egui
+  outlines), so idle Rusty is the logo rather than a separate
+  hand-drawn approximation. `scripts/gen_mascot_geometry.py`
+  regenerates the geometry if the logo changes.
+- Default home is bottom-centre, peeking from the window edge;
+  sidebar dock, floating drag, right-click dock/peek controls,
+  and persisted placement/peek remain. Peek shows crest and
+  eyes on a clean edge without slicing the body or page.
+- Moods cover happy/excited, searching/suspicious, found/
+  celebrating, not-found/sad, confused (claw to cheek), dizzy,
+  working/busy (laptop during OCR/long scans), sleepy/asleep,
+  and peeking. Petting gives a body reaction (happy eyes,
+  squash/bounce, blush, wiggle, both claws up) plus large
+  mesh-drawn hearts; the pet count persists.
+- Scrolling the PDF crab-walks Rusty sideways from home and
+  springs him back to centre. After four minutes without a
+  pet he walks out and back, then sits grumpy at home until
+  petted. After sustained neglect, or on a slow fun timer, he
+  digs with a shovel and pops up near the cursor before
+  returning. His claw prop cycles through PDF, rose, beach
+  ball, coffee, star, balloon, and ice cream, with PDF as the
+  most frequent brand default.
+
+## ADR-099: Mascot performance and desktop identity, v0.34.0 (2026-12-12)
+- Adaptive repaint: full rate only while Rusty is animating;
+  a slow tick for idle breathing/blinking; no repaint requests
+  while the window is unfocused/minimised, with timers shifted
+  on return so stale behaviours do not fire. Measured idle
+  CPU on the Dell fell from about 11.1% of one core to 1.9%
+  with Rusty on and 1.0% with him off (the residual is the app
+  itself). Turning the mascot off gates the observer, update,
+  draw, and event hooks entirely: no timers, mesh work, or
+  repaint requests. Re-enabling resets timers and greets.
+- Rapid petting no longer explodes egui's font atlas: hearts
+  are a precomputed parametric mesh rather than a text glyph
+  rasterised at continuously varying sizes, concurrent hearts
+  are capped/recycled, and pet-count persistence is debounced
+  instead of fsyncing the session on every pet.
+- Desktop identity: the window declares app_id `rustypapers`
+  and embeds Urbish's icon; packaging installs an absolute-Exec
+  desktop entry, hicolor SVG/PNG icons, `index.theme` when the
+  user theme lacks one, and regenerated desktop/icon caches so
+  GNOME shows RustyPapers as a real app-grid application. The
+  installer still does not set the default PDF handler.

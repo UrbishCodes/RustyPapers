@@ -45,6 +45,36 @@ use std::path::{Path, PathBuf};
 /// Maximum recent files kept (most-recent-first).
 pub const MAX_RECENT_FILES: usize = 10;
 
+/// Where Rusty the crab mascot lives, as stored. Mirrors
+/// `mascot::Placement` (kept separate so this module stays
+/// UI-free and unit-testable). Default/start position is the
+/// bottom-centre dock; old session files migrate to it once
+/// (see `mascot_bottom_migrated`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum SavedMascotPlacement {
+    #[default]
+    Bottom,
+    Sidebar,
+    Free {
+        x: f32,
+        y: f32,
+    },
+}
+
+impl SavedMascotPlacement {
+    /// A stored free position is only usable with finite
+    /// coordinates; anything else restores to the bottom dock.
+    pub fn sanitised(self) -> SavedMascotPlacement {
+        match self {
+            SavedMascotPlacement::Free { x, y } if x.is_finite() && y.is_finite() => {
+                SavedMascotPlacement::Free { x, y }
+            }
+            SavedMascotPlacement::Sidebar => SavedMascotPlacement::Sidebar,
+            _ => SavedMascotPlacement::Bottom,
+        }
+    }
+}
+
 /// The zoom a tab had, as stored. Mirrors `app::ZoomMode` (kept
 /// separate so this module stays UI-free and unit-testable).
 /// `FitPage` (ADR-015) fits the whole page height in the canvas, like
@@ -108,7 +138,8 @@ fn default_autoscroll_speed() -> f32 {
 }
 
 fn default_highlight_color() -> String {
-    "Yellow".to_string()
+    // ADR-097: new highlights default to Rust.
+    "Rust".to_string()
 }
 
 /// A tab's find state, as stored (ADR-021): the committed query and the
@@ -275,6 +306,18 @@ pub struct Session {
     /// turns him off in Settings. Old files default to shown.
     #[serde(default = "default_true")]
     pub show_mascot: bool,
+    /// Rusty placement: bottom-centre dock (default/start),
+    /// sidebar dock, or floating at the stored window position.
+    #[serde(default)]
+    pub mascot_placement: SavedMascotPlacement,
+    /// One-time migration: sessions stored before the bottom dock
+    /// existed move Rusty there once; later explicit choices
+    /// (sidebar/free) are preserved.
+    #[serde(default)]
+    pub mascot_bottom_migrated: bool,
+    /// Rusty peeks from a strip while idle. Old files default on.
+    #[serde(default = "default_true")]
+    pub mascot_peek: bool,
 }
 
 impl Default for Session {
@@ -293,6 +336,9 @@ impl Default for Session {
             highlight_color: default_highlight_color(),
             pets: 0,
             show_mascot: true,
+            mascot_placement: SavedMascotPlacement::Bottom,
+            mascot_bottom_migrated: true,
+            mascot_peek: true,
         }
     }
 }
@@ -321,7 +367,7 @@ impl SessionStore {
     /// quarantined (F1) — never silently empty-then-overwritten by
     /// the first scroll's save, which was the C1 data-loss chain.
     pub fn load_at(path: PathBuf) -> SessionStore {
-        let (session, load_outcome) = match jsonfile::load_or_backup(&path) {
+        let (mut session, load_outcome) = match jsonfile::load_or_backup(&path) {
             Ok(pair) => pair,
             Err(e) => {
                 eprintln!(
@@ -331,6 +377,16 @@ impl SessionStore {
                 (Session::default(), LoadOutcome::Quarantined)
             }
         };
+        // One-time migration to the bottom-centre dock (his
+        // requested default/start position). Explicit later
+        // choices persist because the flag saves with the session.
+        if !session.mascot_bottom_migrated {
+            // Whatever the old start position was (sidebar dock or
+            // a manual drag to bottom centre), start at the new
+            // bottom dock once.
+            session.mascot_placement = SavedMascotPlacement::Bottom;
+            session.mascot_bottom_migrated = true;
+        }
         SessionStore {
             path,
             session,
@@ -575,6 +631,34 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Rusty placement, sanitised (non-finite free coordinates
+    /// restore docked to the sidebar).
+    pub fn mascot_placement(&self) -> SavedMascotPlacement {
+        self.session.mascot_placement.sanitised()
+    }
+
+    pub fn set_mascot_placement(&mut self, placement: SavedMascotPlacement) -> io::Result<()> {
+        let placement = placement.sanitised();
+        if self.session.mascot_placement != placement {
+            self.session.mascot_placement = placement;
+            return self.save();
+        }
+        Ok(())
+    }
+
+    /// Rusty peek-when-idle, default on.
+    pub fn mascot_peek(&self) -> bool {
+        self.session.mascot_peek
+    }
+
+    pub fn set_mascot_peek(&mut self, on: bool) -> io::Result<()> {
+        if self.session.mascot_peek != on {
+            self.session.mascot_peek = on;
+            return self.save();
+        }
+        Ok(())
+    }
+
     /// Persist atomically with one `.bak` generation (F1). Errors
     /// are returned, never swallowed. (Phase 2 debounces how often
     /// the app calls the mutators that land here — H4/F5.)
@@ -644,6 +728,9 @@ mod tests {
             highlight_color: "Pink".to_string(),
             pets: 7,
             show_mascot: false,
+            mascot_placement: SavedMascotPlacement::Free { x: 120.0, y: 240.0 },
+            mascot_bottom_migrated: true,
+            mascot_peek: false,
         }
     }
 
@@ -960,7 +1047,7 @@ mod tests {
         assert!(store.scroll_acceleration());
         assert_eq!(store.autoscroll_speed(), 1.0);
         assert!(store.selftest_enabled());
-        assert_eq!(store.highlight_color(), "Yellow");
+        assert_eq!(store.highlight_color(), "Rust");
         store.set_theme(SavedTheme::Auto, true).unwrap();
         store.set_sidebar_collapsed(true).unwrap();
         store.set_scroll_acceleration(false).unwrap();
@@ -986,7 +1073,7 @@ mod tests {
             180.0,
             "old rail width clamps to panel range"
         );
-        assert_eq!(old.highlight_color(), "Yellow");
+        assert_eq!(old.highlight_color(), "Rust");
         std::fs::write(&path, r#"{"tabs":[],"active":0,"recent":[]}"#).unwrap();
         let bare = SessionStore::load_at(path.clone());
         assert_eq!(bare.theme(), SavedTheme::Light);
@@ -1054,17 +1141,49 @@ mod tests {
         let mut store = SessionStore::load_at(path.clone());
         assert!(store.show_mascot());
         assert_eq!(store.pets(), 0);
+        assert_eq!(store.mascot_placement(), SavedMascotPlacement::Bottom);
+        assert!(store.mascot_peek());
         store.set_pets(42).unwrap();
         store.set_show_mascot(false).unwrap();
+        store
+            .set_mascot_placement(SavedMascotPlacement::Free { x: 120.0, y: 240.0 })
+            .unwrap();
+        store.set_mascot_peek(false).unwrap();
         let reloaded = SessionStore::load_at(path.clone());
         assert_eq!(reloaded.pets(), 42);
         assert!(!reloaded.show_mascot());
+        assert_eq!(
+            reloaded.mascot_placement(),
+            SavedMascotPlacement::Free { x: 120.0, y: 240.0 }
+        );
+        assert!(!reloaded.mascot_peek());
         let _ = std::fs::remove_file(&path);
         let path2 = tmp_path("mascot-old");
         std::fs::write(&path2, r#"{"tabs": [], "active": 0, "recent": []}"#).unwrap();
         let old = SessionStore::load_at(path2.clone());
         assert!(old.show_mascot());
         assert_eq!(old.pets(), 0);
+        assert_eq!(old.mascot_placement(), SavedMascotPlacement::Bottom);
+        assert!(old.mascot_peek());
         let _ = std::fs::remove_file(&path2);
+        // Stored sidebar placement from before the bottom dock
+        // migrates to Bottom once; an explicit sidebar choice
+        // after that persists.
+        let path3 = tmp_path("mascot-migrate");
+        std::fs::write(
+            &path3,
+            r#"{"tabs": [], "active": 0, "recent": [], "mascot_placement": "Sidebar"}"#,
+        )
+        .unwrap();
+        let mut migrated = SessionStore::load_at(path3.clone());
+        assert_eq!(migrated.mascot_placement(), SavedMascotPlacement::Bottom);
+        migrated
+            .set_mascot_placement(SavedMascotPlacement::Sidebar)
+            .unwrap();
+        assert_eq!(
+            SessionStore::load_at(path3.clone()).mascot_placement(),
+            SavedMascotPlacement::Sidebar
+        );
+        let _ = std::fs::remove_file(&path3);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "rustypapers"
-version = "0.33.0"
+version = "0.34.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 description = "RustyPapers — minimal single-window tabbed PDF viewer (Poppler + egui)"

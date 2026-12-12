@@ -8,4 +8,4 @@ Icon=rustypapers
 Terminal=false
 Categories=Office;Viewer;
 MimeType=application/pdf;
-StartupWMClass=RustyPapers
+StartupWMClass=rustypapers
