@@ -14,7 +14,7 @@
 %global __strip /bin/true
 
 Name:           rustypapers
-Version:        0.35.1
+Version:        0.35.2
 Release:        1%{?dist}
 Summary:        Minimal tabbed PDF, Markdown and text viewer
 
@@ -82,5 +82,5 @@ gtk-update-icon-cache -q -f %{_datadir}/icons/hicolor 2>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/rustypapers.svg
 
 %changelog
-* Sat Dec 12 2026 Urbish Ghimire <ghimireurbish@gmail.com> - 0.35.1-1
+* Sat Dec 12 2026 Urbish Ghimire <ghimireurbish@gmail.com> - 0.35.2-1
 - First RPM packaging of RustyPapers.
