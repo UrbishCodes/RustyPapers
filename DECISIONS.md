@@ -5247,7 +5247,7 @@ off-black grey as before.
   gradient PDF in dark mode shows only a mixed seam pixel between the
   two neighbouring colours, not a pale halo. The user's PDF is needed.
   Left as open.
-- Toolbar merge: the 7-control toolbar now sits in the tab row (one
+- Toolbar merge (superseded by ADR-092, controls moved to the rail): the 7-control toolbar sat in the tab row (one
   40 px row: tabs, +, controls, window controls). Its width is
   reserved from last frame (`toolbar_w`, default 560). Below roughly
   800 px the tabs collapse into the overflow menu. Visual check under
@@ -5267,4 +5267,46 @@ off-black grey as before.
   "/" and Ctrl+F. Brackets and Space still skip while typing.
 - Verified under Xvfb: typing "lexer" leaves Find closed; plain p sets
   Fit page.
+
+## ADR-090: Find on "This document" searches the active tab only (2026-12-12)
+- Typing in Find with scope "This document" ran collect_matches over
+  every open tab, per keystroke, no cache. That caused the lag.
+- Now per-document typing runs live_search on the active tab only,
+  debounced 150 ms (LIVE_LOCAL_DEBOUNCE_SECS, pump_live_local).
+  "All documents" keeps its 250 ms debounce (pump_live_find).
+- Other tabs are searched when you switch to them in the global
+  scope, not on each keystroke.
+- Not timed on a large real PDF. Checked by code path and a 33-page
+  Xvfb sample only.
+
+## ADR-091: Find bar is a bottom panel, not a floating layer (2026-12-12)
+- The bar was an Area over the canvas. Clicks on Next/Previous landed
+  in the pane under it, so the right pane took focus and split Next
+  jumped to the right pane.
+- Now the bar is egui::Panel::bottom("find_bar"), stacked status, find,
+  scrub, canvas. Nothing floats under it. Options still opens as a
+  popover above the bar.
+- Verified under Xvfb: focus left pane, click Next twice. Left pane
+  stays focused and reads "2 of 96". Right pane untouched.
+
+## ADR-092: Chrome moved to the rail, mac-style controls (2026-12-12)
+- The 7 tool controls left the title row. Tab changes pushed them off
+  screen at narrow widths. They sit in the icon rail as line-icon
+  buttons with small captions: Open, Find, Mark, Fit (popup), Dark,
+  Split, More (popup). The rail scrolls when short.
+- Traffic lights (close/min/max, mac colours, glyphs on group hover)
+  sit at the far left of the title row. The old right-side window
+  controls are gone. Behaviour change: window close/min/max are on the
+  left.
+- Flat controls: transparent at rest, hover surface, pine wash when
+  active, no stroke, radius 6. No chunky bevels.
+- Find bar sizes from its own panel width, not the window. Under 560 px
+  panel width the labels become ∨ ∧ ⋯ and the field takes the rest.
+  The earlier version sized from the window and overflowed; fixed.
+- Cursor: arrow by default. I-beam only over the PDF canvas, and only
+  when no egui widget or popover is under the pointer
+  (is_pointer_over_egui). Not visually verified: screenshots do not
+  capture the cursor shape.
+- Verified under Xvfb at 760x560: title row intact, rail fits, find
+  row shows "96 matches" with ∨ ∧ ⋯ visible.
 
