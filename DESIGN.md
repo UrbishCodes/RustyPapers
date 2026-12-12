@@ -24,11 +24,11 @@ the pill and chrome modes are deleted.
 ## Layout zones (exact)
 - Title bar = tab strip 36 (ADR-069): tabs cap 180, collision-
   aware middle ellipsis (ADR-068), overflow chevron, drag reorder,
-  `+` opens the file dialog. Mac-style traffic lights sit at the
-  far left (ADR-092, glyphs on group hover); empty strip drags the
-  window. Window controls are not at the right any more.
+  `+` opens the file dialog. Window controls sit at the right end
+  (ADR-094): minimise, maximise/restore, close; close turns red on
+  hover. The empty strip between them drags the window.
   Edges and corners resize (6 px grips).
-- Title row (40 px): traffic lights, tabs, +. The 7 tool controls
+- Title row (40 px): tabs, +. The 7 tool controls
   moved to the icon rail (ADR-092) so tab changes cannot push them
   out of frame: Open / Find / Mark / Fit / Dark / Split / More
   (Rotate, Export notes, Document info, Shortcuts, Settings, Print,

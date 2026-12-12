@@ -329,7 +329,7 @@ fn resize_direction_at(
 /// pine text and a pine outline — the stock `selected` fill was too
 /// close to the toolbar to read as state.
 /// ADR-092: line glyphs painted with strokes (no font dependency,
-/// theme-coloured). Used by the rail and the traffic lights.
+/// theme-coloured). Used by the rail and the window controls.
 #[derive(Clone, Copy, PartialEq)]
 enum Glyph {
     Pages,
@@ -352,6 +352,7 @@ enum Glyph {
     Up,
     More,
     Trash,
+    Restore,
 }
 
 fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Color32) {
@@ -433,6 +434,11 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Col
         }
         Glyph::Maximise => {
             p.rect_stroke(rect(-3.0, -3.0, 3.0, 3.0), 0.5, Stroke::new(1.2, col), egui::StrokeKind::Inside);
+        }
+        Glyph::Restore => {
+            let t = Stroke::new(1.2, col);
+            p.rect_stroke(rect(-2.5, -4.0, 4.0, 2.5), 0.5, t, egui::StrokeKind::Inside);
+            p.rect_stroke(rect(-4.0, -2.0, 2.5, 4.0), 0.5, t, egui::StrokeKind::Inside);
         }
         Glyph::Down => {
             let t = Stroke::new(1.4, col);
@@ -520,39 +526,45 @@ fn rail_item(ui: &mut egui::Ui, g: Glyph, caption: &str, selected: bool, dark: b
     resp
 }
 
-/// ADR-092: macOS-style traffic lights at the start of the title row.
-/// Close, minimise and maximise; the glyphs show while the cluster is
-/// hovered, as on macOS.
-fn traffic_lights(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, TAB_STRIP_H - 4.0), egui::Sense::hover());
-    let group_hover = ctx
-        .input(|i| i.pointer.hover_pos())
-        .is_some_and(|p| rect.expand(4.0).contains(p));
+/// Linux-style window controls at the right end of the title row:
+/// minimise, maximise/restore, close. Flat icon buttons with a hover
+/// fill; close turns red on hover. Added right-to-left, so the order
+/// here is close, maximise, minimise from the right edge.
+fn window_controls(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let items = [
-        (Color32::from_rgb(255, 95, 87), Glyph::Close, "Close window"),
-        (Color32::from_rgb(254, 188, 46), Glyph::Minimise, "Minimise"),
-        (Color32::from_rgb(40, 200, 64), Glyph::Maximise, if maximized { "Restore" } else { "Maximise" }),
+        (Glyph::Close, "Close window", true),
+        (
+            if maximized { Glyph::Restore } else { Glyph::Maximise },
+            if maximized { "Restore window" } else { "Maximise window" },
+            false,
+        ),
+        (Glyph::Minimise, "Minimise window", false),
     ];
-    let cy = rect.center().y;
-    for (i, (col, g, tip)) in items.into_iter().enumerate() {
-        let c = egui::pos2(rect.left() + 8.0 + i as f32 * 18.0, cy);
-        let hit = egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0));
-        let resp = ui.interact(hit, ui.make_persistent_id(("traffic", i)), egui::Sense::click());
+    for (i, (g, tip, is_close)) in items.into_iter().enumerate() {
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(32.0, TAB_STRIP_H - 8.0), egui::Sense::click());
+        let hot = resp.hovered();
+        let bg = surface_container_color(dark);
         let p = ui.painter();
-        p.circle_filled(c, 6.0, col);
-        if group_hover {
-            paint_glyph(p, c, g, Color32::from_black_alpha(150), col);
+        let (fill, ink) = match (hot, is_close) {
+            (true, true) => (Color32::from_rgb(196, 43, 28), Color32::WHITE),
+            (true, false) => (surface_container_high_color(dark), ink_color(dark)),
+            (false, _) => (Color32::TRANSPARENT, ink2_color(dark)),
+        };
+        if hot {
+            p.rect_filled(rect, 6.0, fill);
         }
-        if resp.on_hover_text(tip).clicked() {
+        paint_glyph(p, rect.center(), g, ink, bg);
+        let resp = resp.on_hover_text(tip);
+        if resp.clicked() {
             match i {
                 0 => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                1 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
+                1 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
+                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
             }
         }
     }
-    let _ = dark;
 }
 
 fn toggle_chip(ui: &mut egui::Ui, label: &str, on: bool, dark: bool) -> egui::Response {
@@ -25805,13 +25817,10 @@ impl eframe::App for PdfViewerApp {
                 )
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
-                        // ADR-092: macOS-style traffic lights (close,
-                        // minimise, maximise) lead the title row.
-                        traffic_lights(ui, &ctx, self.dark_mode);
                         // ADR-069: the tab strip is the custom title bar;
                         // reserve room for the three window controls.
-                        // ADR-092: traffic lights + "+" + drag margin.
-                        let reserve = 84.0 + 40.0;
+                        // ADR-092: window controls + "+" + drag margin.
+                        let reserve = 40.0 + 96.0 + 8.0;
                         let (tab_w, visible_n) =
                             tab_layout(ui.available_width(), self.tabs.len(), reserve);
                         let mut visible: Vec<usize> = (0..visible_n.min(self.tabs.len())).collect();
@@ -25936,6 +25945,7 @@ impl eframe::App for PdfViewerApp {
                         // click toggles maximise, as a title bar does.
                         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            window_controls(ui, &ctx, self.dark_mode);
                             let drag = ui.allocate_response(
                                 egui::vec2(ui.available_width().max(0.0), TAB_STRIP_H - 4.0),
                                 egui::Sense::click_and_drag(),

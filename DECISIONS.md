@@ -5329,3 +5329,15 @@ off-black grey as before.
 - Verified under Xvfb: Mark add and remove toggle; find bar icons;
   divider drag widens the side panel. Not visually verified: Document
   info no longer dims; tab-switch blink gone (measured by code only).
+
+## ADR-094: Linux window controls on the right (2026-12-12)
+- The mac traffic lights are gone. The title row ends with three flat
+  icon buttons: minimise, maximise/restore, close (close is red on
+  hover). Each is 32 px wide, so the hit target is larger than the old
+  14 px dots.
+- Minimise was not broken in code. The old dot was 14 px, and the click
+  missed the window. Under Xvfb with openbox, the new button minimises
+  (window hidden), maximise fills the screen and shows the restore
+  glyph, and close exits the app.
+- Restoring from minimised needs the window manager's taskbar. Not
+  tested here.
