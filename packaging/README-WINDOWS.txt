@@ -1,4 +1,4 @@
-RustyPapers 0.35.1 for Windows (x86_64)
+RustyPapers 0.35.2 for Windows (x86_64)
 =======================================
 
 A minimal single-window tabbed viewer for PDF, Markdown (.md) and
