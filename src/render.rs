@@ -27,6 +27,16 @@ use std::sync::Arc;
 
 /// Maximum page textures held in the LRU (was 8).
 ///
+/// Cache key for a render scale (ADR-088). Was `scale * 32` rounded:
+/// two zooms within 1/64 shared a texture rendered at the other's
+/// scale, so the page drew at up to ~1% off its texel grid and the
+/// LINEAR sampling blurred it, most visibly at fit-width (an arbitrary
+/// zoom). 1/1024 keeps the reuse error near a pixel on a 2000 px page
+/// while still merging the sub-pixel jitter of a live window resize.
+pub fn scale_key(scale: f64) -> u32 {
+    (scale * 1024.0).round() as u32
+}
+
 /// Memory math (ADR-013): a full-page RGBA buffer at 200 DPI is ~15 MB
 /// (1654x2341 px); at a typical fit-width zoom (~160%, ppp 1.0) it is
 /// ~5 MB (952x1347 px), so 24 entries is ~120 MB typical and covers
@@ -703,7 +713,7 @@ mod tests {
             doc_id: 1,
             page,
             scale,
-            scale_key: (scale * 32.0).round() as u32,
+            scale_key: scale_key(scale),
             epoch,
             rotation: 0,
             dark: false,
@@ -957,5 +967,18 @@ mod tests {
         // its worker at the end.
         let w = RenderWorker::spawn(PathBuf::from("/nonexistent/nope.pdf"), 43, None);
         drop(w);
+    }
+}
+
+#[cfg(test)]
+mod scale_key_tests {
+    use super::scale_key;
+
+    #[test]
+    fn nearby_scales_do_not_share_a_texture() {
+        // 1% apart: old key (x32) merged these; the new key must not.
+        assert_ne!(scale_key(1.63), scale_key(1.6464));
+        // Sub-pixel jitter of one zoom still merges.
+        assert_eq!(scale_key(1.6300), scale_key(1.63001));
     }
 }

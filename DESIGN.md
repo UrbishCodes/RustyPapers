@@ -27,12 +27,13 @@ the pill and chrome modes are deleted.
   `+` opens the file dialog, then window controls at the right
   (close, maximise, minimise); empty strip drags the window.
   Edges and corners resize (6 px grips).
-- Toolbar 40, exactly 7 controls: Open / Find / Bookmark / Fit /
-  Dark / Split / menu (Rotate, Export notes, Document info,
-  Shortcuts, Settings, Print greyed "not yet"). Dark and Split
-  show on/off as a pine chip (ADR-073). Tools are not toolbar
-  buttons: Select is the default drag, Alt+drag highlights,
-  Alt+H highlights the selection, Alt+N notes it (ADR-075).
+- One title row (40 px, ADR-088): tabs, +, then exactly 7 controls:
+  Open / Find / Bookmark / Fit / Dark / Split / menu (Rotate, Export
+  notes, Document info, Shortcuts, Settings, Print, Figure pin,
+  Figure pins), then the window controls. Dark and Split show on/off
+  as a pine chip (ADR-073). Tools are not toolbar buttons: Select is
+  the default drag, Alt+drag highlights, H highlights the selection,
+  N notes it (ADR-089).
   Rotate has no key (ADR-066).
 - Icon rail 64: captioned targets (Pages, Outline, Notes, Marks;
   count as "Notes 3"), one pine 3px bar that slides to the active
@@ -139,8 +140,9 @@ the pill and chrome modes are deleted.
 - Settings: one window — Theme, Rail, Reading (scroll
   acceleration, autoscroll speed), Advanced.
 - Keyboard: one binding table generates Ctrl+/ help; Ctrl+K
-  command palette. No plain letter is a command; typed text opens
-  Find seeded with the text (ADR-075).
+  command palette. Plain letters are commands again (G, W, P, H, N,
+  ADR-089), except while a text field has focus; Alt+letter also
+  works. Typed letters do not open Find (ADR-075 reversed).
 
 ## Never list
 - No gradients, no purple/blue identity colour, no italic-serif

@@ -5235,3 +5235,36 @@ off-black grey as before.
 - Not done: tiled or progressive rendering. Real zoom beyond the
   texture limit needs tiles. Cost at 800% is one full-page render per
   visible page; no tiles, so zoom-in is slow on big pages.
+
+## ADR-088: Photo-edge seam, scale cache key, toolbar in the title row (2026-12-12)
+- Blur at rest: the page texture cache keyed scale as `round(scale*32)`.
+  Two zooms within 1/64 shared one texture rendered at the other's
+  scale, so the page drew ~1% off its texel grid and LINEAR filtering
+  blurred it, worst at fit-width (an arbitrary zoom). Key is now
+  `render::scale_key` = round(scale*1024). Unit-tested. Not measured on
+  a real display; the cause is by inspection and the change is small.
+- Photo-edge pale fringe: NOT reproduced. A synthetic photo-like
+  gradient PDF in dark mode shows only a mixed seam pixel between the
+  two neighbouring colours, not a pale halo. The user's PDF is needed.
+  Left as open.
+- Toolbar merge: the 7-control toolbar now sits in the tab row (one
+  40 px row: tabs, +, controls, window controls). Its width is
+  reserved from last frame (`toolbar_w`, default 560). Below roughly
+  800 px the tabs collapse into the overflow menu. Visual check under
+  Xvfb only.
+- GUI suite: the 187-step scripts are hard-wired to the author's
+  GNOME/Wayland box and private study PDFs. They do not run here. The
+  in-app selftest (PDFVIEWER_SELFTEST) ran 42 steps on a sample PDF
+  before stalling at step 34. Failures were content-dependent ("Compiler"
+  not in the sample) and clipboard. Not a clean pass.
+
+## ADR-089: Plain letter commands restored (2026-12-12)
+- Supersedes ADR-075's letter rule. Plain G (go to page), W (fit width),
+  P (fit page), H (highlight selection), N (note) work again. They fire
+  only when no text widget has focus. Alt+letter still works.
+- Typed letters no longer open Find. The conflict was real: a letter
+  command and find-on-type cannot both own a plain letter. Find stays on
+  "/" and Ctrl+F. Brackets and Space still skip while typing.
+- Verified under Xvfb: typing "lexer" leaves Find closed; plain p sets
+  Fit page.
+

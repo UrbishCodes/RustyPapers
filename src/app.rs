@@ -271,7 +271,9 @@ fn pine_wash_color(dark: bool) -> Color32 {
 }
 
 /// Zone geometry (GLM Table 9): one chrome, fixed zone sizes.
-const TAB_STRIP_H: f32 = 36.0;
+const TAB_STRIP_H: f32 = 40.0;
+/// ADR-088: toolbar now shares the title row (TAB_STRIP_H); kept for the layout asserts.
+#[cfg(test)]
 const TOOLBAR_H: f32 = 40.0;
 const ICON_RAIL_W: f32 = 64.0;
 const SIDE_PANEL_W: f32 = 240.0;
@@ -3143,7 +3145,7 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("Move", "Home / End", "First / last page"),
     ("Move", "Left / Right, [ / ]", "Previous / next page"),
     ("Move", "Up / Down", "Scroll one line"),
-    ("Jump", "Alt+G or Ctrl+G", "Go to page"),
+    ("Jump", "G or Ctrl+G", "Go to page (Alt+G also)"),
     (
         "Jump",
         "Ctrl+K",
@@ -3185,11 +3187,11 @@ const BINDINGS: &[(&str, &str, &str)] = &[
     ("View", "Ctrl+\\ or F6", "Split view"),
     ("View", "F11", "Fullscreen"),
     ("View", "Ctrl+Shift+D", "Dark mode"),
-    ("View", "Alt+W / Alt+P", "Fit width / fit page"),
+    ("View", "W / P", "Fit width / fit page (Alt+W / Alt+P also)"),
     ("View", "+ / -", "Zoom in / out"),
     ("View", "Ctrl+Alt+S", "Collapse / expand side panel"),
-    ("Annotate", "Alt+H", "Highlight selection (last colour)"),
-    ("Annotate", "Alt+N", "Note on selection"),
+    ("Annotate", "H", "Highlight selection, last colour (Alt+H also)"),
+    ("Annotate", "N", "Note on selection (Alt+N also)"),
     ("Annotate", "Alt+drag", "Highlight while dragging"),
     ("Annotate", "Ctrl+D", "Bookmark current page"),
     (
@@ -4988,6 +4990,8 @@ pub struct PdfViewerApp {
     toast_exit: Vec<(Toast, f64)>,
     /// ADR-083: the one running OCR job: source path and result channel.
     ocr_job: Option<(PathBuf, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
+    /// Width of the toolbar buttons inside the title row, last frame (ADR-088).
+    toolbar_w: f32,
     /// ADR-086: saved figure pins (index loaded from `pins_dir()`).
     pins: Vec<crate::pins::PinRecord>,
     /// ADR-086: decoded pin thumbnails, keyed by pin id (lazy).
@@ -5576,6 +5580,7 @@ impl PdfViewerApp {
             toasts: Vec::new(),
             toast_exit: Vec::new(),
             ocr_job: None,
+            toolbar_w: 560.0,
             pins: crate::pins::load_records(&crate::pins::pins_dir()),
             pin_textures: HashMap::new(),
             pins_open: false,
@@ -8837,7 +8842,7 @@ impl PdfViewerApp {
             }
             None => requested,
         };
-        let key = (page, (scale * 32.0).round() as u32, tab.rotation, tab.dark);
+        let key = (page, crate::render::scale_key(scale), tab.rotation, tab.dark);
         if let Some(h) = tab.render_cache.get(&key) {
             return PageTexture::Ready(h.clone());
         }
@@ -9353,7 +9358,7 @@ impl PdfViewerApp {
                             .fixed_decimals(2),
                     );
                 });
-                ui.label("Highlight colour (Alt+H / Alt-drag / popover)");
+                ui.label("Highlight colour (H / Alt-drag / popover)");
                 ui.horizontal(|ui| {
                     for c in annotations::HIGHLIGHT_COLORS {
                         let btn = egui::Button::new(c.label())
@@ -9607,7 +9612,7 @@ impl PdfViewerApp {
                             if ui.button("Underline").clicked() {
                                 underline = true;
                             }
-                            if ui.button("Note (Alt+N)").clicked() {
+                            if ui.button("Note (N)").clicked() {
                                 note = true;
                             }
                             if ui
@@ -24834,7 +24839,7 @@ impl eframe::App for PdfViewerApp {
             // frame and open Find seeded with the typed text. A space
             // counts as typing only inside a typing burst (under 1 s),
             // so Space still pages down on its own.
-            let (typed_text, typing) = {
+            let typing = {
                 let now = ctx.input(|i| i.time);
                 let (typed, no_mod) = ctx.input(|i| {
                     let t: String = i
@@ -24855,14 +24860,8 @@ impl eframe::App for PdfViewerApp {
                 if typing && has_word {
                     self.last_typed_at = Some(now);
                 }
-                (if typing { typed } else { String::new() }, typing)
+                typing
             };
-            if typing && !self.tabs.is_empty() {
-                self.open_find(Some(false));
-                self.tabs[self.active].search.query.push_str(&typed_text);
-                self.find.query = self.tabs[self.active].search.query.clone();
-                self.live_find_changed(&ctx);
-            }
             let (
                 ctrl_f,
                 ctrl_shift_f,
@@ -24990,19 +24989,19 @@ impl eframe::App for PdfViewerApp {
                     // and the plain-arrow reads above exclude Alt.
                     i.key_pressed(egui::Key::ArrowLeft) && i.modifiers.alt,
                     i.key_pressed(egui::Key::ArrowRight) && i.modifiers.alt,
-                    // ADR-075: no plain letter is a command — typed
-                    // letters are text. Letter commands are Alt+letter
-                    // (Alt+G go-to, Alt+W fit width, Alt+P fit page,
-                    // Alt+H highlight, Alt+N note). '/' is punctuation
-                    // and stays a plain key.
+                    // ADR-089: plain letters are commands again (G go-to,
+                    // W fit width, P fit page, H highlight, N note), and
+                    // Alt+letter still works. They fire only when no text
+                    // widget has focus, so typing in a field stays text.
+                    // '/' is punctuation and stays a plain key.
                     i.key_pressed(egui::Key::Slash) && !i.modifiers.ctrl && !i.modifiers.alt,
-                    i.key_pressed(egui::Key::G) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
-                    i.key_pressed(egui::Key::W) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
-                    i.key_pressed(egui::Key::P) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
+                    i.key_pressed(egui::Key::G) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
+                    i.key_pressed(egui::Key::W) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
+                    i.key_pressed(egui::Key::P) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
                     // H highlights the current selection in the last
                     // colour; N notes it. No V/H tool switcher.
-                    i.key_pressed(egui::Key::H) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
-                    i.key_pressed(egui::Key::N) && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift,
+                    i.key_pressed(egui::Key::H) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
+                    i.key_pressed(egui::Key::N) && !i.modifiers.ctrl && !i.modifiers.shift && (i.modifiers.alt || !focused),
                     i.key_pressed(egui::Key::T) && i.modifiers.ctrl && !i.modifiers.shift,
                     i.key_pressed(egui::Key::G) && i.modifiers.ctrl,
                     i.key_pressed(egui::Key::Z) && i.modifiers.ctrl && !i.modifiers.shift,
@@ -25552,6 +25551,16 @@ impl eframe::App for PdfViewerApp {
         let mut switch_to: Option<usize> = None;
         let mut alt_switch_to: Option<usize> = None;
         let mut close: Option<usize> = None;
+        // --- toolbar (40px, exactly 7 controls, GLM 5.3/5.4) -------
+        // Open | Find | Bookmark | Fit | Dark | Split | menu.
+        // Tools are not toolbar buttons (Select is default,
+        // Highlight is Alt-drag/popover/H). Find opens the drawer
+        // with the field focused.
+        let mut action = ToolbarAction::None;
+        let mut print_request = false;
+        let mut pin_request = false;
+        let mut pins_window_request = false;
+        let mut toolbar_count = 0usize;
         let mut move_tab_req: Option<(usize, usize)> = None;
         let mut open_dialog = false;
         let mut drawn_tab_rects: Vec<egui::Rect> = Vec::new();
@@ -25570,7 +25579,7 @@ impl eframe::App for PdfViewerApp {
                     ui.horizontal_centered(|ui| {
                         // ADR-069: the tab strip is the custom title bar;
                         // reserve room for the three window controls.
-                        let reserve = 84.0 + 3.0 * 30.0;
+                        let reserve = 84.0 + 3.0 * 30.0 + self.toolbar_w;
                         let (tab_w, visible_n) =
                             tab_layout(ui.available_width(), self.tabs.len(), reserve);
                         let mut visible: Vec<usize> = (0..visible_n.min(self.tabs.len())).collect();
@@ -25690,6 +25699,146 @@ impl eframe::App for PdfViewerApp {
                         if self.tabs.is_empty() {
                             ui.label("No PDF open");
                         }
+        if !self.fullscreen {
+            let has_annotations = !self.tabs[self.active].highlights.is_empty();
+            let marked = {
+                let tab = &self.tabs[self.active];
+                self.store.has(&tab.path, tab.page)
+            };
+            let find_open = self.find.is_open();
+            let tb = ui.scope(|ui| {
+                    ui.horizontal_centered(|ui| {
+                        toolbar_count += 1;
+                        if ui
+                            .button("Open")
+                            .on_hover_text("Open PDF (Ctrl+O)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::Open;
+                        }
+                        toolbar_count += 1;
+                        if ui
+                            .add(egui::Button::new("Find").selected(find_open))
+                            .on_hover_text("Find in this document (/)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleFind;
+                        }
+                        toolbar_count += 1;
+                        if ui
+                            .add(
+                                egui::Button::new(if marked {
+                                    "\u{2605} Bookmarked"
+                                } else {
+                                    "\u{2606} Bookmark"
+                                })
+                                .selected(marked),
+                            )
+                            .on_hover_text("Bookmark current page (Ctrl+D)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleBookmark;
+                        }
+                        toolbar_count += 1;
+                        ui.menu_button("Fit", |ui| {
+                            if ui
+                                .selectable_label(
+                                    matches!(self.tabs[self.active].zoom, ZoomMode::FitWidth),
+                                    "Fit width (W)",
+                                )
+                                .clicked()
+                            {
+                                action = ToolbarAction::FitWidth;
+                                ui.close();
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(self.tabs[self.active].zoom, ZoomMode::FitPage),
+                                    "Fit page (P)",
+                                )
+                                .clicked()
+                            {
+                                action = ToolbarAction::ZoomFitPage;
+                                ui.close();
+                            }
+                            if ui.button("Actual size 100%").clicked() {
+                                action = ToolbarAction::ZoomActual;
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Fit page to pane");
+                        toolbar_count += 1;
+                        if toggle_chip(ui, "Dark", self.dark_mode, self.dark_mode)
+                            .on_hover_text("Dark mode (Ctrl+Shift+D)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleDark;
+                        }
+                        toolbar_count += 1;
+                        if toggle_chip(ui, "Split", self.split.is_some(), self.dark_mode)
+                            .on_hover_text("Split view (Ctrl+\\)")
+                            .clicked()
+                        {
+                            action = ToolbarAction::ToggleSplit;
+                        }
+                        toolbar_count += 1;
+                        ui.menu_button("\u{2630}", |ui| {
+                            if ui.button("Rotate").clicked() {
+                                action = ToolbarAction::RotateCw;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_annotations,
+                                    egui::Button::new("Export notes\u{2026} (Ctrl+Shift+E)"),
+                                )
+                                .on_disabled_hover_text("No annotations to export")
+                                .clicked()
+                            {
+                                action = ToolbarAction::ExportNotes;
+                                ui.close();
+                            }
+                            if ui.button("Document info (Ctrl+Shift+I)").clicked() {
+                                action = ToolbarAction::DocInfo;
+                                ui.close();
+                            }
+                            if ui.button("Shortcuts (Ctrl+/)").clicked() {
+                                action = ToolbarAction::OpenHelp;
+                                ui.close();
+                            }
+                            if ui.button("Settings (Ctrl+,)").clicked() {
+                                action = ToolbarAction::OpenSettings;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button("Print\u{2026} (Ctrl+P)")
+                                .on_hover_text("OS print dialog (via evince or okular)")
+                                .clicked()
+                            {
+                                print_request = true;
+                                ui.close();
+                            }
+                            if ui
+                                .button("Figure pin\u{2026} (Alt+K)")
+                                .on_hover_text("Drag a rectangle over a figure to pin it")
+                                .clicked()
+                            {
+                                pin_request = true;
+                                ui.close();
+                            }
+                            if ui.button("Figure pins").clicked() {
+                                pins_window_request = true;
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Menu");
+                    });
+            });
+            self.toolbar_w = tb.response.rect.width();
+        }
                         // ADR-069: window controls (no OS title bar) and
                         // a drag region over the empty strip. Double-
                         // click toggles maximise, as a title bar does.
@@ -25915,162 +26064,6 @@ impl eframe::App for PdfViewerApp {
             return;
         }
 
-        // --- toolbar (40px, exactly 7 controls, GLM 5.3/5.4) -------
-        // Open | Find | Bookmark | Fit | Dark | Split | menu.
-        // Tools are not toolbar buttons (Select is default,
-        // Highlight is Alt-drag/popover/H). Find opens the drawer
-        // with the field focused.
-        let mut action = ToolbarAction::None;
-        let mut print_request = false;
-        let mut pin_request = false;
-        let mut pins_window_request = false;
-        let mut toolbar_count = 0usize;
-        if !self.fullscreen {
-            let has_annotations = !self.tabs[self.active].highlights.is_empty();
-            let marked = {
-                let tab = &self.tabs[self.active];
-                self.store.has(&tab.path, tab.page)
-            };
-            let find_open = self.find.is_open();
-            egui::Panel::top("toolbar")
-                .exact_size(TOOLBAR_H)
-                .frame(
-                    egui::Frame::new()
-                        .fill(surface_color(self.dark_mode))
-                        .inner_margin(egui::Margin::symmetric(8, 4)),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        toolbar_count += 1;
-                        if ui
-                            .button("Open")
-                            .on_hover_text("Open PDF (Ctrl+O)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::Open;
-                        }
-                        toolbar_count += 1;
-                        if ui
-                            .add(egui::Button::new("Find").selected(find_open))
-                            .on_hover_text("Find in this document (/)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleFind;
-                        }
-                        toolbar_count += 1;
-                        if ui
-                            .add(
-                                egui::Button::new(if marked {
-                                    "\u{2605} Bookmarked"
-                                } else {
-                                    "\u{2606} Bookmark"
-                                })
-                                .selected(marked),
-                            )
-                            .on_hover_text("Bookmark current page (Ctrl+D)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleBookmark;
-                        }
-                        toolbar_count += 1;
-                        ui.menu_button("Fit", |ui| {
-                            if ui
-                                .selectable_label(
-                                    matches!(self.tabs[self.active].zoom, ZoomMode::FitWidth),
-                                    "Fit width (Alt+W)",
-                                )
-                                .clicked()
-                            {
-                                action = ToolbarAction::FitWidth;
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(
-                                    matches!(self.tabs[self.active].zoom, ZoomMode::FitPage),
-                                    "Fit page (Alt+P)",
-                                )
-                                .clicked()
-                            {
-                                action = ToolbarAction::ZoomFitPage;
-                                ui.close();
-                            }
-                            if ui.button("Actual size 100%").clicked() {
-                                action = ToolbarAction::ZoomActual;
-                                ui.close();
-                            }
-                        })
-                        .response
-                        .on_hover_text("Fit page to pane");
-                        toolbar_count += 1;
-                        if toggle_chip(ui, "Dark", self.dark_mode, self.dark_mode)
-                            .on_hover_text("Dark mode (Ctrl+Shift+D)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleDark;
-                        }
-                        toolbar_count += 1;
-                        if toggle_chip(ui, "Split", self.split.is_some(), self.dark_mode)
-                            .on_hover_text("Split view (Ctrl+\\)")
-                            .clicked()
-                        {
-                            action = ToolbarAction::ToggleSplit;
-                        }
-                        toolbar_count += 1;
-                        ui.menu_button("\u{2630}", |ui| {
-                            if ui.button("Rotate").clicked() {
-                                action = ToolbarAction::RotateCw;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(
-                                    has_annotations,
-                                    egui::Button::new("Export notes\u{2026} (Ctrl+Shift+E)"),
-                                )
-                                .on_disabled_hover_text("No annotations to export")
-                                .clicked()
-                            {
-                                action = ToolbarAction::ExportNotes;
-                                ui.close();
-                            }
-                            if ui.button("Document info (Ctrl+Shift+I)").clicked() {
-                                action = ToolbarAction::DocInfo;
-                                ui.close();
-                            }
-                            if ui.button("Shortcuts (Ctrl+/)").clicked() {
-                                action = ToolbarAction::OpenHelp;
-                                ui.close();
-                            }
-                            if ui.button("Settings (Ctrl+,)").clicked() {
-                                action = ToolbarAction::OpenSettings;
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui
-                                .button("Print\u{2026} (Ctrl+P)")
-                                .on_hover_text("OS print dialog (via evince or okular)")
-                                .clicked()
-                            {
-                                print_request = true;
-                                ui.close();
-                            }
-                            if ui
-                                .button("Figure pin\u{2026} (Alt+K)")
-                                .on_hover_text("Drag a rectangle over a figure to pin it")
-                                .clicked()
-                            {
-                                pin_request = true;
-                                ui.close();
-                            }
-                            if ui.button("Figure pins").clicked() {
-                                pins_window_request = true;
-                                ui.close();
-                            }
-                        })
-                        .response
-                        .on_hover_text("Menu");
-                    });
-                });
-        }
         self.toolbar_control_count = toolbar_count;
         self.selftest_dark_toggle_shown = toolbar_count == 7;
         self.apply_toolbar_action(&ctx, action);
@@ -27135,7 +27128,7 @@ impl eframe::App for PdfViewerApp {
                                         if ui.button("Open Thumbnails (Ctrl+1)").clicked() {
                                             set_left_tab = Some(LeftTab::Thumbnails);
                                         }
-                                        if ui.button("Go to page (Alt+G)").clicked() {
+                                        if ui.button("Go to page (G)").clicked() {
                                             open_goto_sidebar = true;
                                         }
                                     });
@@ -27534,7 +27527,7 @@ impl eframe::App for PdfViewerApp {
                     ui.horizontal_centered(|ui| {
                         if ui
                             .button(&page_label)
-                            .on_hover_text("Go to page (Alt+G / Ctrl+G)")
+                            .on_hover_text("Go to page (G / Ctrl+G)")
                             .clicked()
                         {
                             open_goto = true;
@@ -29323,7 +29316,7 @@ mod tests {
     #[test]
     fn v28_zone_geometry_and_tokens() {
         // GLM layout zones are exact constants the panels use.
-        assert_eq!(TAB_STRIP_H, 36.0);
+        assert_eq!(TAB_STRIP_H, 40.0);
         assert_eq!(TOOLBAR_H, 40.0);
         assert_eq!(ICON_RAIL_W, 64.0);
         assert_eq!(SIDE_PANEL_W, 240.0);
@@ -29540,11 +29533,11 @@ mod tests {
             "Ctrl+/",
             "Ctrl+Tab / Ctrl+Shift+Tab",
             "Ctrl+Shift+F",
-            "Alt+W / Alt+P",
-            "Alt+H",
-            "Alt+N",
+            "W / P",
+            "H",
+            "N",
             "/ or Ctrl+F",
-            "Alt+G or Ctrl+G",
+            "G or Ctrl+G",
             "Ctrl+\\ or F6",
             "F3 / Shift+F3, Enter",
             "F11",
