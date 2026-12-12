@@ -4899,6 +4899,8 @@ pub struct PdfViewerApp {
     toasts: Vec<Toast>,
     /// ADR-067: toasts fading out after expiry/dismiss, with start time.
     toast_exit: Vec<(Toast, f64)>,
+    /// ADR-083: the one running OCR job: source path and result channel.
+    ocr_job: Option<(PathBuf, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
     /// ADR-067: rail indicator slide (y of the active rail button).
     rail_slide: Option<Tween>,
     /// ADR-067: (tab id, dark, split) last frame, and the wash start.
@@ -5476,6 +5478,7 @@ impl PdfViewerApp {
             help_open: false,
             toasts: Vec::new(),
             toast_exit: Vec::new(),
+            ocr_job: None,
             rail_slide: None,
             wash_key: None,
             wash_start: None,
@@ -6855,6 +6858,77 @@ impl PdfViewerApp {
 
     /// Explicit dark/light choice (toolbar Dark, Ctrl+Shift+D):
     /// records Light/Dark as the theme, leaving Auto behind.
+    /// ADR-083: run `ocrmypdf --skip-text` on `src` in a background
+    /// thread. Output is `<stem>.ocr.pdf` beside the source; the poll
+    /// in `poll_ocr` opens it when done. One job at a time.
+    fn start_ocr(&mut self, ctx: &egui::Context, src: PathBuf) {
+        if self.ocr_job.is_some() {
+            self.push_toast(ctx, "OCR already running", false);
+            return;
+        }
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document".into());
+        let dst = src.with_file_name(format!("{stem}.ocr.pdf"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (src2, dst2) = (src.clone(), dst.clone());
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("ocrmypdf")
+                .arg("--skip-text")
+                .arg(&src2)
+                .arg(&dst2)
+                .output();
+            let res = match out {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
+                    "OCR needs ocrmypdf: install it (sudo apt install ocrmypdf)".to_string(),
+                ),
+                Err(e) => Err(format!("OCR failed to start: {e}")),
+                Ok(o) if o.status.success() => Ok(dst2),
+                Ok(o) => Err(format!(
+                    "OCR failed: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                        .lines()
+                        .last()
+                        .unwrap_or("unknown error")
+                )),
+            };
+            let _ = tx.send(res);
+        });
+        self.ocr_job = Some((src, rx));
+        self.push_toast(ctx, "OCR running in the background", false);
+        ctx.request_repaint();
+    }
+
+    /// Poll the OCR job: open the searchable copy when it finishes.
+    fn poll_ocr(&mut self, ctx: &egui::Context) {
+        let res = match self.ocr_job.as_ref() {
+            Some((_, rx)) => rx.try_recv(),
+            None => return,
+        };
+        match res {
+            Ok(Ok(dst)) => {
+                self.ocr_job = None;
+                let name = dst
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.push_toast(ctx, format!("OCR done: {name}"), false);
+                self.open_pdf(dst);
+            }
+            Ok(Err(msg)) => {
+                self.ocr_job = None;
+                self.push_toast(ctx, msg, false);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.ocr_job = None;
+            }
+        }
+    }
+
     fn set_dark_mode(&mut self, dark: bool, ctx: &egui::Context) {
         self.theme = if dark {
             SavedTheme::Dark
@@ -9597,13 +9671,31 @@ impl PdfViewerApp {
                         .all(|pg| tab.page_text_cached(pg).trim().is_empty())
             };
             if show_banner {
+                // ADR-083: one click runs OCR (ocrmypdf) in the
+                // background and opens the searchable copy.
                 let mut dismiss = false;
+                let mut ocr_request: Option<PathBuf> = None;
+                let tab_path = self.tabs[tab_idx].path.clone();
+                let running = self
+                    .ocr_job
+                    .as_ref()
+                    .is_some_and(|(p, _)| *p == tab_path);
                 ui.horizontal(|ui| {
-                    ui.label("This PDF has no text layer: search and selection are unavailable");
+                    ui.label(
+                        "Scanned PDF: no text layer, so search and selection are unavailable.",
+                    );
+                    if running {
+                        ui.label("OCR running\u{2026}");
+                    } else if ui.small_button("Run OCR").clicked() {
+                        ocr_request = Some(tab_path.clone());
+                    }
                     if ui.small_button("Dismiss").clicked() {
                         dismiss = true;
                     }
                 });
+                if let Some(p) = ocr_request {
+                    self.start_ocr(ctx, p);
+                }
                 if dismiss {
                     self.tabs[tab_idx].no_text_banner_dismissed = true;
                 }
@@ -25116,6 +25208,7 @@ impl eframe::App for PdfViewerApp {
         // empty state (which returns before the toolbar).
         self.show_settings_window(&ctx);
         self.show_help_window(&ctx);
+        self.poll_ocr(&ctx);
         self.show_toasts(&ctx);
 
         // --- tab strip ----------------------------------------------------

@@ -5130,3 +5130,55 @@ off-black grey as before.
 ## ADR-076: Find scope on the bar (2026-12-12)
 - The bar always names its scope: "This document" or "All
   documents", as a chip. Clicking the chip switches scope.
+
+## ADR-077: Thumbnails are light paper in dark mode (2026-12-12)
+- Rail thumbnails always render un-inverted (`thumb_texture` uses
+  `dark = false`; the worker and cache see light pixels). The main
+  canvas stays inverted (ADR-064). Viewport overlay uses the light
+  pine tokens. Placeholder is the light grey. Fixes dark-on-dark,
+  unreadable thumbnails; thumbnail text size is unchanged (ADR-056
+  fixes the thumbnail size, so text stays small by design).
+
+## ADR-078: Light ink-2 darkened (2026-12-12)
+- Light `ink2` `#5c605c` -> `#444844`, so rail/toolbar secondary
+  labels on beige clear AA with margin.
+
+## ADR-079: Dark ink gamma 0.75 (2026-12-12)
+- Dark-mode text uses `FontColorTransferFunction::Gamma(0.75)`
+  (`alpha = coverage^0.75`). egui's default dark curve was about
+  gamma 0.5, which made glyphs heavy with a halo. Light mode keeps
+  egui's default. Note: no `0.6` value existed in this codebase;
+  the baseline was egui's default curve.
+
+## ADR-080: Scrub ticks (2026-12-12)
+- Bookmarks (accent), highlights (yellow `#ffd75e`) and search hits
+  (orange `#ff9f1c`) draw as 2 px ticks on the scrub track. Position
+  is the page's centre fraction (`(page + 0.5) / pages`): an
+  approximation, since the thumb tracks scroll offset, not pages.
+
+## ADR-081: Thumbnail hover preview (2026-12-12)
+- Hovering a visible rail thumbnail shows the page at 320 pt wide
+  beside the pointer, rendered at preview scale through the normal
+  page-texture path (sharp, not an upscaled thumbnail). Suppressed
+  during a scrub drag.
+
+## ADR-082: High-contrast theme (2026-12-12)
+- `SavedTheme::HighContrast` is the third option beside Light and
+  Dark. Dark-based. A process-wide flag makes the token functions
+  return `hc_override` colours: canvas `#0e0e0e`, surfaces
+  `#141414`..`#202020` (never pure black), ink `#ffffff` (>=15:1),
+  hairline `#808080`, accent `#7ff0d8`. Unit-tested as a pure
+  function, so parallel tests keep their dark tokens.
+- Forward-compat limit: an older build cannot parse the new variant
+  and drops that session file's theme. The mirrored `dark_mode`
+  flag is saved, but the file read itself fails on the old build.
+
+## ADR-083: One-click OCR for scanned PDFs (2026-12-12)
+- The no-text banner gets "Run OCR". It runs
+  `ocrmypdf --skip-text <src> <stem>.ocr.pdf` in a background
+  thread (one job at a time) and opens the result when done. Toasts
+  report progress and failure (missing binary gives an install hint).
+- External tool, not a crate: `ocrmypdf` is optional at runtime and
+  needs tesseract. Nothing added to Cargo.toml. Verified end-to-end
+  under Xvfb on a scanned test page: banner -> OCR -> `scan.ocr.pdf`
+  opened.
