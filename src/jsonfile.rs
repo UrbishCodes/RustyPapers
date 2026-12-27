@@ -86,7 +86,9 @@ pub fn write_atomic(path: &Path, json: &str) -> io::Result<()> {
     let write_tmp = (|| -> io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(json.as_bytes())?;
+        let t0 = std::time::Instant::now();
         f.sync_all()?; // bytes reach the platter before the rename
+        crate::perf::log_stall("fsync", t0.elapsed());
         Ok(())
     })();
     if let Err(e) = write_tmp {
