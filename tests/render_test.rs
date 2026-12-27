@@ -268,7 +268,7 @@ fn worker_render_matches_main_thread() {
             .render(scale, 0)
             .expect("main-thread render");
         let key = (scale * 32.0).round() as u32;
-        let outcome = worker.request(page, scale, key, 0, false, false);
+        let outcome = worker.request(page, scale, key, 0, false, false, 0);
         assert!(
             matches!(outcome, RequestOutcome::Sent),
             "worker request not sent: {outcome:?}"
@@ -288,19 +288,24 @@ fn worker_render_matches_main_thread() {
         }
         let wimg = got.expect("worker produced no result in 5s");
         assert_eq!(
-            wimg.width,
+            wimg.width(),
             main_img.width,
             "width differs on page {}",
             page + 1
         );
         assert_eq!(
-            wimg.height,
+            wimg.height(),
             main_img.height,
             "height differs on page {}",
             page + 1
         );
+        let worker_rgba: Vec<u8> = wimg
+            .pixels()
+            .iter()
+            .flat_map(|px| px.to_srgba_unmultiplied())
+            .collect();
         assert_eq!(
-            wimg.rgba,
+            worker_rgba,
             main_img.rgba,
             "worker pixels differ from main-thread pixels on page {}",
             page + 1
@@ -308,8 +313,8 @@ fn worker_render_matches_main_thread() {
         eprintln!(
             "[probe] worker pixels == main-thread pixels page={} scale={scale:.2} {}x{}",
             page + 1,
-            wimg.width,
-            wimg.height
+            wimg.width(),
+            wimg.height()
         );
     }
     // Dropping the worker joins its thread: if this returns, no
@@ -384,7 +389,7 @@ fn worker_rotated_render_matches_main_thread() {
         .expect("main-thread rotated render");
     let mut worker = RenderWorker::spawn(path.clone(), 1001, None);
     let key = (scale * 32.0).round() as u32;
-    let outcome = worker.request(0, scale, key, 1, false, false);
+    let outcome = worker.request(0, scale, key, 1, false, false, 0);
     assert!(
         matches!(outcome, RequestOutcome::Sent),
         "worker rotated request not sent: {outcome:?}"
@@ -402,15 +407,20 @@ fn worker_rotated_render_matches_main_thread() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let wimg = got.expect("worker produced no rotated result in 5s");
-    assert_eq!(wimg.width, main_img.width, "rotated width differs");
-    assert_eq!(wimg.height, main_img.height, "rotated height differs");
+    assert_eq!(wimg.width(), main_img.width, "rotated width differs");
+    assert_eq!(wimg.height(), main_img.height, "rotated height differs");
     assert_eq!(
-        wimg.rgba, main_img.rgba,
+        wimg.pixels()
+            .iter()
+            .flat_map(|px| px.to_srgba_unmultiplied())
+            .collect::<Vec<u8>>(),
+        main_img.rgba,
         "worker rotated pixels differ from main-thread rotated pixels"
     );
     eprintln!(
         "[probe] worker rotated pixels == main-thread rotated pixels 90 CW {}x{}",
-        wimg.width, wimg.height
+        wimg.width(),
+        wimg.height()
     );
     drop(worker);
 }
@@ -442,7 +452,7 @@ fn worker_dark_render_matches_inverted_main_thread() {
             .expect("main-thread render");
         invert_luminance_rgba(&mut main_img.rgba);
         let key = (scale * 32.0).round() as u32;
-        let outcome = worker.request(page, scale, key, 0, true, false);
+        let outcome = worker.request(page, scale, key, 0, true, false, 0);
         assert!(
             matches!(outcome, RequestOutcome::Sent),
             "worker dark request not sent: {outcome:?}"
@@ -461,19 +471,24 @@ fn worker_dark_render_matches_inverted_main_thread() {
         }
         let wimg = got.expect("worker produced no dark result in 5s");
         assert_eq!(
-            wimg.width,
+            wimg.width(),
             main_img.width,
             "dark width differs on page {}",
             page + 1
         );
         assert_eq!(
-            wimg.height,
+            wimg.height(),
             main_img.height,
             "dark height differs on page {}",
             page + 1
         );
+        let worker_rgba: Vec<u8> = wimg
+            .pixels()
+            .iter()
+            .flat_map(|px| px.to_srgba_unmultiplied())
+            .collect();
         assert_eq!(
-            wimg.rgba,
+            worker_rgba,
             main_img.rgba,
             "worker dark pixels differ from inverted main-thread pixels on page {}",
             page + 1
@@ -481,8 +496,8 @@ fn worker_dark_render_matches_inverted_main_thread() {
         eprintln!(
             "[probe] worker dark pixels == inverted main-thread pixels page={} scale={scale:.2} {}x{}",
             page + 1,
-            wimg.width,
-            wimg.height
+            wimg.width(),
+            wimg.height()
         );
     }
     drop(worker);
@@ -636,7 +651,7 @@ fn worker_opens_protected_pdf_with_password() {
     let mut worker = RenderWorker::spawn(path.clone(), 1003, Some(pw));
     let key = (scale * 32.0).round() as u32;
     assert_eq!(
-        worker.request(0, scale, key, 0, false, false),
+        worker.request(0, scale, key, 0, false, false, 0),
         RequestOutcome::Sent,
         "worker (with password) request not sent"
     );
@@ -654,7 +669,11 @@ fn worker_opens_protected_pdf_with_password() {
     }
     let wimg = got.expect("worker (with password) produced no result in 5s");
     assert_eq!(
-        wimg.rgba, main_img.rgba,
+        wimg.pixels()
+            .iter()
+            .flat_map(|px| px.to_srgba_unmultiplied())
+            .collect::<Vec<u8>>(),
+        main_img.rgba,
         "worker protected-doc pixels differ from main-thread pixels"
     );
     eprintln!("[probe] worker with password rendered the protected page byte-identical");
