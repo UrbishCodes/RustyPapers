@@ -5686,3 +5686,428 @@ off-black grey as before.
   filenames) stay at 0.35.1 until the next packaging round
   rebuilds them against a published 0.35.2 tarball; no GitHub
   Release for 0.35.2 yet.
+
+## ADR-107: Resize render deferral, v0.35.3 (2026-12-14)
+
+- Split-divider drags (and window resizes) ghosted/tore: in fit
+  modes every intermediate pane width changed the effective zoom,
+  so each frame queued fresh Poppler renders at a new scale and
+  drew the blank pending slab over the page until they landed;
+  renders piled up faster than the worker drained them.
+- Fix: pane-geometry changes arm a 150ms quiet window per tab.
+  While it runs, `page_texture` issues NO new render requests and
+  the closest cached texture of the page (same rotation/dark) is
+  scaled into the draw rect; the pane background is repainted
+  every frame as before. A delayed repaint guarantees the settle
+  frame, after which exact-scale renders resume and re-centre per
+  ADR-104. The scaled-cached stand-in also replaces the blank
+  slab while an exact render is in flight generally (zoom ease).
+- No zoom/scroll/split-toggle behaviour changes; fixed-percent
+  zooms were already exact-cache hits and are untouched.
+
+## ADR-108: No split pane name chips, v0.35.4 (2026-12-14)
+
+- Removed the "Left \u00b7 file.pdf" / "Right \u00b7 file.pdf" chips
+  painted over split panes (ADR-074). The tab bar represents the
+  focused pane: clicking a pane sets `self.active` to that pane's
+  tab (`focus_pane`, ADR-018), so its tab highlights as active.
+  The subtle focus ring and the divider grip handle stay.
+
+## ADR-109: Geometric selection + multi-file open, v0.35.5 (2026-12-14)
+
+- Text selection on multi-column/complex layouts highlighted
+  scattered text: the drag selected one contiguous char range in
+  Poppler text order, which interleaves columns. Selection is now
+  geometric: chars group into visual line segments split at column
+  gutters; a drag takes partial start/end segments and whole
+  middle segments only from columns the drag spans. Copied text
+  assembles segment-by-segment in reading order (column first).
+  `TextSelection` carries the selected char `ranges` (start/end
+  remain the bounding range for session compat); overlay draws
+  only the runs, and highlight creation stores one highlight per
+  run so annotations never paint neighbouring columns.
+- Open dialog is multi-select (`pick_files`) at every open site
+  (rail, Ctrl+O/T, tab-strip +, empty state); each chosen
+  PDF/Markdown/text file opens as its own tab.
+
+## ADR-110: Selection exactness + draggable popover, v0.35.6 (2026-12-14)
+
+- Geometric selection (ADR-109) still leaked on dense cheatsheet
+  cells. Three causes: (1) nearest-segment scoring
+  (`dx + 20*dy`) resolved a drag ending in the blank bottom of a
+  cell to the neighbouring column's line at pointer height;
+  (2) middle segments were included by overlap with the
+  start/end segments' x-span, so short indented end lines
+  dropped full middle lines and edge overlap pulled neighbours
+  in; (3) line grouping by any-char y-overlap let tall glyphs
+  bridge adjacent dense lines. Selection now clusters segments
+  into columns by x-overlap (wide title/table segments excluded
+  while clustering) and blocks by large vertical gaps; a
+  same-column drag takes only that column, a cross-column drag
+  takes the start block to its end, intermediate same-row
+  blocks whole, and the end block from its start. Pointer
+  x inside a column always resolves to that column. Partial
+  lines include the char under the pointer.
+- The selection popover (Copy/colours/Underline/Note) is
+  draggable by its grip handle, clamped inside the window. The
+  dragged position is remembered for the current selection
+  only; a new selection re-anchors near itself.
+- ASUS test install only; no GitHub push (Urbish's instruction).
+
+## ADR-111: Initial-open hang / lag, v0.35.7 (2026-12-16)
+
+- Report: GNOME "RustyPapers Is Not Responding" on initial PDF
+  open (ASUS, power-saving mode), general lag. Diagnosed on the
+  Dell only (ASUS untouched, Urbish studying there); no GitHub
+  push. Env-gated profiling (`RUSTYPAPERS_PROFILE=1`) added:
+  restore/open of 7 study PDFs 75 ms and first `ui()` frame
+  37 ms pinned to one Dell core — the block is accumulated
+  initial-open work + worker contention, amplified by a capped
+  CPU, not one synchronous stall.
+- Measured waste removed: (1) `highlight_rects` extracted page
+  text + per-char layout (~20-35 ms/dense page) for every
+  pre-render page even with zero highlights — early-out, and
+  the cached layout is `Rc` instead of cloned per page/frame.
+  (2) Canvas + thumbnail rail asked Poppler for every page's
+  size every frame (2n `get_page` calls) — lazy per-tab cache.
+  (3) Far off-screen canvas pages paid an egui interact + slab
+  paint every frame; off-screen rail rows paid click/drag
+  interact — both virtualised (rects still computed).
+  (4) Render worker batch could spend itself on thumbnails
+  queued before the visible page — pages outrank thumbs, and
+  the rail defers thumb requests while page renders fly.
+  (5) Repaint-while-rendering paced at 16 ms instead of
+  spinning full redraws against the worker.
+  (6) A restored open find re-ran its full-document search
+  synchronously inside `new()` (208 ms measured, dense 96-page
+  PDF, one core) before the first frame — deferred to one tab
+  per frame after frame 2, query/cursor preserved meanwhile.
+
+## ADR-112: Tab-strip overflow past the window, v0.35.8 (2026-12-27)
+
+- Report: with many files open the tab bar overflowed the screen
+  and minimise/maximise/close left the right edge. The v0.35.0
+  fix (fixed controls zone + `tab_layout` budget) was necessary
+  but not sufficient: it budgeted 110pt per tab, yet each tab
+  DREW ~173pt. Root cause: the title `Button` used `min_size`,
+  and egui Buttons grow past `min_size` to fit their label —
+  while `tab_labels` widened colliding labels by +12 chars
+  (21 chars ≈ 149pt of button), with MD/TXT badge and dirty dot
+  added after ellipsizing. `scope_builder(max_rect)` does not
+  clip allocation, so tabs painted across the controls zone and
+  the overflow/"+ " buttons landed off-window. Measured on the
+  Dell (1920x1080 panel, scale 1.25, logical 1536x864; window
+  content 960x540pt): 30 long-named PDFs, tabs_rect ended at
+  840pt, drawn tabs reached 1049.6pt, overflow button
+  1052-1090pt and "+" 1092-1116pt — both off-window.
+- Fix: title buttons are exact-size (`add_sized`) with
+  `Button::truncate()`, never `min_size`; colliding labels are
+  re-windowed around the first differing character within the
+  same char budget (`distinguishing_label`, e.g. "…ter 01 De…")
+  instead of widening; the overflow button gets an exact 52pt
+  slot inside the 80pt actions reserve with a capped count
+  label, and its menu entries are ellipsized. The strip was
+  extracted into `draw_tab_strip` returning a geometry outcome;
+  `RUSTYPAPERS_PROFILE=1` logs strip geometry on change.
+- Proof: headless egui test drives the real `draw_tab_strip`
+  with 30 long colliding titles (incl. badges/dirty) at widths
+  1920/1536/1280/960/700 — failed pre-fix (tab right 1850.9,
+  close 1875.7 vs tabs_rect right 1800 at width 1920), passes
+  post-fix: every tab/close/overflow/"+" rect inside the tab
+  zone, controls full-size inside the viewport, active tab's
+  close visible, strip height unchanged vs 1 tab.
+
+## ADR-113: Scroll / Highlighter canvas mode switch, v0.35.8 (2026-12-27)
+
+- Urbish: always-on selection/highlighter drag makes touch
+  scrolling difficult. ONE cyclable item in the left rail
+  (after Split) shows the current mode by icon + caption
+  ("Scroll" / "Highlight", wash marks Scroll active); a tap
+  cycles Scroll -> Highlighter -> Scroll. Not separate buttons.
+- Scroll mode: primary drag pans/scrolls the page (same path
+  as the Space-Hand pan), text selection never starts and Alt
+  does not re-arm it; a plain click still follows links.
+  Highlighter mode is the original behaviour unchanged (plain
+  drag selects, Alt-drag highlights). Space-Hand pan and
+  wheel/trackpad scrolling work in both modes (wheel bypasses
+  the drag routing entirely). Entering Scroll drops any
+  in-flight selection drag.
+- Persisted as `canvas_mode` in session.json ("scroll" /
+  "highlighter", string like `highlight_color`); old sessions
+  default to Highlighter, so defaults are unchanged. Routing
+  is the pure `effective_tool`/`drag_action` pair, unit-tested
+  for cycling, both modes, Alt, and Space; session round-trip
+  and old-file default are tested too. Rail control count for
+  the self-test goes 7 -> 8.
+
+## ADR-114: Overflow menu = hidden tabs only, LRU swap, v0.35.9 (2026-12-27)
+
+- Bug (Urbish): the "▾ N" dropdown listed ALL open files
+  including bar-visible ones, and picking a hidden file
+  displaced an unpredictable tab invisibly.
+- New pure state model `src/taboverflow.rs` (`TabOverflow`,
+  keyed by tab id): visible slots in bar order, hidden list
+  (menu top first), LRU order (least-recent first), capacity
+  from the strip width. Invariants: visible ∪ hidden = all
+  open tabs, ∩ = ∅, active always visible/never in menu,
+  badge = hidden length = menu item count.
+- Selecting a hidden tab swaps it into the slot of the
+  least-recently-used visible tab (never the active tab or
+  split panes); the displaced tab goes to the top of the
+  hidden list; the swapped-in tab keeps the displaced tab's
+  bar position and becomes active. LRU updates on every
+  activation (`switch_to_tab`, pane focus/load, restore,
+  direct active changes reconciled in `sync`).
+- Opening a new file when the bar is full uses the same LRU
+  rule (previous active protected). Resize shrink displaces
+  LRU non-protected first; grow/close refills from the hidden
+  top. Drag-reorder reorders visible slots only.
+- Menu render lists the hidden set only; ADR-112 tab-strip
+  layout/window-controls geometry untouched.
+- Proof: unit tests in `taboverflow.rs` (partition, badge,
+  LRU swap, open-when-full, resize/close) and headless-egui
+  e2e `tab_overflow_menu_hidden_only_lru_swap_e2e` (12 PDFs,
+  real pointer clicks opening the menu and picking a hidden
+  file) — both shown failing on the old logic, passing after.
+
+## ADR-115: Scroll perf HUD + bench, upload off UI thread, v0.35.9 (2026-12-27)
+
+- F3 perf HUD (frame/ui/upload ms, rasterized, cache
+  hit/miss + MB, max visible blank, queue, stale) and
+  `--bench-scroll <pdf>` CSV driver (warmup, constant
+  3 pp/s x120 pages, pause, fling 15 pp/s x120 pages at
+  150% zoom; `scripts/gen_bench_pdf.py` makes the 500-page
+  mixed text/vector/scanned bench PDF). Release builds only.
+- Measured before (500pp, Dell): constant frame p99 17.39 ms,
+  ui p99 5.75 ms of which upload p99 5.00 ms — the
+  RGBA->ColorImage copy in the drain dominated ui_ms.
+- Fixes: worker converts to ColorImage before sending
+  (UI load_texture only); 8 MiB/frame page-upload budget in
+  the drain (extras wait a frame); render priority
+  visible(0) > prefetch(1) > thumb(2) in prepare_batch;
+  prefetch ahead margin scales with scroll velocity
+  (~0.35 s of travel, capped 12000pt); applied scroll delta
+  clamped to one viewport/frame.
+- After: constant ui p99 1.85 ms, upload p99 0.01 ms,
+  blank 0, jumps 0, cache hit 97.8% constant / ~93% fling,
+  idle CPU 0.80% of one core. Frame p99 (~17.3 ms) and one
+  ~73 ms stall/phase remain — ui_ms is ~0.9 ms during the
+  stall, so it sits in paint/compositor, not layout/upload;
+  frame p99 < 16.7 is not met at 60 Hz vsync (p50 = 16.68).
+
+## ADR-116: Scrollable tab bar replaces overflow/LRU/swap, v0.35.10 (2026-12-27)
+
+- Supersedes ADR-114. The bar holds ALL open tabs in open
+  order (`src/tabbar.rs` pure model, `taboverflow.rs` deleted);
+  nothing hidden/displaced; order changes only by drag.
+  Tabs shrink to 110pt minimum (ellipsis + full-name tooltip),
+  then the bar scrolls horizontally (wheel + ‹ › controls at
+  the actions end, shown only when overflowing). Dropdown
+  lists ALL tabs in bar order, active ✓, type-to-filter;
+  selecting switches + scrolls into view, never moves tabs.
+- Single open appends + active + scroll into view. Batch
+  appends in selection order, FIRST selected active (already
+  open files not duplicated/moved). Background open (Ctrl+click
+  "+" or Settings toggle) appends, keeps active, no scroll.
+  Close never reorders; closing active activates nearest
+  right, else left. Ctrl+Tab/Ctrl+Shift+Tab unchanged.
+- Inactive tabs release rendered textures on switch (active +
+  split panes keep the 384 MiB budget); Poppler documents
+  stay open, never reopened on switch. Lazy-reopen setting
+  additionally drops inactive text/layout caches.
+- Proof: `tabbar` unit tests (15-file fixture, batch-first,
+  background, close rule, filter/wheel bounds) and headless
+  e2e `scrollable_tab_bar_fixture_e2e` (real clicks: dropdown
+  pick 03, batch 03+16+17) — both shown failing on the old
+  model, passing after; 30-tab geometry test updated.
+
+## ADR-117: Start screen redesign, v0.35.11 (2026-12-27)
+
+- Centred column ≤760pt, ≥24pt gutters, whole-screen
+  ScrollArea; hero logo ≤72pt tall only at height ≥800
+  (small wordmark below); visible drop zone with drag-over
+  highlight; recents above the fold. Verified headlessly
+  (egui_kittest not in deps) at 1920x1080 + 1220x683:
+  interactive rects inside viewport, footer inside column,
+  mascot ∩ text = ∅.
+- Recents: number badges on all, page-1 thumbnails
+  (worker-thread render, disk-cached PNG), filename primary,
+  relative folder secondary (~/…, share-relative for gvfs
+  SMB — no IP/gvfs noise), full path tooltip only, progress
+  p.x/y + bar (SavedTab.n_pages), file age, filter-as-you-type
+  with ↑↓+Enter, right-click (open/background/show folder/
+  copy path/pin/remove), pinned first (session
+  pinned_recents), missing/SMB status dot + Reconnect.
+- Restore: "Restore N tabs from last session", hover preview
+  of names, Preview… checkboxes + restore-selected; restore
+  reopens saved order then activates saved active tab.
+  Reopen-closed appends right + active. Multi-drop uses the
+  ADR-116 batch rule. Last tab closing lands here.
+  Ctrl+1..9 switches tab N (replaces rail-digit mapping;
+  never opens recents).
+- Mascot bottom-right with 24pt margin, dismissible ×,
+  reacts to drag-over. Footer quiet text links; reopen-closed
+  hidden when none. Window explicitly opaque
+  (with_transparent(false)). "+" pinned at the right end of
+  the tab bar outside the scroll region — actions zone always
+  reserved so it never moves; "No document open" dropped.
+
+## ADR-118: No tab scroll buttons; dropdown filter stays open, v0.35.12 (2026-12-27)
+
+- Removed ‹ › tab-bar scroll buttons at Urbish's request:
+  wheel/gesture scrolling + all-tabs dropdown remain, "+"
+  still pinned right outside the scroll region. Actions zone
+  106pt → 54pt (dropdown + "+"), tab viewport widens.
+- Bug: clicking the dropdown "Filter tabs…" field instantly
+  closed the menu — egui `Popup::menu` defaults to
+  `CloseOnClick` (any click, inside included). Fixed with
+  `CloseOnClickOutside`: filter click/typing/right-click keep
+  it open, Esc/click-outside close, selecting switches+closes.
+- Regression test drives real strip: actions-zone geometry,
+  open menu, left/right-click filter, type "03 -" filters to
+  one entry, select switches and closes.
+
+## ADR-119: Batch A truth-in-labelling, v0.35.13 (2026-12-27)
+
+Claude (project lead) Phase 2 Batch A: UI tells the truth, no
+behaviour change except where the label was the defect.
+- One BINDINGS table (id/group/keys/action) drives Ctrl+/ help,
+  menu labels and tooltips via hint()/binding_keys(). Ctrl+1..9
+  truthfully = switch to tab 1..9; stale rail Ctrl+1..4 hints
+  removed (rail panels have no digit shortcut until Batch C1
+  adds Alt+1..4 entries — hints then appear automatically, no
+  lying interim). Alt+K pin-figure added to help.
+- "Floating find bar" wording → docked bottom bar (help +
+  drawer tooltip). Pages header tooltip: Collapse/Show
+  thumbnails. Side-panel width slider suffix px → pt.
+- Self-test relabelled "Developer self-test — modifies your
+  data (next launch, needs PDFVIEWER_SELFTEST)"; toggle already
+  gates with the env var, kept as the smallest truthful change.
+- Export-notes disabled reason corrected: no highlights/notes
+  in this document; figure pins explicitly not included.
+
+## ADR-120: Batch B undo/cancel/errors, v0.35.14 (2026-12-27)
+
+Claude (project lead) Phase 2 Batch B. Failing-first each
+(3 `batch_b_*` tests, compile-fail before, pass after).
+- B1 Undo per-document: entries already carried their document
+  path; the global stack was the lie. `pop_latest_for_doc` /
+  `stack_has_doc` route Ctrl+Z, Ctrl+Shift+Z and new menu
+  Undo/Redo "(this document)" items (disabled + truthful hover
+  when the active document has no history, even if another
+  does). New edits clear only their own document's redo.
+  No page-delete operation exists; annotation/bookmark ops are
+  the undoable set, each scoped to its document.
+- B2 Cancel actually cancels: OCR had no cancel at all.
+  `OcrJob` carries an AtomicBool; worker polls every 50 ms in
+  `run_cancellable`, kills ocrmypdf, deletes the `.partial`
+  output, acknowledges `JobOutcome::Cancelled` — UI shows
+  "Cancelling…" until ack, then toast "OCR cancelled", never
+  success. Output written to `<stem>.ocr.pdf.partial`, renamed
+  only on real success. Notes export is synchronous/instant
+  (no cancel button to lie); it now writes via `.partial` +
+  rename (`write_atomic`) so failures leave nothing
+  complete-looking.
+- B3 One error path: `surface_error` → visible error slot.
+  Routed: OCR failure/missing ocrmypdf, export failure,
+  recent-list save failure, bookmark undo save failure
+  (annotation/session/settings saves already toasted).
+  Log-only by design (internal, no user action): self-test and
+  profile/screenshot diagnostics, CLI usage errors in main.rs,
+  legacy sidecar/data migration notes, render worker spawn
+  failure (pages stay blank + retry path), unrestorable
+  session-file skip, `let _ =` temp/backup cleanup in
+  jsonfile.rs and test teardown.
+- B-followup (logged, NOT fixed): toast Undo button undoes its
+  named entry by identity even if that document is not active
+  (explicit, labelled action — review whether it should also
+  scope to the active document).
+
+## ADR-121: Batch B items 4/6/7 + self-test re-pin, v0.35.15 (2026-12-27)
+
+Claude (project lead) order confirmed. Failing-first: 3
+`batch_b2_*` tests (compile-fail before, pass after).
+- Self-test steps 70/97/100 re-pinned bounded: 70 second
+  "compiler" match overall + bounded goto/wait (study book
+  page 1 has one); 97 Ctrl+1/2/3 assert tab switching truth
+  (Alt+1..4 rail not yet implemented, Batch C1 — not faked),
+  Ctrl+Shift+N toggle normalised; 100 needles current files
+  complete notes / study book / cheatsheet v2.
+- Settings/width: live-apply all verified, caption added,
+  width pt, slider drives left panel only, persist debounced
+  0.4s quiet (was session write per slider tick), stale
+  170/floating-bar comments fixed.
+- Glossary: all-documents scan expands variants (text + PDF,
+  deduped) like per-document find.
+- Pins: schema upgrade source_path (canonical) + rect page-pt
+  + created_at, serde-default migration for filename-only
+  legacy records (match by filename). Unified export
+  highlights+underlines+notes+pins; export enabled pins-only.
+  Verb+object labels Pin figure / View figure pins /
+  Highlight selection / Underline selection; Notes panel
+  gains Underline selection control.
+
+## ADR-122: C1 panel clipping + region clip, v0.35.16 (2026-12-27)
+
+Claude (project lead) C1. Failing-first: 2 `c1_*` tests
+(9 compile errors before, pass after).
+- C1a panel clipping: outline empty-state buttons stack
+  full-width below 268pt inner (was 268 in 224); Notes and
+  bookmark inline editors clamp to panel width (egui 280pt
+  default overflowed); Notes highlight/citation/export rows
+  and bookmark rename row wrap; bookmark add button wraps;
+  search drawer field clamps (was 200 + close in 164 inner)
+  and scope/prev-next/case rows wrap; thumbnail viewport
+  overlay + placeholder use the theme (were hardcoded
+  light in dark mode).
+- C1b region clip (Alt+Shift+K / menu "Clip region…"):
+  drag over a page copies the region as an image
+  (egui `copy_image`, no new dependency) and opens a PNG
+  save dialog (`<stem>-p<N>-clip.png`); cancelling the
+  dialog keeps the clipboard copy and says so; write/render
+  failures go through `surface_error`. Optional "Also save
+  as figure pin" toggle in the clip banner, default off.
+  Esc cancels. PNG bytes via cairo (`pins::png_bytes`).
+- Self-test stale steps: none re-pinned this batch — the
+  remaining 25 depend on renamed fixture files
+  (CSC365/CDC-complete/Exam Strategy), not adjacent code;
+  re-pinning without those fixtures would be guessing.
+
+## ADR-123: C2 page operations, v0.35.17 (2026-12-27)
+
+Claude C2. Rotate current page / delete current page /
+extract range / reorder / merge / split, ALWAYS writing a new
+file — original never mutated (same-file output refused,
+`.partial` + rename). Engine: `lopdf` 0.36 (pure Rust,
+object-preserving; qpdf absent on Dell, gs re-distils and
+drops annotations/links). Merge recomputes `max_id` or merged
+objects vanish from the xref. UI: logo menu "Page operations"
+submenu + dialog (page spec, open-result checkbox default on);
+errors in dialog + `surface_error`, success toast.
+Failing-first: 3 `c2_*` tests (compile-fail before) — range
+parsing, ops verified by extracted text + rotation, original
+byte-identical, merge/split + overwrite refusal.
+
+## ADR-124: C3 remaining, v0.35.18 (2026-12-27)
+
+Alt+1..4 rail panels (Thumbnails/Outline/Notes/Bookmarks;
+Ctrl+1..9 stays tabs), BINDINGS + rail tooltips generated,
+self-test step97 asserts Alt+2. Metadata title garbage
+(Untitled/MSWord/control-char) falls back to filename stem.
+Mascot hit rect = opaque body (central 60%, bottom strip when
+docked); position unchanged, scrub sides clickable. Zoom label
+honest when 8192 texture clamp caps raster: "800% (rendered
+683%)"; tiling still future. Perf: log_stall >=50ms around
+frame/paint + fsync only. Free-text annotations: standalone
+note kind (start=end=0), colour choice, sidecar round-trip,
+unified export, Notes panel "Add free-text note", undoable.
+Highlight colours already existed (6 swatches ADR-097).
+Failing-first: c3_* tests compile-failed before (12 errors).
+
+## ADR-125: v0.36.0 ship, OCR skipped (2026-12-27)
+
+Urbish: skip OCR (not needed), ship current progress, will
+test later. v0.36.0 = v0.35.18 content. Yet-to-test status:
+live clip clipboard paste/PNG dialog and page-ops dialog
+unverified by him; stated in release notes. No OCR layer
+work; existing optional ocrmypdf route unchanged.
