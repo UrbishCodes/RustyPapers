@@ -18,7 +18,7 @@
 //! the old synchronous render path — the viewer never hangs or
 //! crashes because of the worker.
 
-use crate::pdf::{Document, RenderedImage};
+use crate::pdf::Document;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,6 +107,11 @@ pub struct RenderRequest {
     /// page/rotation/width/dark — fully describes the pixels, so a
     /// jump or zoom does not invalidate it).
     pub thumb: bool,
+    /// ADR-115 priority: 0 = visible page, 1 = prefetch margin,
+    /// 2 = thumbnail. Visible renders outrank prefetch in
+    /// `prepare_batch` (was: most-recent wins, which favoured
+    /// the furthest prefetch page during a fling).
+    pub priority: u8,
 }
 
 /// One render result from the worker thread.
@@ -121,7 +126,12 @@ pub enum RenderResult {
         rotation: u8,
         dark: bool,
         thumb: bool,
-        image: RenderedImage,
+        /// Converted on the worker (ADR-115): the RGBA ->
+        /// ColorImage copy (~5 ms for a 7 MB page) used to run
+        /// on the UI thread in the drain and dominated ui_ms.
+        image: egui::ColorImage,
+        width: usize,
+        height: usize,
     },
     /// This page failed to render on the worker. The main thread falls
     /// back to a synchronous render for it (once per epoch — the key
@@ -201,18 +211,37 @@ pub fn dedup_requests(reqs: Vec<RenderRequest>) -> Vec<RenderRequest> {
 pub const MAX_RENDER_BATCH: usize = 2;
 
 /// Prepare one render batch from everything queued: collapse to one
-/// render per page (`dedup_requests`), then keep only the most recent
-/// `MAX_RENDER_BATCH` requests. Returns (to render, skipped). Pure,
-/// unit-tested.
+/// render per page (`dedup_requests`), then keep only
+/// `MAX_RENDER_BATCH` requests. Page renders outrank thumbnails
+/// (ADR-111): at first open the rail queues its visible thumbs
+/// before the canvas queues its pages, and the old most-recent
+/// rule could spend the whole batch on thumbs while the page the
+/// user is staring at waited — on a power-saving CPU that queue
+/// is seconds. Within each class the most recent requests win
+/// (they describe the current viewport). Returns (to render,
+/// skipped). Pure, unit-tested.
 pub fn prepare_batch(reqs: Vec<RenderRequest>) -> (Vec<RenderRequest>, Vec<RenderRequest>) {
     let deduped = dedup_requests(reqs);
     if deduped.len() <= MAX_RENDER_BATCH {
         return (deduped, Vec::new());
     }
-    let skip = deduped.len() - MAX_RENDER_BATCH;
-    let mut rest = deduped;
-    let skipped: Vec<RenderRequest> = rest.drain(..skip).collect();
-    (rest, skipped)
+    // Rank: pages before thumbs; later requests before earlier
+    // ones within a class. Keep the best MAX_RENDER_BATCH, in
+    // their original request order.
+    let mut ranked: Vec<usize> = (0..deduped.len()).collect();
+    ranked.sort_by_key(|&i| (deduped[i].priority, std::cmp::Reverse(i)));
+    let keep: std::collections::HashSet<usize> =
+        ranked.into_iter().take(MAX_RENDER_BATCH).collect();
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    for (i, req) in deduped.into_iter().enumerate() {
+        if keep.contains(&i) {
+            kept.push(req);
+        } else {
+            skipped.push(req);
+        }
+    }
+    (kept, skipped)
 }
 
 /// Per-tab render bookkeeping (pure, unit-tested): the current epoch,
@@ -259,6 +288,10 @@ impl EpochTracker {
 
     fn inflight_count(&self) -> usize {
         self.inflight.len()
+    }
+
+    fn page_inflight_count(&self) -> usize {
+        self.inflight.iter().filter(|k| !k.4).count()
     }
 }
 
@@ -370,6 +403,12 @@ impl RenderWorker {
         self.tracker.inflight_count()
     }
 
+    /// Page (non-thumbnail) renders in flight — the thumbnail
+    /// rail defers to these at open (ADR-111).
+    pub fn page_inflight_count(&self) -> usize {
+        self.tracker.page_inflight_count()
+    }
+
     /// Bump the epoch (zoom changed / jumped): in-flight renders go
     /// stale and failed keys are retried.
     pub fn bump_epoch(&mut self) {
@@ -381,6 +420,7 @@ impl RenderWorker {
     /// Ask for a render, unless the same (page, scale, rotation,
     /// dark) is already in flight or the worker is dead. A failed send marks
     /// the worker dead (its thread is gone).
+    #[allow(clippy::too_many_arguments)]
     pub fn request(
         &mut self,
         page: usize,
@@ -389,6 +429,7 @@ impl RenderWorker {
         rotation: u8,
         dark: bool,
         thumb: bool,
+        priority: u8,
     ) -> RequestOutcome {
         if self.dead {
             return RequestOutcome::Dead;
@@ -406,6 +447,7 @@ impl RenderWorker {
             rotation,
             dark,
             thumb,
+            priority,
         };
         match self.tx.as_ref().map(|tx| tx.send(req)) {
             Some(Ok(())) => RequestOutcome::Sent,
@@ -583,6 +625,7 @@ fn worker_main(
                         if req.dark {
                             crate::pdf::invert_luminance_rgba(&mut image.rgba);
                         }
+                        let (width, height) = (image.width, image.height);
                         RenderResult::Ready {
                             doc_id: req.doc_id,
                             page: req.page,
@@ -591,7 +634,9 @@ fn worker_main(
                             rotation: req.rotation,
                             dark: req.dark,
                             thumb: req.thumb,
-                            image,
+                            image: image.to_color_image(),
+                            width,
+                            height,
                         }
                     }
                     Err(e) => RenderResult::Failed {
@@ -690,6 +735,10 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruCache<K, V> {
         self.order.iter()
     }
 
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.map.values()
+    }
+
     /// Look up a key, refreshing its recency.
     pub fn get(&mut self, key: &K) -> Option<&V> {
         if self.map.contains_key(key) {
@@ -736,6 +785,7 @@ mod tests {
             epoch,
             rotation: 0,
             dark: false,
+            priority: 1,
         }
     }
 
@@ -816,6 +866,28 @@ mod tests {
         assert_eq!(kept.iter().map(|r| r.page).collect::<Vec<_>>(), vec![6, 7]);
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].page, 5);
+    }
+
+    #[test]
+    fn prepare_batch_pages_outrank_thumbs() {
+        // ADR-111: at first open the rail queues thumbs before
+        // the canvas queues pages; the batch must still render
+        // pages first or the visible page waits behind thumbs.
+        let mut batch: Vec<RenderRequest> = (0..4)
+            .map(|p| RenderRequest {
+                thumb: true,
+                priority: 2,
+                ..req(p, 0.25, 0)
+            })
+            .collect();
+        batch.push(req(0, 1.5, 0));
+        batch.push(req(1, 1.5, 0));
+        let (kept, skipped) = prepare_batch(batch);
+        assert_eq!(kept.len(), MAX_RENDER_BATCH);
+        assert!(kept.iter().all(|r| !r.thumb), "pages win the batch");
+        assert_eq!(kept.iter().map(|r| r.page).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(skipped.len(), 4);
+        assert!(skipped.iter().all(|r| r.thumb));
     }
 
     #[test]
@@ -974,7 +1046,10 @@ mod tests {
         // be refused so the caller renders synchronously instead.
         w.mark_dead();
         assert!(w.is_dead());
-        assert_eq!(w.request(0, 1.0, 32, 0, false, false), RequestOutcome::Dead);
+        assert_eq!(
+            w.request(0, 1.0, 32, 0, false, false, 0),
+            RequestOutcome::Dead
+        );
     }
 
     #[test]
