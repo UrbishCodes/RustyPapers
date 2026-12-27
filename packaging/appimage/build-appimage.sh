@@ -65,7 +65,7 @@ chmod +x "$work/AppRun"
 # Poppler is passed explicitly as well as being a DT_NEEDED of the
 # binary, so it is bundled even if excludelist rules change.
 poppler_glib=$(readlink -f /usr/lib/libpoppler-glib.so.8)
-poppler=$(readlink -f /usr/lib/libpoppler.so.166)
+poppler=$(readlink -f /usr/lib/libpoppler.so)
 
 "$PKG_TOOLS/linuxdeploy.AppImage" --appimage-extract-and-run \
     --appdir "$appdir" \
