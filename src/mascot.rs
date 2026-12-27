@@ -1033,6 +1033,21 @@ struct Heart {
     delay: f32,
 }
 
+/// ADR-124: hit rect shrunk to the opaque body (central 60%
+/// width); bottom dock also only the visible strip. Transparent
+/// peek/side areas pass clicks through to scrub/status beneath.
+pub fn mascot_hit_rect(rect: Rect, bottom_dock: bool, reveal: f32) -> Rect {
+    let w = rect.width() * 0.6;
+    let x0 = rect.center().x - w / 2.0;
+    let (y0, y1) = if bottom_dock {
+        let h = 44.0 + (rect.height() - 44.0) * reveal.clamp(0.0, 1.0);
+        (rect.max.y - h, rect.max.y)
+    } else {
+        (rect.min.y, rect.max.y)
+    };
+    Rect::from_min_max(pos2(x0, y0), pos2(x0 + w, y1))
+}
+
 pub struct Mascot {
     pub enabled: bool,
     pub pets: u32,
@@ -1586,6 +1601,23 @@ impl Mascot {
             });
     }
 
+    /// Overlay at an explicit position (ADR-117 start screen:
+    /// bottom-right with margin). Returns the rect used.
+    pub fn show_at(&mut self, ctx: &egui::Context, pos: Pos2) -> Rect {
+        let screen = ctx.content_rect();
+        let rect = Rect::from_min_size(pos, SIZE);
+        if self.enabled {
+            Area::new(Id::unique("rusty_mascot_start"))
+                .fixed_pos(pos)
+                .order(Order::Foreground)
+                .show(ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(SIZE, Sense::hover());
+                    self.render(ui, r, screen);
+                });
+        }
+        rect
+    }
+
     /// Shared interaction + paint for both placements.
     fn render(&mut self, ui: &mut Ui, rect: Rect, screen: Rect) {
         self.last_rect = Some(rect);
@@ -1594,12 +1626,7 @@ impl Mascot {
         // head must reveal). Bottom dock: only the visible strip at
         // the window's bottom edge, growing as he rises — the scrub
         // track and status controls behind him stay clickable.
-        let hit = if self.placement == Placement::Bottom {
-            let h = 44.0 + (SIZE.y - 44.0) * self.reveal;
-            Rect::from_min_max(pos2(rect.min.x, rect.max.y - h), rect.max)
-        } else {
-            rect
-        };
+        let hit = mascot_hit_rect(rect, self.placement == Placement::Bottom, self.reveal);
 
         // Same id in both placements so a drag keeps its grip when it detaches.
         let resp = ui
