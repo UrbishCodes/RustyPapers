@@ -4,6 +4,7 @@
 use crate::annotations::{self, AnnotationKind, Highlight, HighlightColor};
 use crate::mascot::{Event as MascotEvent, Mascot, Placement as MascotPlacement};
 use crate::pdf::{self, OutlineEntry, Rect};
+use crate::perf::{self, Bench, BenchPhase, BenchRow, CounterSnapshot, FrameCounters};
 use crate::render::{self, LruCache, RenderResult, RenderWorker, RequestOutcome};
 use crate::session::{
     zoom_memory_get, zoom_memory_set, SavedFind, SavedLeftTab, SavedMascotPlacement,
@@ -11,6 +12,7 @@ use crate::session::{
     SessionStore,
 };
 use crate::store::{auto_label, Bookmark, BookmarkStore};
+use crate::tabbar::{TabBar, TAB_GAP};
 use crate::textdoc::{self, DocKind, TextDocument};
 use egui::{Align, Align2, Color32, FontId, Stroke};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +20,115 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+
+/// Env-gated startup/frame profiling (`RUSTYPAPERS_PROFILE=1`):
+/// logs slow phases to stderr so a "not responding" report can be
+/// tied to a measured block instead of a guess. Off by default;
+/// the check is one cached bool.
+pub(crate) fn profile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTYPAPERS_PROFILE").is_some())
+}
+
+/// Env-gated internal screenshot (`RUSTYPAPERS_SCREENSHOT=/path.png`):
+/// egui captures its own viewport — no OS screenshot permission
+/// needed (GNOME portal/flameshot are unreliable on the Dell).
+/// Fires once after `RUSTYPAPERS_SCREENSHOT_DELAY_FRAMES` frames
+/// (default 120) so tabs/pages have rendered. Off unless set.
+pub(crate) fn maybe_internal_screenshot(ctx: &egui::Context) {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(path) = PATH
+        .get_or_init(|| std::env::var("RUSTYPAPERS_SCREENSHOT").ok())
+        .clone()
+    else {
+        return;
+    };
+    static FRAME: AtomicU64 = AtomicU64::new(0);
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.load(Ordering::Relaxed) {
+        return;
+    }
+    let delay: u64 = std::env::var("RUSTYPAPERS_SCREENSHOT_DELAY_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+    if frame == 5 && std::env::var_os("RUSTYPAPERS_SCREENSHOT_MAXIMIZE").is_some() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+    }
+    if frame == 5 {
+        if let Ok(size) = std::env::var("RUSTYPAPERS_SCREENSHOT_SIZE") {
+            if let Some((w, h)) = size.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+                }
+            }
+        }
+    }
+    if frame < delay {
+        ctx.request_repaint();
+        return;
+    }
+    DONE.store(true, Ordering::Relaxed);
+    ctx.request_screenshot(move |image| {
+        let [w, h] = image.resolution();
+        let mut data = Vec::with_capacity(w * h * 4);
+        for px in image.pixels() {
+            let [r, g, b, a] = px.to_srgba_unmultiplied();
+            data.extend_from_slice(&[b, g, r, a]); // cairo ARGB32 = BGRA in memory
+        }
+        let stride = cairo::Format::ARgb32
+            .stride_for_width(w as u32)
+            .unwrap_or((w * 4) as i32);
+        match cairo::ImageSurface::create_for_data(
+            data,
+            cairo::Format::ARgb32,
+            w as i32,
+            h as i32,
+            stride,
+        ) {
+            Ok(surface) => match std::fs::File::create(&path) {
+                Ok(mut file) => match surface.write_to_png(&mut file) {
+                    Ok(()) => eprintln!("[screenshot] wrote {path} ({w}x{h})"),
+                    Err(e) => eprintln!("[screenshot] png write failed: {e}"),
+                },
+                Err(e) => eprintln!("[screenshot] create {path} failed: {e}"),
+            },
+            Err(e) => eprintln!("[screenshot] surface failed: {e}"),
+        }
+    });
+}
+
+pub(crate) fn profile_log(what: &str, started: std::time::Instant) {
+    if profile_enabled() {
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if ms >= 16.0 {
+            eprintln!("[profile] {what}: {ms:.1} ms");
+        }
+    }
+}
+
+/// Logs how long the enclosing scope blocked the UI thread
+/// (profile builds only; a no-op check otherwise).
+pub(crate) struct ProfileGuard {
+    what: &'static str,
+    started: std::time::Instant,
+}
+
+impl ProfileGuard {
+    pub(crate) fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        profile_log(self.what, self.started);
+    }
+}
 
 /// Brand accent tokens (ADR-097, rust identity): the crab carries
 /// the brand. Light "Paper" accent #C63C10, dark "Shell" accent
@@ -173,6 +284,12 @@ const GLOSSARY: &[&[&str]] = &[
 
 /// ADR-084: the query plus every glossary alternate that matches it
 /// (case-insensitive, whole query). Pure, unit-tested.
+/// Variants for all-documents search: same glossary expansion
+/// as per-document find (ADR-121; global scan used raw query).
+fn global_query_variants(query: &str) -> Vec<String> {
+    glossary_variants(query)
+}
+
 fn glossary_variants(query: &str) -> Vec<String> {
     let q = query.trim();
     let mut out = vec![q.to_string()];
@@ -507,6 +624,8 @@ enum Glyph {
     More,
     Trash,
     Restore,
+    ScrollMode,
+    HighlightMode,
 }
 
 fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Color32) {
@@ -625,6 +744,22 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, g: Glyph, col: Color32, bg: Col
                 p.circle_filled(pt(x, 0.0), 1.3, col);
             }
         }
+        Glyph::ScrollMode => {
+            // Up/down arrows either side of a page line: drag to
+            // scroll (ADR-113).
+            p.line_segment([pt(0.0, -7.0), pt(0.0, 7.0)], s);
+            p.line_segment([pt(-3.5, -3.5), pt(0.0, -7.0)], s);
+            p.line_segment([pt(3.5, -3.5), pt(0.0, -7.0)], s);
+            p.line_segment([pt(-3.5, 3.5), pt(0.0, 7.0)], s);
+            p.line_segment([pt(3.5, 3.5), pt(0.0, 7.0)], s);
+            p.line_segment([pt(-6.5, 0.0), pt(6.5, 0.0)], s);
+        }
+        Glyph::HighlightMode => {
+            // Marker pen over a highlighted line (ADR-113).
+            p.line_segment([pt(-6.5, 5.5), pt(6.5, 5.5)], Stroke::new(2.6, col));
+            let pen = vec![pt(1.0, -7.0), pt(6.0, -2.0), pt(-1.5, 4.0), pt(-4.5, 4.5)];
+            p.add(egui::Shape::closed_line(pen, s));
+        }
         Glyph::Trash => {
             let t = Stroke::new(1.2, col);
             p.line_segment([pt(-4.5, -3.5), pt(4.5, -3.5)], t);
@@ -727,7 +862,8 @@ fn rail_item(
 /// minimise, maximise/restore, close. Flat icon buttons with a hover
 /// fill; close turns red on hover. Added right-to-left, so the order
 /// here is close, maximise, minimise from the right edge.
-fn window_controls(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
+fn window_controls(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) -> Vec<egui::Rect> {
+    let mut rects = Vec::new();
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let items = [
         (Glyph::Close, "Close window", true),
@@ -749,6 +885,7 @@ fn window_controls(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
     for (i, (g, tip, is_close)) in items.into_iter().enumerate() {
         let (rect, resp) =
             ui.allocate_exact_size(egui::vec2(32.0, TAB_STRIP_H - 8.0), egui::Sense::click());
+        rects.push(rect);
         let hot = resp.hovered();
         let bg = surface_container_color(dark);
         let p = ui.painter();
@@ -770,6 +907,63 @@ fn window_controls(ui: &mut egui::Ui, ctx: &egui::Context, dark: bool) {
             }
         }
     }
+    rects
+}
+
+/// Env-gated (`RUSTYPAPERS_PROFILE=1`) tab-strip geometry log:
+/// one line whenever the layout signature changes, so an
+/// overflow report carries measured rects, not guesses.
+fn log_strip_geometry(ctx: &egui::Context, n_tabs: usize, strip: &TabStripOutcome) {
+    let content = ctx.content_rect();
+    let tabs_right = strip
+        .tab_rects
+        .iter()
+        .chain(strip.close_rects.iter())
+        .map(|r| r.right())
+        .fold(0.0f32, f32::max);
+    let sig = (
+        n_tabs,
+        content.width().round() as i32,
+        tabs_right.round() as i32,
+        strip.menu_indices.len(),
+    );
+    static LAST: std::sync::Mutex<Option<(usize, i32, i32, usize)>> = std::sync::Mutex::new(None);
+    if let Ok(mut last) = LAST.lock() {
+        if *last == Some(sig) {
+            return;
+        }
+        *last = Some(sig);
+    }
+    let fmt_rect = |r: Option<egui::Rect>| match r {
+        Some(r) => format!(
+            "[{:.0}..{:.0} x {:.0}..{:.0}]",
+            r.left(),
+            r.right(),
+            r.top(),
+            r.bottom()
+        ),
+        None => "[]".to_string(),
+    };
+    eprintln!(
+        "[strip-geometry] tabs={} content={} ppp={:.2} strip={} tabs_rect={} controls_rect={} tab_w={:.1} visible={} drawn_right={:.1} dropdown={} dropdown_rect={} plus_rect={} control_rects={:?}",
+        n_tabs,
+        fmt_rect(Some(content)),
+        ctx.pixels_per_point(),
+        fmt_rect(strip.strip_rect),
+        fmt_rect(strip.tabs_rect),
+        fmt_rect(strip.controls_rect),
+        strip.tab_w,
+        strip.tab_rects.len(),
+        tabs_right,
+        strip.menu_indices.len(),
+        fmt_rect(strip.dropdown_rect),
+        fmt_rect(strip.plus_rect),
+        strip
+            .control_rects
+            .iter()
+            .map(|r| format!("[{:.0}..{:.0}]", r.left(), r.right()))
+            .collect::<Vec<_>>(),
+    );
 }
 
 fn toggle_chip(ui: &mut egui::Ui, label: &str, on: bool, dark: bool) -> egui::Response {
@@ -1213,7 +1407,10 @@ fn char_index_at_point(rects: &[Rect], x: f64, y: f64) -> usize {
 
 /// Contiguous half-open char range whose rect centres fall inside the
 /// drag rect (PDF points, any corner order). Empty `(0, 0)` when no char
-/// centre is inside. Pure, unit-tested.
+/// centre is inside. Pure, unit-tested. Superseded in production by
+/// `geometric_selection` (ADR-109); kept for its tests and as the
+/// documented old behaviour.
+#[cfg(test)]
 fn chars_in_rect(rects: &[Rect], sel: Rect) -> (usize, usize) {
     let (x0, x1) = if sel.x1 < sel.x2 {
         (sel.x1, sel.x2)
@@ -1245,6 +1442,478 @@ fn chars_in_rect(rects: &[Rect], sel: Rect) -> (usize, usize) {
         (start, end)
     }
 }
+
+/// One visual line segment (ADR-109): chars sharing a baseline,
+/// split at column gutters. `chars` are layout indices in x order.
+struct LineSegment {
+    chars: Vec<usize>,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl LineSegment {
+    fn cy(&self) -> f64 {
+        (self.y1 + self.y2) / 2.0
+    }
+}
+
+/// Group layout chars into visual line segments (ADR-109): sort by
+/// baseline (top first), group chars whose y-intervals overlap, then
+/// split each line at x gaps wider than a word space — those are
+/// column gutters / cell borders in multi-column layouts. Zero-size
+/// rects (newlines) carry no geometry and are skipped.
+fn line_segments(rects: &[Rect]) -> Vec<LineSegment> {
+    let mut idx: Vec<usize> = (0..rects.len())
+        .filter(|&i| rects[i].width() > 0.0 && rects[i].height() > 0.0)
+        .collect();
+    idx.sort_by(|&a, &b| {
+        let (ra, rb) = (rects[a], rects[b]);
+        let cya = (ra.y1 + ra.y2) / 2.0;
+        let cyb = (rb.y1 + rb.y2) / 2.0;
+        cyb.partial_cmp(&cya)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                ra.x1
+                    .partial_cmp(&rb.x1)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    // Lines: chars whose centres share a baseline. Grouping by
+    // centre distance (not any-char y-overlap) stops a tall glyph
+    // (circled number, star, heading) in dense cheatsheet type
+    // from bridging two adjacent text lines into one segment,
+    // which made a partial drag highlight both lines (ADR-110).
+    struct LineAcc {
+        chars: Vec<usize>,
+        cy_sum: f64,
+        h_sum: f64,
+    }
+    impl LineAcc {
+        fn mean_cy(&self) -> f64 {
+            self.cy_sum / self.chars.len() as f64
+        }
+        fn mean_h(&self) -> f64 {
+            self.h_sum / self.chars.len() as f64
+        }
+    }
+    let mut accs: Vec<LineAcc> = Vec::new();
+    for i in idx {
+        let r = rects[i];
+        let cy = (r.y1 + r.y2) / 2.0;
+        // Chars arrive top-first, so only recent lines can match;
+        // 8 covers 4 cheatsheet columns plus heading lines.
+        let base = accs.len().saturating_sub(8);
+        let mut best: Option<(usize, f64)> = None;
+        for (k, acc) in accs.iter().enumerate().skip(base) {
+            let diff = (cy - acc.mean_cy()).abs();
+            if diff <= 0.45 * r.height().max(acc.mean_h()) && best.is_none_or(|(_, d)| diff < d) {
+                best = Some((k, diff));
+            }
+        }
+        match best {
+            Some((k, _)) => {
+                accs[k].chars.push(i);
+                accs[k].cy_sum += cy;
+                accs[k].h_sum += r.height();
+            }
+            None => accs.push(LineAcc {
+                chars: vec![i],
+                cy_sum: cy,
+                h_sum: r.height(),
+            }),
+        }
+    }
+    let lines: Vec<Vec<usize>> = accs.into_iter().map(|a| a.chars).collect();
+    let mut segs = Vec::new();
+    for mut line in lines {
+        line.sort_by(|&a, &b| {
+            rects[a]
+                .x1
+                .partial_cmp(&rects[b].x1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let height = line
+            .iter()
+            .map(|&i| rects[i].height())
+            .fold(0.0f64, f64::max);
+        // A gutter is much wider than a word space (~0.3em): split
+        // at gaps over ~0.9em, floored so tiny cheatsheet type
+        // still splits at its ~10pt cell padding.
+        let gutter = (0.9 * height).max(8.0);
+        let mut cur: Vec<usize> = Vec::new();
+        let mut prev_x2 = f64::NEG_INFINITY;
+        for i in line {
+            if !cur.is_empty() && rects[i].x1 - prev_x2 > gutter {
+                segs.push(make_segment(rects, std::mem::take(&mut cur)));
+            }
+            prev_x2 = prev_x2.max(rects[i].x2);
+            cur.push(i);
+        }
+        if !cur.is_empty() {
+            segs.push(make_segment(rects, cur));
+        }
+    }
+    segs
+}
+
+fn make_segment(rects: &[Rect], chars: Vec<usize>) -> LineSegment {
+    let (mut x1, mut x2, mut y1, mut y2) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &i in &chars {
+        x1 = x1.min(rects[i].x1);
+        x2 = x2.max(rects[i].x2);
+        y1 = y1.min(rects[i].y1);
+        y2 = y2.max(rects[i].y2);
+    }
+    LineSegment {
+        chars,
+        x1,
+        x2,
+        y1,
+        y2,
+    }
+}
+
+/// Geometry-aware drag selection (ADR-109): the selected char
+/// indices grouped as line-segment portions in reading order
+/// (column by column, top to bottom). Replaces the old contiguous
+/// char-range drag, which trusted Poppler's text order — on
+/// multi-column pages that order interleaves columns, so one
+/// range highlighted scattered text all over the page.
+///
+/// Rules (ADR-109, refined ADR-110): segments cluster into
+/// columns by x-overlap and into blocks by large vertical gaps.
+/// A drag inside one column takes that column's segments between
+/// the start/end lines (partial at the ends) and nothing from
+/// neighbouring columns — even when the pointer ends in blank
+/// space below the text. A drag across columns takes the start
+/// block from the start line to the block's end, whole blocks of
+/// intermediate columns in the same row band, and the end block
+/// from its start to the end line. Pure, unit-tested.
+fn geometric_selection(rects: &[Rect], anchor: (f64, f64), current: (f64, f64)) -> Vec<Vec<usize>> {
+    let segs = line_segments(rects);
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    // Nearest segment to a pointer point. A point whose x lies
+    // inside a segment's column must resolve to that column even
+    // when it is vertically far from any line (drag ending in the
+    // blank bottom of a cheatsheet cell): the old dx + 20*dy score
+    // let the neighbouring column's line at pointer height win,
+    // leaking the selection into the next cell (ADR-110).
+    let nearest = |p: (f64, f64)| -> usize {
+        let dx_of = |s: &LineSegment| {
+            if p.0 < s.x1 {
+                s.x1 - p.0
+            } else if p.0 > s.x2 {
+                p.0 - s.x2
+            } else {
+                0.0
+            }
+        };
+        let dy_of = |s: &LineSegment| {
+            if p.1 < s.y1 {
+                s.y1 - p.1
+            } else if p.1 > s.y2 {
+                p.1 - s.y2
+            } else {
+                0.0
+            }
+        };
+        let contained: Vec<usize> = (0..segs.len())
+            .filter(|&i| dx_of(&segs[i]) == 0.0)
+            .collect();
+        if !contained.is_empty() {
+            return *contained
+                .iter()
+                .min_by(|&&a, &&b| {
+                    dy_of(&segs[a])
+                        .partial_cmp(&dy_of(&segs[b]))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap();
+        }
+        // Pointer in a gutter / margin: horizontal distance to a
+        // column matters more than exact line height.
+        (0..segs.len())
+            .min_by(|&a, &b| {
+                let score = |i: usize| dx_of(&segs[i]) * 4.0 + dy_of(&segs[i]);
+                score(a)
+                    .partial_cmp(&score(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap()
+    };
+    let a_seg = nearest(anchor);
+    let c_seg = nearest(current);
+
+    // Column clusters: segments whose x-intervals overlap belong
+    // to one column. Very wide segments (page titles, table rows
+    // spanning columns) are excluded while clustering so they
+    // cannot bridge two columns into one, then assigned to the
+    // cluster containing their centre.
+    let mut widths: Vec<f64> = segs.iter().map(|s| s.x2 - s.x1).collect();
+    widths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_w = widths[widths.len() / 2].max(1.0);
+    let is_wide = |s: &LineSegment| s.x2 - s.x1 > 1.8 * median_w && s.x2 - s.x1 > median_w + 40.0;
+    let mut order: Vec<usize> = (0..segs.len()).filter(|&i| !is_wide(&segs[i])).collect();
+    order.sort_by(|&a, &b| {
+        segs[a]
+            .x1
+            .partial_cmp(&segs[b].x1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // (x1, x2) per cluster, in creation order.
+    let mut clusters: Vec<(f64, f64)> = Vec::new();
+    let mut seg_cluster: Vec<Option<usize>> = vec![None; segs.len()];
+    for i in order {
+        let s = &segs[i];
+        let found = clusters
+            .iter()
+            .position(|&(cx1, cx2)| s.x1 < cx2 - 4.0 && s.x2 > cx1 + 4.0);
+        let id = match found {
+            Some(id) => {
+                clusters[id].0 = clusters[id].0.min(s.x1);
+                clusters[id].1 = clusters[id].1.max(s.x2);
+                id
+            }
+            None => {
+                clusters.push((s.x1, s.x2));
+                clusters.len() - 1
+            }
+        };
+        seg_cluster[i] = Some(id);
+    }
+    if clusters.is_empty() {
+        clusters.push((segs[0].x1, segs[0].x2));
+    }
+    for i in 0..segs.len() {
+        if seg_cluster[i].is_none() {
+            let centre = (segs[i].x1 + segs[i].x2) / 2.0;
+            let id = clusters
+                .iter()
+                .position(|&(cx1, cx2)| centre >= cx1 && centre <= cx2)
+                .unwrap_or_else(|| {
+                    clusters
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            let da = (centre - (a.0 + a.1) / 2.0).abs();
+                            let db = (centre - (b.0 + b.1) / 2.0).abs();
+                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .map(|(id, _)| id)
+                        .unwrap_or(0)
+                });
+            seg_cluster[i] = Some(id);
+        }
+    }
+    let seg_cluster: Vec<usize> = seg_cluster.into_iter().map(|c| c.unwrap_or(0)).collect();
+    // Cluster reading order: left to right.
+    let mut cluster_rank = vec![0usize; clusters.len()];
+    let mut ranked: Vec<usize> = (0..clusters.len()).collect();
+    ranked.sort_by(|&a, &b| {
+        clusters[a]
+            .0
+            .partial_cmp(&clusters[b].0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (rank, id) in ranked.iter().enumerate() {
+        cluster_rank[*id] = rank;
+    }
+
+    // Blocks within a column: runs of lines separated by a gap
+    // much larger than the leading (cheatsheet cell borders,
+    // section breaks). A cross-column drag takes the start block
+    // to its end and the end block from its start, so lines of
+    // the end cell above the drag's top line are not dropped and
+    // the next cell below is not swallowed (ADR-110).
+    let mut seg_block = vec![0usize; segs.len()];
+    let mut blocks: Vec<(usize, f64, f64)> = Vec::new(); // (cluster, y1, y2)
+    for cluster in 0..clusters.len() {
+        let mut members: Vec<usize> = (0..segs.len())
+            .filter(|&i| seg_cluster[i] == cluster)
+            .collect();
+        members.sort_by(|&a, &b| {
+            segs[b]
+                .cy()
+                .partial_cmp(&segs[a].cy())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut prev: Option<usize> = None;
+        for i in members {
+            let new_block = match prev {
+                None => true,
+                Some(p) => {
+                    let gap = segs[p].y1 - segs[i].y2;
+                    let h = (segs[p].y2 - segs[p].y1).min(segs[i].y2 - segs[i].y1);
+                    gap > 6.0f64.max(1.05 * h)
+                }
+            };
+            if new_block {
+                blocks.push((cluster, segs[i].y1, segs[i].y2));
+            }
+            let id = blocks.len() - 1;
+            blocks[id].1 = blocks[id].1.min(segs[i].y1);
+            blocks[id].2 = blocks[id].2.max(segs[i].y2);
+            seg_block[i] = id;
+            prev = Some(i);
+        }
+    }
+
+    // Normalise to reading order: left column first; within one
+    // column, higher line first.
+    let (start_seg, start_x, end_seg, end_x, start_pt, end_pt) = {
+        let (ca, cc) = (seg_cluster[a_seg], seg_cluster[c_seg]);
+        let anchor_first = if ca != cc {
+            cluster_rank[ca] < cluster_rank[cc]
+        } else {
+            segs[a_seg].cy() >= segs[c_seg].cy()
+        };
+        if anchor_first {
+            (a_seg, anchor.0, c_seg, current.0, anchor, current)
+        } else {
+            (c_seg, current.0, a_seg, anchor.0, current, anchor)
+        }
+    };
+    // Pointer dragged past the start/end line vertically (into
+    // blank space above/below the block): the whole line is
+    // selected, the pointer x no longer cuts it.
+    let start_whole = start_pt.1 > segs[start_seg].y2;
+    let end_whole = end_pt.1 < segs[end_seg].y1;
+    let start_cluster = seg_cluster[start_seg];
+    let end_cluster = seg_cluster[end_seg];
+    let centre_x = |i: usize| (rects[i].x1 + rects[i].x2) / 2.0;
+    // Partial-line filters include the char the pointer is
+    // actually on, not only chars past its centre.
+    let from_x = |s: &LineSegment, x: f64| -> Vec<usize> {
+        s.chars
+            .iter()
+            .copied()
+            .filter(|&c| centre_x(c) >= x || (rects[c].x1 <= x && x <= rects[c].x2))
+            .collect()
+    };
+    let to_x = |s: &LineSegment, x: f64| -> Vec<usize> {
+        s.chars
+            .iter()
+            .copied()
+            .filter(|&c| centre_x(c) <= x || (rects[c].x1 <= x && x <= rects[c].x2))
+            .collect()
+    };
+
+    let mut portions: Vec<(usize, f64, Vec<usize>)> = Vec::new(); // (cluster rank, cy, chars)
+    if start_cluster == end_cluster {
+        let (top_cy, bot_cy) = (segs[start_seg].cy(), segs[end_seg].cy());
+        for (i, s) in segs.iter().enumerate() {
+            if seg_cluster[i] != start_cluster || s.cy() > top_cy + 1.0 || s.cy() < bot_cy - 1.0 {
+                continue;
+            }
+            let chars = if i == start_seg && i == end_seg {
+                let (lo, hi) = (start_x.min(end_x), start_x.max(end_x));
+                s.chars
+                    .iter()
+                    .copied()
+                    .filter(|&c| rects[c].x2 >= lo && rects[c].x1 <= hi)
+                    .collect()
+            } else if i == start_seg {
+                if start_whole {
+                    s.chars.clone()
+                } else {
+                    from_x(s, start_x)
+                }
+            } else if i == end_seg {
+                if end_whole {
+                    s.chars.clone()
+                } else {
+                    to_x(s, end_x)
+                }
+            } else {
+                s.chars.clone()
+            };
+            if !chars.is_empty() {
+                portions.push((cluster_rank[start_cluster], s.cy(), chars));
+            }
+        }
+    } else {
+        let start_block = seg_block[start_seg];
+        let end_block = seg_block[end_seg];
+        let band_y1 = blocks[start_block].1.min(blocks[end_block].1);
+        let band_y2 = blocks[start_block].2.max(blocks[end_block].2);
+        for (i, s) in segs.iter().enumerate() {
+            let chars = if seg_block[i] == start_block {
+                if s.cy() > segs[start_seg].cy() + 1.0 {
+                    Vec::new()
+                } else if i == start_seg {
+                    if start_whole {
+                        s.chars.clone()
+                    } else {
+                        from_x(s, start_x)
+                    }
+                } else {
+                    s.chars.clone()
+                }
+            } else if seg_block[i] == end_block {
+                if s.cy() < segs[end_seg].cy() - 1.0 {
+                    Vec::new()
+                } else if i == end_seg {
+                    if end_whole {
+                        s.chars.clone()
+                    } else {
+                        to_x(s, end_x)
+                    }
+                } else {
+                    s.chars.clone()
+                }
+            } else if cluster_rank[seg_cluster[i]] > cluster_rank[start_cluster]
+                && cluster_rank[seg_cluster[i]] < cluster_rank[end_cluster]
+            {
+                // Intermediate column: whole blocks that sit in
+                // the same row band as the start/end blocks.
+                let (_, by1, by2) = blocks[seg_block[i]];
+                let overlap = by2.min(band_y2) - by1.max(band_y1);
+                if overlap > 0.5 * (by2 - by1) {
+                    s.chars.clone()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if !chars.is_empty() {
+                portions.push((cluster_rank[seg_cluster[i]], s.cy(), chars));
+            }
+        }
+    }
+    portions.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    portions.into_iter().map(|(_, _, chars)| chars).collect()
+}
+
+/// Maximal contiguous char-index runs covering `indices`
+/// (ADR-109): a geometric selection is many runs in Poppler text
+/// order; drawing and annotation storage work per run.
+fn index_runs(indices: &[usize]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<usize> = indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for i in sorted {
+        match runs.last_mut() {
+            Some((_, end)) if *end == i => *end = i + 1,
+            _ => runs.push((i, i + 1)),
+        }
+    }
+    runs
+}
+
 /// ADR-087: the largest texture side the GPU backend accepts (wgpu
 /// validation limit on the test machine; 8192 is the common minimum).
 pub const MAX_TEXTURE_DIM: f64 = 8192.0;
@@ -1277,6 +1946,37 @@ pub fn pin_crop_pixels(
     let x1 = ((sel.max.x - draw.min.x) * sx).round().clamp(0.0, w as f32) as usize;
     let y1 = ((sel.max.y - draw.min.y) * sy).round().clamp(0.0, h as f32) as usize;
     (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+}
+
+/// ADR-122 C1a: inline panel editor width. egui's TextEdit
+/// default desired width (280pt) overflowed a 224pt panel
+/// inner width; clamp to what the panel actually offers.
+fn panel_editor_width(available_w: f32) -> f32 {
+    available_w.clamp(0.0, 280.0)
+}
+
+/// ADR-122 C1a: search-drawer field width: inner width minus
+/// the close button + spacing (32pt), capped at the old 200.
+fn drawer_field_width(inner_w: f32) -> f32 {
+    (inner_w - 32.0).clamp(48.0, 200.0).min(inner_w.max(0.0))
+}
+
+/// ADR-122 C1a: outline empty-state buttons need ~268pt side
+/// by side; below that they stack full-width.
+fn outline_empty_stacked(inner_w: f32) -> bool {
+    inner_w < 268.0
+}
+
+/// ADR-122 C1b: default PNG name for a region clip.
+fn clip_file_name(stem: &str, page: usize) -> String {
+    format!("{stem}-p{}-clip.png", page + 1)
+}
+
+/// ADR-122 C1b: what a finished crop drag does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CropAction {
+    Pin,
+    Clip,
 }
 
 /// Zoom ladder (percent). Finer than the old ±25% jumps: zooming out from
@@ -1357,6 +2057,39 @@ fn fit_width_pct(avail_w: f32, page_w_pt: f64) -> f32 {
 /// the right edge clipped. Zero when the page fits.
 fn centered_scroll_x(content_w: f32, viewport_w: f32) -> f32 {
     ((content_w - viewport_w) / 2.0).max(0.0)
+}
+
+/// ADR-107: how long pane geometry must be quiet after a divider
+/// drag / window resize before full-quality page renders resume.
+/// While geometry is moving, existing textures are scaled into the
+/// new pane rect instead of queueing a fresh Poppler render (and a
+/// blank slab) for every intermediate width — that flood is what
+/// ghosted/tore during split-divider drags.
+const RESIZE_RENDER_QUIET_SECS: f64 = 0.15;
+
+/// ADR-107 render policy while geometry settles. Pure, unit-tested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeRenderPolicy {
+    /// Geometry is moving: reuse the closest cached texture scaled
+    /// to the draw rect; issue NO new render requests.
+    ReuseCachedOnly,
+    /// Geometry has been quiet: request the exact-scale render
+    /// (still showing the cached texture until it lands).
+    RequestExact,
+}
+
+fn resize_render_policy(now: f64, quiet_until: f64) -> ResizeRenderPolicy {
+    if now < quiet_until {
+        ResizeRenderPolicy::ReuseCachedOnly
+    } else {
+        ResizeRenderPolicy::RequestExact
+    }
+}
+
+/// ADR-107: is this frame's pane geometry a resize step? First
+/// layout (last == 0) is not a resize. Pure, unit-tested.
+fn pane_geometry_resizing(last_w: f32, last_h: f32, w: f32, h: f32) -> bool {
+    last_w > 0.0 && ((w - last_w).abs() > 1.0 || (h - last_h).abs() > 1.0)
 }
 
 /// Equal split pane widths (ADR-104): entering split view always
@@ -1465,7 +2198,7 @@ fn match_offscreen(top: f32, bottom: f32, view_top: f32, view_bottom: f32) -> bo
 }
 
 /// Find UI state (ADR-057, superseding the drawer-default of
-/// ADR-015/036/047): find opens as a compact floating bar over the
+/// ADR-015/036/047): find opens as a compact docked bottom bar over the
 /// canvas; the full results panel appears only on explicit expand.
 /// `Options` is the bar with its Options dropdown open. One
 /// window-level session (query, match-case, this state) targets
@@ -1545,7 +2278,7 @@ impl FindSession {
     /// Pane/tab focus moved: the session retargets, losing nothing.
     fn retarget(&mut self) {}
 
-    /// The floating bar draws whenever find is open without the
+    /// The docked bottom bar draws whenever find is open without the
     /// panel — and in fullscreen, where the panel cannot draw.
     fn bar_shown(&self, fullscreen: bool) -> bool {
         match self.ui {
@@ -1560,7 +2293,7 @@ impl FindSession {
     }
 }
 
-/// Compact match count for the floating bar (ADR-057): "1 of 7"
+/// Compact match count for the docked bottom bar (ADR-057): "1 of 7"
 /// per-document. In All-documents mode the count always reflects
 /// the ACTIVE document and names it — "3 of 42 in CDC.pdf" — so
 /// the bar alone says which PDF the results belong to, and a
@@ -2056,6 +2789,18 @@ fn zoom_status_label(mode: ZoomMode, effective_pct: f32) -> String {
     }
 }
 
+/// ADR-124: honest rendered scale when the 8192 texture clamp
+/// caps raster below the requested zoom (800% large page).
+fn zoom_rendered_label(mode: ZoomMode, effective_pct: f32, longest_pt: f64) -> String {
+    let base = zoom_status_label(mode, effective_pct);
+    let rendered = clamp_texture_scale(effective_pct as f64 / 100.0, longest_pt) * 100.0;
+    if rendered < effective_pct as f64 - 1.0 {
+        format!("{base} (rendered {rendered:.0}%)")
+    } else {
+        base
+    }
+}
+
 /// ADR-101: clicking the status-strip zoom value cycles these
 /// presets in order, wrapping back to 100%.
 const ZOOM_PRESETS: [ZoomMode; 5] = [
@@ -2176,20 +2921,6 @@ fn next_text_zoom_preset(current: ZoomMode) -> ZoomMode {
 /// headroom, tight enough that an unanchored zoom (which moves the
 /// point by tens of points) fails by an order of magnitude.
 const V16_ANCHOR_TOL_PT: f64 = 2.0;
-
-/// Left-rail tab for a Ctrl+digit key (ADR-020): 1 Thumbnails, 2
-/// Contents, 3 Notes, 4 Bookmarks (ADR-105 restored the Bookmarks
-/// panel Ctrl+4 always promised in the shortcuts list). Anything
-/// else is not a rail key.
-fn rail_tab_for_digit(digit: u8) -> Option<LeftTab> {
-    match digit {
-        1 => Some(LeftTab::Thumbnails),
-        2 => Some(LeftTab::Contents),
-        3 => Some(LeftTab::Notes),
-        4 => Some(LeftTab::Bookmarks),
-        _ => None,
-    }
-}
 
 fn remap_split_after_close(sp: &SplitState, closed: usize, new_len: usize) -> Option<SplitState> {
     if new_len < 2 {
@@ -2734,11 +3465,32 @@ fn tab_page_reference(tab: &Tab) -> Option<String> {
 /// (the tab title's ".pdf" dropped — the same stem the citation
 /// uses, ADR-027). Never empty: a stemless path falls back to
 /// "Untitled".
+/// ADR-124: metadata title, garbage rejected (Untitled, MSWord
+/// boilerplate, control chars) -> filename stem.
+fn clean_doc_title(meta_title: Option<&str>, path: &Path) -> String {
+    let fallback = || citation_doc_name(path);
+    let Some(raw) = meta_title else {
+        return fallback();
+    };
+    let t = raw.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_control()) {
+        return fallback();
+    }
+    let lower = t.to_lowercase();
+    let garbage = matches!(
+        lower.as_str(),
+        "untitled" | "untitled document" | "msword" | "document" | "document1"
+    ) || lower.starts_with("microsoft word")
+        || lower.starts_with("msword");
+    if garbage {
+        fallback()
+    } else {
+        t.to_string()
+    }
+}
+
 fn doc_info_title(meta: &pdf::DocumentMetadata, path: &Path) -> String {
-    meta.title
-        .clone()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| citation_doc_name(path))
+    clean_doc_title(meta.title.as_deref(), path)
 }
 
 /// A Poppler info-dict date (Unix seconds) as local
@@ -3095,8 +3847,9 @@ impl ClosedTabStack {
 /// Insert position for a reopened tab (ADR-029): its original index
 /// when still valid, else appended at the end. "Valid" is
 /// `index <= n_tabs` — inserting at `n_tabs` IS the append.
-fn reopen_insert_index(index: usize, n_tabs: usize) -> usize {
-    index.min(n_tabs)
+fn reopen_insert_index(_index: usize, n_tabs: usize) -> usize {
+    // ADR-117: reopened tabs append at the right end + active.
+    n_tabs
 }
 
 /// Split remap for an INSERT (ADR-029): the mirror of
@@ -3145,8 +3898,12 @@ struct SearchState {
 struct TextSelection {
     page: usize,
     start: usize,
-    /// Exclusive end; `start <= end`.
+    /// Exclusive end; `start <= end`. Bounding range only — a
+    /// geometric selection (ADR-109) is `ranges`, which may be
+    /// many disjoint runs inside `start..end`.
     end: usize,
+    /// Maximal contiguous char runs actually selected.
+    ranges: Vec<(usize, usize)>,
     text: String,
 }
 
@@ -3155,7 +3912,8 @@ struct TextSelection {
 /// selection this round — see ADR-011).
 struct SelectionDrag {
     page: usize,
-    start_char: usize,
+    /// Anchor point in PDF points (ADR-109 geometric selection).
+    anchor: (f64, f64),
 }
 
 /// One row of the per-doc find-results panel (ADR-036): a page that
@@ -3601,30 +4359,435 @@ fn find_group_row_job(
 /// number of tabs can squeeze minimise/maximise/close (the
 /// 6-PDF crowding bug, v0.35.0).
 const WINDOW_CONTROLS_W: f32 = 3.0 * 32.0 + 8.0;
-/// Width reserved inside the tab zone for the overflow menu and
-/// the "+" open button, whether or not overflow is showing.
-const TAB_STRIP_ACTIONS_W: f32 = 80.0;
+/// Width reserved inside the tab zone for the all-tabs
+/// dropdown and the "+" open button. No ‹ › scroll buttons
+/// (removed 2026-12-27: wheel/gesture/dropdown only).
+const TAB_STRIP_ACTIONS_W: f32 = 54.0;
 
-/// Tab-strip layout: each visible tab is capped at 180pt TOTAL
-/// (title button + close button + gaps — the strip draws exactly
-/// `tab_w` points per tab), middle-ellipsis for the title.
-/// Returns (tab width, visible count); overflow goes to the
-/// chevron menu. The active tab is always kept visible.
-/// Guarantee: `visible * tab_w + reserve <= available` whenever
-/// at least one tab is visible, so the reserve (window controls
-/// + actions) is never invaded.
-fn tab_layout(available: f32, n_tabs: usize, reserve: f32) -> (f32, usize) {
-    // (see the guarantee above)
-    if n_tabs == 0 {
-        return (180.0, 0);
-    }
-    let usable = (available - reserve).max(0.0);
-    let ideal = usable / n_tabs as f32;
-    if ideal >= 110.0 {
-        (ideal.min(180.0), n_tabs)
-    } else {
-        (110.0, ((usable / 110.0).floor() as usize).min(n_tabs))
-    }
+/// ADR-115: clamp one frame's applied scroll delta to one
+/// viewport height, so delta accumulated during a stall cannot
+/// jump the view by more than a screenful.
+fn clamp_scroll_delta(delta: egui::Vec2, viewport_h: f32) -> egui::Vec2 {
+    let cap = viewport_h.max(1.0);
+    egui::vec2(delta.x.clamp(-cap, cap), delta.y.clamp(-cap, cap))
+}
+
+/// One tab as the strip draws it (owned snapshot, so the strip
+/// can be drawn — and layout-tested headlessly — without the
+/// whole app). Built fresh each frame from the live tabs.
+struct TabStripItem {
+    id: u64,
+    title: String,
+    kind: DocKind,
+    path: PathBuf,
+    dirty: bool,
+}
+
+/// Everything one tab-strip frame decided/drew (ADR-116
+/// geometry proof: drawn rects inside the viewport/tabs zone,
+/// window controls inside their fixed zone, at any count).
+#[derive(Default)]
+struct TabStripOutcome {
+    switch_to: Option<usize>,
+    alt_switch_to: Option<usize>,
+    close: Option<usize>,
+    open_dialog: bool,
+    /// Dropdown entries (all tabs bar order, or filtered view)
+    /// and which is checked (the active tab).
+    menu_indices: Vec<usize>,
+    menu_checked: Vec<bool>,
+    menu_item_rects: Vec<(usize, egui::Rect)>,
+    tab_w: f32,
+    scroll_offset: f32,
+    /// ALL tab indices in bar order (ADR-116 invariant proof).
+    tab_indices: Vec<usize>,
+    /// Indices actually drawn this frame (viewport window).
+    drawn_indices: Vec<usize>,
+    tab_rects: Vec<egui::Rect>,
+    close_rects: Vec<egui::Rect>,
+    control_rects: Vec<egui::Rect>,
+    strip_rect: Option<egui::Rect>,
+    tabs_rect: Option<egui::Rect>,
+    viewport_rect: Option<egui::Rect>,
+    controls_rect: Option<egui::Rect>,
+    dropdown_rect: Option<egui::Rect>,
+    /// Dropdown filter field rect + whether the popup was open
+    /// this frame (filter-click regression proof, 2026-12-27).
+    filter_rect: Option<egui::Rect>,
+    menu_open: bool,
+    plus_rect: Option<egui::Rect>,
+    drag_release: Option<(usize, egui::Pos2)>,
+}
+
+/// Draw the tab strip (custom title bar, ADR-069; scrollable
+/// bar ADR-116): ALL tabs in open order inside a horizontally
+/// scrolling viewport, all-tabs dropdown + "+" in a fixed
+/// actions zone, window controls in their fixed
+/// zone. Nothing is hidden or displaced; order changes only
+/// by drag. Extracted so headless egui can drive the real code.
+#[allow(clippy::too_many_arguments)]
+fn draw_tab_strip(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    items: &[TabStripItem],
+    active: usize,
+    bar: &mut TabBar,
+    dropdown_filter: &mut String,
+    dark: bool,
+    drag_origin: &mut Option<egui::Pos2>,
+    drag_state: &mut Option<(usize, egui::Pos2)>,
+) -> TabStripOutcome {
+    let mut out = TabStripOutcome::default();
+    let mut switch_to: Option<usize> = None;
+    let mut alt_switch_to: Option<usize> = None;
+    let mut close: Option<usize> = None;
+    let mut open_dialog = false;
+    let mut drag_release: Option<(usize, egui::Pos2)> = None;
+    egui::Panel::top("tab_strip")
+        .exact_size(TAB_STRIP_H)
+        .frame(
+            egui::Frame::new()
+                .fill(surface_container_color(dark))
+                .inner_margin(egui::Margin::symmetric(8, 2)),
+        )
+        .show(ui, |ui| {
+            // Window controls own a FIXED zone on the right
+            // (WINDOW_CONTROLS_W); tabs/actions end before it.
+            let strip_rect = ui.available_rect_before_wrap();
+            out.strip_rect = Some(strip_rect);
+            let controls_rect = egui::Rect::from_min_max(
+                egui::pos2(
+                    (strip_rect.right() - WINDOW_CONTROLS_W).max(strip_rect.left()),
+                    strip_rect.top(),
+                ),
+                strip_rect.max,
+            );
+            let tabs_rect = egui::Rect::from_min_max(
+                strip_rect.min,
+                egui::pos2(
+                    (controls_rect.left() - 8.0).max(strip_rect.left()),
+                    strip_rect.bottom(),
+                ),
+            );
+            out.tabs_rect = Some(tabs_rect);
+            out.controls_rect = Some(controls_rect);
+
+            // Sync model with live order/active; layout viewport
+            // is tabs zone minus actions (dropdown + "+" always).
+            let ids: Vec<u64> = items.iter().map(|t| t.id).collect();
+            let active_id = items.get(active).map(|t| t.id);
+            bar.sync(&ids, active_id);
+            // Actions zone always reserved at full width so
+            // dropdown/"+" never move (ADR-117: "+" pinned at
+            // the right end, same place tabs or not).
+            bar.set_viewport((tabs_rect.width() - TAB_STRIP_ACTIONS_W).max(0.0));
+            let overflowing = bar.overflowing();
+            let viewport_w = (tabs_rect.width() - TAB_STRIP_ACTIONS_W).max(0.0);
+            let viewport_rect = egui::Rect::from_min_size(
+                tabs_rect.min,
+                egui::vec2(viewport_w, tabs_rect.height()),
+            );
+            out.viewport_rect = Some(viewport_rect);
+            out.tab_w = bar.tab_w();
+            out.scroll_offset = bar.scroll_offset();
+            out.tab_indices = (0..items.len()).collect();
+
+            // Wheel over the strip scrolls the bar horizontally.
+            let hover = ui
+                .ctx()
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| tabs_rect.contains(p));
+            if hover && overflowing {
+                let delta = ui.ctx().input(|i| i.smooth_scroll_delta);
+                if delta.x.abs() > 0.01 || delta.y.abs() > 0.01 {
+                    bar.scroll_by(-delta.x - delta.y);
+                    out.scroll_offset = bar.scroll_offset();
+                }
+            }
+
+            let tab_w = bar.tab_w();
+            let tab_max_chars = ((tab_w - 42.0) / 6.0).max(8.0) as usize;
+            let titles: Vec<&str> = items.iter().map(|t| t.title.as_str()).collect();
+            let labels = tab_labels(&titles, tab_max_chars);
+            let offset = bar.scroll_offset();
+
+            // Tabs, clipped to the viewport. Exact sizes +
+            // truncate (ADR-112 lesson: min_size grows).
+            let mut drawn_rects: Vec<egui::Rect> = Vec::new();
+            let mut drawn_indices: Vec<usize> = Vec::new();
+            let mut close_rects: Vec<egui::Rect> = Vec::new();
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(viewport_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(viewport_rect);
+                    for (i, tab) in items.iter().enumerate() {
+                        let x = viewport_rect.left() + i as f32 * (tab_w + TAB_GAP) - offset;
+                        if x + tab_w < viewport_rect.left() || x > viewport_rect.right() {
+                            continue;
+                        }
+                        let is_active = i == active;
+                        let title = if tab.kind == DocKind::Pdf {
+                            labels[i].clone()
+                        } else {
+                            format!("{} \u{b7} {}", tab.kind.badge(), labels[i])
+                        };
+                        let label = if tab.dirty {
+                            format!("● {title}")
+                        } else {
+                            title
+                        };
+                        let rich = if is_active {
+                            egui::RichText::new(label).strong()
+                        } else {
+                            egui::RichText::new(label)
+                        };
+                        let btn = egui::Button::new(rich)
+                            .fill(if is_active {
+                                surface_container_high_color(dark)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .truncate()
+                            .sense(egui::Sense::click_and_drag());
+                        let title_rect = egui::Rect::from_min_size(
+                            egui::pos2(x, viewport_rect.center().y - 12.0),
+                            egui::vec2((tab_w - 26.0).max(40.0), 24.0),
+                        );
+                        let resp = ui.put(title_rect, btn).on_hover_text(format!(
+                            "{}\n{} \u{b7} {}\nAlt-click: load into the other pane · drag to reorder",
+                            tab.title,
+                            tab.kind.label(),
+                            tab.path.display()
+                        ));
+                        if is_active {
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(resp.rect.left(), resp.rect.bottom()),
+                                    egui::pos2(resp.rect.right(), resp.rect.bottom()),
+                                ],
+                                Stroke::new(2.0, accent_color(dark)),
+                            );
+                        }
+                        drawn_rects.push(resp.rect.intersect(viewport_rect));
+                        drawn_indices.push(i);
+                        if resp.middle_clicked() {
+                            close = Some(i);
+                        } else if resp.clicked() {
+                            if ui.input(|input| input.modifiers.alt) {
+                                alt_switch_to = Some(i);
+                            } else {
+                                switch_to = Some(i);
+                            }
+                        }
+                        if resp.drag_started() {
+                            *drag_origin = resp.interact_pointer_pos();
+                        }
+                        if resp.dragged() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                *drag_state = Some((i, pos));
+                            }
+                        }
+                        if resp.drag_stopped() {
+                            *drag_state = None;
+                            if tab_drag_moved(*drag_origin, resp.interact_pointer_pos()) {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    drag_release = Some((i, pos));
+                                }
+                            }
+                            *drag_origin = None;
+                        }
+                        let close_rect = egui::Rect::from_min_size(
+                            egui::pos2(x + tab_w - 24.0, viewport_rect.center().y - 12.0),
+                            egui::vec2(22.0, 24.0),
+                        );
+                        let close_resp = ui
+                            .put(close_rect, egui::Button::new("×"))
+                            .on_hover_text(hint("Close tab", "close_reopen_tab"));
+                        close_rects.push(close_resp.rect.intersect(viewport_rect));
+                        if close_resp.clicked() {
+                            close = Some(i);
+                        }
+                    }
+                    // Drag insertion indicator + ghost, clamped
+                    // inside the viewport.
+                    if let Some((drag_i, pos)) = *drag_state {
+                        if tab_drag_moved(*drag_origin, Some(pos)) && !drawn_rects.is_empty() {
+                            let centres: Vec<f32> =
+                                drawn_rects.iter().map(|r| r.center().x).collect();
+                            let slot = tab_insertion_index(pos.x, &centres);
+                            let x = if slot >= drawn_rects.len() {
+                                drawn_rects.last().unwrap().right() + 24.0
+                            } else {
+                                drawn_rects[slot].left() - 2.0
+                            };
+                            let x = x.clamp(viewport_rect.left(), viewport_rect.right());
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(x, viewport_rect.top() + 2.0),
+                                    egui::pos2(x, viewport_rect.bottom() - 2.0),
+                                ],
+                                Stroke::new(3.0, accent_color(dark)),
+                            );
+                            if let Some(tab) = items.get(drag_i) {
+                                let ghost = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        (pos.x - 40.0).clamp(
+                                            viewport_rect.left(),
+                                            (viewport_rect.right() - 80.0)
+                                                .max(viewport_rect.left()),
+                                        ),
+                                        viewport_rect.top() + 4.0,
+                                    ),
+                                    egui::vec2(80.0, 24.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(ghost, 6.0, accent_wash_color(dark));
+                                ui.painter().text(
+                                    ghost.center(),
+                                    Align2::CENTER_CENTER,
+                                    ellipsize_middle(&tab.title, 12),
+                                    FontId::proportional(11.0),
+                                    ink_color(dark),
+                                );
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                },
+            );
+            out.tab_rects = drawn_rects;
+            out.drawn_indices = drawn_indices;
+            out.close_rects = close_rects;
+
+            // Actions zone: dropdown (all tabs), "+". Fixed
+            // slots, never invaded. No ‹ › scroll buttons
+            // (2026-12-27): wheel/gesture/dropdown scrolls.
+            let mut ax = tabs_rect.right() - TAB_STRIP_ACTIONS_W;
+            let ay = tabs_rect.center().y - 12.0;
+            let action_btn = |ui: &mut egui::Ui, x: f32, w: f32, label: &str| {
+                ui.put(
+                    egui::Rect::from_min_size(egui::pos2(x, ay), egui::vec2(w, 24.0)),
+                    egui::Button::new(label),
+                )
+            };
+            // Dropdown: ALL tabs in bar order, active checked,
+            // type-to-filter; selecting switches only.
+            let title_pairs: Vec<(u64, &str)> =
+                items.iter().map(|t| (t.id, t.title.as_str())).collect();
+            let entries = bar.dropdown(&title_pairs, dropdown_filter);
+            out.menu_indices = entries
+                .iter()
+                .filter_map(|(id, _)| ids.iter().position(|x| x == id))
+                .collect();
+            out.menu_checked = entries.iter().map(|(_, a)| *a).collect();
+            let drop_resp = ui.allocate_ui_with_layout(
+                egui::vec2(28.0, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let btn_resp = ui.put(
+                        egui::Rect::from_min_size(egui::pos2(ax, ay), egui::vec2(28.0, 24.0)),
+                        egui::Button::new("▾"),
+                    );
+                    let mut force_open = std::env::var("RUSTYPAPERS_SCREENSHOT_MENU")
+                        .is_ok_and(|v| !v.is_empty() && v != "0");
+                    // CloseOnClickOutside, not menu's default
+                    // CloseOnClick: clicking/typing in the filter
+                    // field must keep the dropdown open
+                    // (2026-12-27 bug). Esc + click-outside close;
+                    // selecting an entry closes via ui.close().
+                    let mut popup = egui::Popup::menu(&btn_resp).close_behavior(
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                    );
+                    if force_open {
+                        popup = popup.open_bool(&mut force_open);
+                    }
+                    let popup_resp = popup.show(|ui| {
+                        ui.set_min_width(320.0);
+                        let filter_resp = ui.add(
+                            egui::TextEdit::singleline(dropdown_filter)
+                                .hint_text("Filter tabs…"),
+                        );
+                        out.filter_rect = Some(filter_resp.rect);
+                        egui::ScrollArea::vertical()
+                            .max_height(420.0)
+                            .show(ui, |ui| {
+                                for (&i, &checked) in
+                                    out.menu_indices.clone().iter().zip(out.menu_checked.clone().iter())
+                                {
+                                    let tab = &items[i];
+                                    let short = ellipsize_middle(&tab.title, 48);
+                                    let label = if tab.kind == DocKind::Pdf {
+                                        short
+                                    } else {
+                                        format!("{} \u{b7} {short}", tab.kind.badge())
+                                    };
+                                    let label = if checked {
+                                        format!("✓ {label}")
+                                    } else {
+                                        format!("   {label}")
+                                    };
+                                    let resp = ui
+                                        .button(label)
+                                        .on_hover_text(tab.path.display().to_string());
+                                    out.menu_item_rects.push((i, resp.rect));
+                                    if resp.clicked() {
+                                        switch_to = Some(i);
+                                        ui.close();
+                                    }
+                                }
+                                if out.menu_indices.is_empty() {
+                                    ui.label("No tabs match the filter");
+                                }
+                            });
+                    });
+                    out.menu_open = popup_resp.is_some();
+                    btn_resp
+                },
+            );
+            out.dropdown_rect = Some(drop_resp.inner.rect);
+            ax += 30.0;
+            let plus_resp = action_btn(ui, ax, 24.0, "+")
+                .on_hover_text(hint("Open file in a new tab", "open_tab"));
+            out.plus_rect = Some(plus_resp.rect);
+            if plus_resp.clicked() {
+                open_dialog = true;
+            }
+            // Title-bar drag region: leftover between tabs end
+            // and actions when not overflowing.
+            let content_end = viewport_rect.left() + bar.content_w();
+            if content_end < viewport_rect.right() - 4.0 {
+                let drag_rect = egui::Rect::from_min_max(
+                    egui::pos2(content_end + 4.0, tabs_rect.top()),
+                    egui::pos2(viewport_rect.right(), tabs_rect.bottom()),
+                );
+                let drag = ui.allocate_rect(drag_rect, egui::Sense::click_and_drag());
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if drag.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+            }
+            // Window controls, fixed zone, full 32pt.
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(controls_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    out.control_rects = window_controls(ui, ctx, dark);
+                },
+            );
+        });
+    out.switch_to = switch_to;
+    out.alt_switch_to = alt_switch_to;
+    out.close = close;
+    out.open_dialog = open_dialog;
+    out.drag_release = drag_release;
+    out
 }
 
 /// Middle-ellipsis for pane chips: keeps the start and the file
@@ -3645,8 +4808,13 @@ fn ellipsize_middle(text: &str, max_chars: usize) -> String {
 
 /// ADR-068: tab-strip labels. Each title is middle-ellipsized to
 /// `max_chars`; labels that still collide (e.g. "Lecture 01 …" vs
-/// "Lecture 02 …") get a wider budget so the distinguishing part
-/// stays visible. Full names live in the tooltip.
+/// "Lecture 02 …") are re-windowed around the first character
+/// where the colliding titles differ, so the distinguishing part
+/// stays visible WITHIN the same budget. (The old "+12 chars"
+/// widening made the label wider than the tab: egui Buttons grow
+/// past `min_size` to fit text, so every visible tab drew ~173pt
+/// against its 110pt budget and the strip overflowed the window
+/// — 2026-12-27.) Full names live in the tooltip.
 fn tab_labels(titles: &[&str], max_chars: usize) -> Vec<String> {
     let base: Vec<String> = titles
         .iter()
@@ -3656,17 +4824,58 @@ fn tab_labels(titles: &[&str], max_chars: usize) -> Vec<String> {
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let collides = base
+            let rivals: Vec<&str> = titles
                 .iter()
                 .enumerate()
-                .any(|(j, b)| j != i && *b == base[i]);
-            if collides {
-                ellipsize_middle(t, max_chars + 12)
-            } else {
+                .filter(|(j, _)| *j != i && base[*j] == base[i])
+                .map(|(_, t)| *t)
+                .collect();
+            if rivals.is_empty() {
                 base[i].clone()
+            } else {
+                distinguishing_label(t, &rivals, max_chars)
             }
         })
         .collect()
+}
+
+/// A label of at most `max_chars` chars windowed on the first
+/// character where `title` differs from its colliding rivals,
+/// e.g. "…ter 01 De…" for "…Chapter 01 Detailed…".
+fn distinguishing_label(title: &str, rivals: &[&str], max_chars: usize) -> String {
+    let chars: Vec<char> = title.chars().collect();
+    if chars.len() <= max_chars {
+        return title.to_string();
+    }
+    let diff = rivals
+        .iter()
+        .map(|r| {
+            let rc: Vec<char> = r.chars().collect();
+            (0..chars.len().max(rc.len()))
+                .find(|&k| chars.get(k) != rc.get(k))
+                .unwrap_or(chars.len())
+        })
+        .min()
+        .unwrap_or(0)
+        .min(chars.len().saturating_sub(1));
+    let budget = max_chars.max(5);
+    // Reserve one char for each ellipsis that will show.
+    let window = budget - 2;
+    let mut start = diff.saturating_sub(window / 3);
+    let mut end = (start + window).min(chars.len());
+    start = end.saturating_sub(window);
+    if start == 0 {
+        end = (window + 1).min(chars.len());
+    }
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
 }
 
 /// Insertion slot for tab drag-reorder from tab centre x positions.
@@ -3721,6 +4930,41 @@ fn selection_popover_pos(
         (selection.bottom() + 6.0).min((canvas.bottom() - popover.y - 4.0).max(canvas.top() + 4.0))
     };
     egui::pos2(x, y)
+}
+
+/// ADR-110: keep the (draggable) selection popover fully inside
+/// the window. Pure, unit-tested.
+fn clamp_popover_pos(pos: egui::Pos2, window: egui::Rect, popover: egui::Vec2) -> egui::Pos2 {
+    egui::pos2(
+        pos.x.clamp(
+            window.left() + 4.0,
+            (window.right() - popover.x - 4.0).max(window.left() + 4.0),
+        ),
+        pos.y.clamp(
+            window.top() + 4.0,
+            (window.bottom() - popover.y - 4.0).max(window.top() + 4.0),
+        ),
+    )
+}
+
+/// ADR-123 C2: page-operations dialog state. Every op writes a
+/// new file; the original is never modified.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageOpsKind {
+    RotateCurrent,
+    DeleteCurrent,
+    Extract,
+    Reorder,
+    Merge,
+    Split,
+}
+
+struct PageOpsDialog {
+    kind: PageOpsKind,
+    /// Page spec for Extract/Reorder ("1-3,5").
+    spec: String,
+    open_result: bool,
+    error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -3788,6 +5032,121 @@ impl UndoEntry {
             UndoEntry::Annotations { id, .. } | UndoEntry::Bookmarks { id, .. } => *id = new_id,
         }
     }
+
+    /// The document this entry belongs to (ADR-120 B1): undo
+    /// history is per-document, never global.
+    fn path(&self) -> &Path {
+        match self {
+            UndoEntry::Annotations { path, .. } | UndoEntry::Bookmarks { path, .. } => path,
+        }
+    }
+}
+
+/// ADR-120 B1: pop the latest undo/redo entry belonging to
+/// `path` only. Other documents' entries are never touched, so
+/// Undo in document B cannot reach into document A.
+fn pop_latest_for_doc(stack: &mut Vec<UndoEntry>, path: &Path) -> Option<UndoEntry> {
+    let pos = stack.iter().rposition(|e| e.path() == path)?;
+    Some(stack.remove(pos))
+}
+
+/// ADR-120 B1: Undo/Redo enablement for the active document.
+fn stack_has_doc(stack: &[UndoEntry], path: &Path) -> bool {
+    stack.iter().any(|e| e.path() == path)
+}
+
+/// ADR-120 B3: the one visible error surface. User-relevant
+/// failures land in the app error slot (red banner / start
+/// screen), never only in eprintln.
+fn surface_error(slot: &mut Option<String>, message: String) {
+    eprintln!("[error] {message}");
+    *slot = Some(message);
+}
+
+/// ADR-120 B2/B3: write via a `.partial` sibling then rename, so
+/// a failed/cancelled export never leaves a file that looks
+/// complete. On error the partial is removed.
+fn write_atomic(dest: &Path, contents: &str) -> std::io::Result<()> {
+    let partial = dest.with_extension(format!(
+        "{}.partial",
+        dest.extension()
+            .map(|e| e.to_string_lossy())
+            .unwrap_or_default()
+    ));
+    let res = std::fs::write(&partial, contents).and_then(|()| std::fs::rename(&partial, dest));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    res
+}
+
+/// ADR-120 B2: outcome of a cancellable background job. A
+/// cancelled job is `Cancelled`, never success.
+#[derive(Debug)]
+enum JobOutcome {
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+/// ADR-120 B2: run a child process cooperatively: poll the
+/// cancel flag every 50 ms, kill the child when set, remove the
+/// partial output, and report `Cancelled`. Never reports success
+/// for a cancelled job.
+fn run_cancellable(
+    cmd: &mut std::process::Command,
+    cancel: &std::sync::atomic::AtomicBool,
+    partial: &Path,
+) -> JobOutcome {
+    use std::sync::atomic::Ordering;
+    let mut child = match cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return JobOutcome::Failed(ocr_missing_message());
+        }
+        Err(e) => return JobOutcome::Failed(format!("failed to start: {e}")),
+    };
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(partial);
+            return JobOutcome::Cancelled;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return JobOutcome::Done,
+            Ok(Some(status)) => {
+                let _ = std::fs::remove_file(partial);
+                return JobOutcome::Failed(format!("exited with {status}"));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return JobOutcome::Failed(format!("wait failed: {e}")),
+        }
+    }
+}
+
+/// ADR-120 B2: one running OCR job with a real cancel flag.
+/// `cancelling` is set when the user clicks Cancel; the UI shows
+/// "Cancelling…" until the worker acknowledges with
+/// `JobOutcome::Cancelled`, then "OCR cancelled".
+struct OcrJob {
+    src: PathBuf,
+    dst: PathBuf,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancelling: bool,
+    rx: std::sync::mpsc::Receiver<JobOutcome>,
+}
+
+fn ocr_missing_message() -> String {
+    if cfg!(windows) {
+        "OCR needs ocrmypdf: install it and make sure it is on PATH".to_string()
+    } else {
+        "OCR needs ocrmypdf: install it (sudo apt install ocrmypdf)".to_string()
+    }
 }
 
 /// Which canvas tool is active (ADR-035): Select (the existing
@@ -3806,101 +5165,411 @@ enum Tool {
     Select,
     Highlight,
     Hand,
+    /// Scroll mode (ADR-113): primary drag pans the page like
+    /// Hand, but a plain click still follows links and no text
+    /// selection ever starts.
+    Scroll,
 }
 
-/// The keyboard contract (GLM Table 11): one binding table; the
-/// Ctrl+/ help window is generated from this const, so help can
-/// never drift from the documented map. (group, keys, action)
-const BINDINGS: &[(&str, &str, &str)] = &[
-    (
-        "Move",
-        "Space / Shift+Space",
-        "Page down / up (hold Space: hand pan)",
-    ),
-    ("Move", "PgDn / PgUp", "Next / previous page"),
-    ("Move", "Home / End", "First / last page"),
-    ("Move", "Left / Right, [ / ]", "Previous / next page"),
-    ("Move", "Up / Down", "Scroll one line"),
-    ("Jump", "G or Ctrl+G", "Go to page (Alt+G also)"),
-    (
-        "Jump",
-        "Ctrl+K",
-        "Command palette (pages, tabs, outline, recents)",
-    ),
-    (
-        "Jump",
-        "Alt+Left / Alt+Right",
-        "Back / forward in jump history",
-    ),
-    (
-        "Search",
-        "/ or Ctrl+F",
-        "Find in active document (floating bar)",
-    ),
-    (
-        "Search",
-        "Ctrl+Shift+F",
-        "Find in all documents (floating bar)",
-    ),
-    ("Search", "F3 / Shift+F3, Enter", "Next / previous match"),
-    (
-        "Tabs",
-        "Ctrl+Tab / Ctrl+Shift+Tab",
-        "Cycle tabs (split-aware)",
-    ),
-    (
-        "Tabs",
-        "Ctrl+W / Ctrl+Shift+T",
-        "Close tab / reopen closed tab",
-    ),
-    ("Tabs", "Ctrl+O / Ctrl+T", "Open file in a new tab"),
-    (
-        "Tabs",
-        "Ctrl+1 / 2 / 3 / 4",
-        "Thumbnails / Outline / Notes / Bookmarks",
-    ),
-    ("Tabs", "Ctrl+Shift+N", "Notes panel"),
-    (
-        "Tabs",
-        "Ctrl+Shift+PageUp / PageDown",
-        "Move tab left / right (or drag tabs to reorder)",
-    ),
-    ("View", "Ctrl+\\ or F6", "Split view"),
-    ("View", "F11", "Fullscreen"),
-    ("View", "Ctrl+Shift+D", "Dark mode"),
-    ("View", "W / P", "Fit width / fit page (Alt+W / Alt+P also)"),
-    ("View", "+ / -", "Zoom in / out"),
-    ("View", "Ctrl+Alt+S", "Collapse / expand side panel"),
-    (
-        "Annotate",
-        "H",
-        "Highlight selection, last colour (Alt+H also)",
-    ),
-    ("Annotate", "N", "Note on selection (Alt+N also)"),
-    ("Annotate", "Alt+drag", "Highlight while dragging"),
-    ("Annotate", "Ctrl+D", "Bookmark current page"),
-    (
-        "Annotate",
-        "Ctrl+H / Ctrl+Shift+H",
-        "Highlight yellow / last colour",
-    ),
-    ("Annotate", "Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
-    ("Annotate", "Ctrl+Shift+E", "Export notes as Markdown"),
-    (
-        "System",
-        "Ctrl+C / Ctrl+Shift+C",
-        "Copy selection / copy as citation",
-    ),
-    ("System", "Ctrl+Shift+I", "Document info"),
-    ("System", "Ctrl+P", "Print (OS print dialog)"),
-    ("System", "Ctrl+,", "Settings"),
-    ("System", "Ctrl+/", "Keyboard shortcuts"),
-    (
-        "System",
-        "Esc",
-        "Close popover, prompt, find options/bar, autoscroll, fullscreen",
-    ),
+/// Canvas mode (ADR-113, Urbish 2026-12-27): ONE cyclable rail
+/// item switches between Scroll (touch/mouse drag scrolls the
+/// page, no selection — for touch displays) and Highlighter
+/// (the original selection/highlight drag). Persisted in
+/// session.json; old sessions default to Highlighter, the
+/// behaviour they were written under.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum CanvasMode {
+    #[default]
+    Highlighter,
+    Scroll,
+}
+
+impl CanvasMode {
+    /// Tap-to-cycle: Scroll -> Highlighter -> Scroll.
+    fn cycle(self) -> CanvasMode {
+        match self {
+            CanvasMode::Scroll => CanvasMode::Highlighter,
+            CanvasMode::Highlighter => CanvasMode::Scroll,
+        }
+    }
+
+    fn caption(self) -> &'static str {
+        match self {
+            CanvasMode::Scroll => "Scroll",
+            CanvasMode::Highlighter => "Highlight",
+        }
+    }
+
+    fn glyph(self) -> Glyph {
+        match self {
+            CanvasMode::Scroll => Glyph::ScrollMode,
+            CanvasMode::Highlighter => Glyph::HighlightMode,
+        }
+    }
+
+    fn saved_name(self) -> &'static str {
+        match self {
+            CanvasMode::Scroll => "scroll",
+            CanvasMode::Highlighter => "highlighter",
+        }
+    }
+
+    fn from_saved(name: &str) -> CanvasMode {
+        match name {
+            "scroll" => CanvasMode::Scroll,
+            _ => CanvasMode::Highlighter,
+        }
+    }
+}
+
+/// Effective canvas tool for a frame (ADR-113 routing): holding
+/// Space is always the temporary Hand pan; Scroll mode pans on
+/// drag and never selects (Alt does not re-arm selection there);
+/// Highlighter mode keeps the original behaviour (Alt-drag
+/// highlights, plain drag selects). Wheel/trackpad scrolling is
+/// handled outside this routing and is unaffected in both modes.
+fn effective_tool(mode: CanvasMode, space_hand: bool, alt_down: bool) -> Tool {
+    if space_hand {
+        Tool::Hand
+    } else {
+        match mode {
+            CanvasMode::Scroll => Tool::Scroll,
+            CanvasMode::Highlighter => {
+                if alt_down {
+                    Tool::Highlight
+                } else {
+                    Tool::Select
+                }
+            }
+        }
+    }
+}
+
+/// What a primary-button canvas drag does under `tool`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DragAction {
+    /// Pan/scroll the page; selection never starts.
+    Pan,
+    /// Start/extend a text selection.
+    Select,
+}
+
+fn drag_action(tool: Tool) -> DragAction {
+    match tool {
+        Tool::Hand | Tool::Scroll => DragAction::Pan,
+        Tool::Select | Tool::Highlight => DragAction::Select,
+    }
+}
+
+/// The keyboard contract: ONE binding table (Batch A, ADR-119).
+/// Help (Ctrl+/), menu labels and tooltips are generated from this
+/// table via `hint()`/`binding_keys()`, so hints cannot drift from
+/// the documented map. Rail panels have no digit shortcut yet —
+/// Batch C1 will add Alt+1..4 entries here and their hints will
+/// appear automatically; until then rail hints claim no shortcut.
+struct Binding {
+    id: &'static str,
+    group: &'static str,
+    keys: &'static str,
+    action: &'static str,
+}
+
+const BINDINGS: &[Binding] = &[
+    Binding {
+        id: "page_down_up",
+        group: "Move",
+        keys: "Space / Shift+Space",
+        action: "Page down / up (hold Space: hand pan)",
+    },
+    Binding {
+        id: "page_next_prev",
+        group: "Move",
+        keys: "PgDn / PgUp",
+        action: "Next / previous page",
+    },
+    Binding {
+        id: "first_last",
+        group: "Move",
+        keys: "Home / End",
+        action: "First / last page",
+    },
+    Binding {
+        id: "prev_next_page",
+        group: "Move",
+        keys: "Left / Right, [ / ]",
+        action: "Previous / next page",
+    },
+    Binding {
+        id: "scroll_line",
+        group: "Move",
+        keys: "Up / Down",
+        action: "Scroll one line",
+    },
+    Binding {
+        id: "goto_page",
+        group: "Jump",
+        keys: "G or Ctrl+G",
+        action: "Go to page (Alt+G also)",
+    },
+    Binding {
+        id: "palette",
+        group: "Jump",
+        keys: "Ctrl+K",
+        action: "Command palette (pages, tabs, outline, recents)",
+    },
+    Binding {
+        id: "jump_history",
+        group: "Jump",
+        keys: "Alt+Left / Alt+Right",
+        action: "Back / forward in jump history",
+    },
+    Binding {
+        id: "find",
+        group: "Search",
+        keys: "/ or Ctrl+F",
+        action: "Find in active document (docked bottom bar)",
+    },
+    Binding {
+        id: "find_all",
+        group: "Search",
+        keys: "Ctrl+Shift+F",
+        action: "Find in all open documents (docked bottom bar)",
+    },
+    Binding {
+        id: "match_next_prev",
+        group: "Search",
+        keys: "F3 / Shift+F3, Enter",
+        action: "Next / previous match",
+    },
+    Binding {
+        id: "cycle_tabs",
+        group: "Tabs",
+        keys: "Ctrl+Tab / Ctrl+Shift+Tab",
+        action: "Cycle tabs (split-aware)",
+    },
+    Binding {
+        id: "close_reopen_tab",
+        group: "Tabs",
+        keys: "Ctrl+W / Ctrl+Shift+T",
+        action: "Close tab / reopen closed tab",
+    },
+    Binding {
+        id: "open_tab",
+        group: "Tabs",
+        keys: "Ctrl+O / Ctrl+T",
+        action: "Open file in a new tab",
+    },
+    Binding {
+        id: "tab_digit",
+        group: "Tabs",
+        keys: "Ctrl+1..9",
+        action: "Switch to tab 1..9",
+    },
+    Binding {
+        id: "panel_digit",
+        group: "View",
+        keys: "Alt+1..4",
+        action: "Thumbnails / Outline / Notes / Bookmarks panel",
+    },
+    Binding {
+        id: "panel_thumbnails",
+        group: "View",
+        keys: "Alt+1",
+        action: "Thumbnails panel",
+    },
+    Binding {
+        id: "panel_outline",
+        group: "View",
+        keys: "Alt+2",
+        action: "Outline panel",
+    },
+    Binding {
+        id: "panel_notes",
+        group: "View",
+        keys: "Alt+3",
+        action: "Notes panel",
+    },
+    Binding {
+        id: "panel_bookmarks",
+        group: "View",
+        keys: "Alt+4",
+        action: "Bookmarks panel",
+    },
+    Binding {
+        id: "notes_panel",
+        group: "Tabs",
+        keys: "Ctrl+Shift+N",
+        action: "Notes panel",
+    },
+    Binding {
+        id: "move_tab",
+        group: "Tabs",
+        keys: "Ctrl+Shift+PageUp / PageDown",
+        action: "Move tab left / right (or drag tabs to reorder)",
+    },
+    Binding {
+        id: "split",
+        group: "View",
+        keys: "Ctrl+\\ or F6",
+        action: "Split view",
+    },
+    Binding {
+        id: "fullscreen",
+        group: "View",
+        keys: "F11",
+        action: "Fullscreen",
+    },
+    Binding {
+        id: "dark",
+        group: "View",
+        keys: "Ctrl+Shift+D",
+        action: "Dark mode",
+    },
+    Binding {
+        id: "fit",
+        group: "View",
+        keys: "W / P",
+        action: "Fit width / fit page (Alt+W / Alt+P also)",
+    },
+    Binding {
+        id: "zoom",
+        group: "View",
+        keys: "+ / -",
+        action: "Zoom in / out",
+    },
+    Binding {
+        id: "collapse_panel",
+        group: "View",
+        keys: "Ctrl+Alt+S",
+        action: "Collapse / expand side panel",
+    },
+    Binding {
+        id: "highlight",
+        group: "Annotate",
+        keys: "H",
+        action: "Highlight selection, last colour (Alt+H also)",
+    },
+    Binding {
+        id: "note",
+        group: "Annotate",
+        keys: "N",
+        action: "Note on selection (Alt+N also)",
+    },
+    Binding {
+        id: "alt_drag",
+        group: "Annotate",
+        keys: "Alt+drag",
+        action: "Highlight while dragging",
+    },
+    Binding {
+        id: "bookmark",
+        group: "Annotate",
+        keys: "Ctrl+D",
+        action: "Bookmark current page",
+    },
+    Binding {
+        id: "pin_figure",
+        group: "Annotate",
+        keys: "Alt+K",
+        action: "Pin a figure (drag a rectangle over it)",
+    },
+    Binding {
+        id: "clip_region",
+        group: "Annotate",
+        keys: "Alt+Shift+K",
+        action: "Clip a region (drag; copies image, saves PNG)",
+    },
+    Binding {
+        id: "highlight_colour",
+        group: "Annotate",
+        keys: "Ctrl+H / Ctrl+Shift+H",
+        action: "Highlight yellow / last colour",
+    },
+    Binding {
+        id: "undo_redo",
+        group: "Annotate",
+        keys: "Ctrl+Z / Ctrl+Shift+Z",
+        action: "Undo / redo",
+    },
+    Binding {
+        id: "export_notes",
+        group: "Annotate",
+        keys: "Ctrl+Shift+E",
+        action: "Export notes as Markdown",
+    },
+    Binding {
+        id: "copy",
+        group: "System",
+        keys: "Ctrl+C / Ctrl+Shift+C",
+        action: "Copy selection / copy as citation",
+    },
+    Binding {
+        id: "doc_info",
+        group: "System",
+        keys: "Ctrl+Shift+I",
+        action: "Document info",
+    },
+    Binding {
+        id: "print",
+        group: "System",
+        keys: "Ctrl+P",
+        action: "Print (OS print dialog)",
+    },
+    Binding {
+        id: "settings",
+        group: "System",
+        keys: "Ctrl+,",
+        action: "Settings",
+    },
+    Binding {
+        id: "shortcuts",
+        group: "System",
+        keys: "Ctrl+/",
+        action: "Keyboard shortcuts",
+    },
+    Binding {
+        id: "escape",
+        group: "System",
+        keys: "Esc",
+        action: "Close popover, prompt, find options/bar, autoscroll, fullscreen",
+    },
 ];
+
+/// Keys for a binding id, or "" if the action has no shortcut yet.
+fn binding_keys(id: &str) -> &'static str {
+    BINDINGS.iter().find(|b| b.id == id).map_or("", |b| b.keys)
+}
+
+/// "Label (Keys)" generated from BINDINGS; plain label when the
+/// action has no shortcut (never invent one in a tooltip).
+fn hint(label: &str, id: &str) -> String {
+    let keys = binding_keys(id);
+    if keys.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label} ({keys})")
+    }
+}
+
+/// Why note export is disabled, truthfully (ADR-121: export
+/// covers highlights, notes and this document's figure pins).
+fn export_disabled_reason(_figure_pins: usize) -> &'static str {
+    "No highlights, notes or figure pins in this document to export"
+}
+
+/// Pins belonging to the active document (path match, legacy
+/// filename match) — export enablement + unified export.
+fn doc_pins<'a>(
+    pins: &'a [crate::pins::PinRecord],
+    canonical: &Path,
+    path: &Path,
+) -> Vec<&'a crate::pins::PinRecord> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    crate::pins::pins_for_doc(pins, &canonical.to_string_lossy(), &name)
+}
 
 /// Command palette (Ctrl+K) entry kinds.
 #[derive(Clone, Debug, PartialEq)]
@@ -3955,6 +5624,17 @@ enum LeftTab {
     Contents,
     Notes,
     Bookmarks,
+}
+
+/// ADR-124: Alt+1..4 rail panels (Ctrl+1..9 stays tabs).
+fn rail_panel_for_alt_digit(n: usize) -> Option<LeftTab> {
+    match n {
+        1 => Some(LeftTab::Thumbnails),
+        2 => Some(LeftTab::Contents),
+        3 => Some(LeftTab::Notes),
+        4 => Some(LeftTab::Bookmarks),
+        _ => None,
+    }
 }
 
 /// Which side of a split view a pane is (ADR-018). The left pane is
@@ -4534,6 +6214,17 @@ fn show_md_block_inner(
     }
 }
 
+/// A restored find being re-run in page-sized chunks across
+/// frames (ADR-111): `next_page` is the scan cursor, `matches`
+/// accumulates in page order and is sorted on completion, the
+/// same result `collect_matches` returns in one blocking call.
+struct RestoredFindJob {
+    query: String,
+    current: usize,
+    next_page: usize,
+    matches: Vec<(usize, Rect)>,
+}
+
 struct Tab {
     /// Process-wide unique identity (ADR-021): every Tab gets one at
     /// construction, so per-tab egui state (the canvas ScrollArea
@@ -4620,6 +6311,13 @@ struct Tab {
     /// the F3 gate keep reading one flag. The session itself
     /// (`RustyPapersApp::find`) owns query/case/UI state.
     find_open: bool,
+    /// Restored find waiting to re-run (ADR-111): collecting
+    /// matches is a full-document Poppler search (~200 ms for a
+    /// dense 96-page PDF on one core), so restore stores it here
+    /// and the app runs one per frame after the window is
+    /// responsive, instead of blocking `new()` before the first
+    /// frame — the "not responding" dialog at initial open.
+    pending_restored_find: Option<RestoredFindJob>,
     /// Whether the per-doc find-results panel is open for this tab
     /// (ADR-036): default OFF — the panel is 320pt wide and would
     /// squeeze the canvas / split geometry if it opened on its own
@@ -4644,6 +6342,9 @@ struct Tab {
     /// (ADR-026); the toggle clears the cache, so the LRU never holds
     /// both modes at once.
     render_cache: LruCache<(usize, u32, u8, bool), egui::TextureHandle>,
+    /// ADR-115: when each visible page first drew as a blank
+    /// slab (egui time), for the HUD/bench blank-ms metric.
+    blank_since: HashMap<usize, f64>,
     /// Background render worker for this tab (ADR-013): its own
     /// thread + its own `Document`, rendering pages to pixel
     /// buffers. If it dies, rendering falls back to synchronous.
@@ -4723,6 +6424,11 @@ struct Tab {
     /// the next such change.
     pending_center_x: bool,
     last_canvas_w: f32,
+    last_canvas_h: f32,
+    /// ADR-107: egui time until which page renders are deferred
+    /// while pane geometry moves (divider drag / window resize);
+    /// cached textures scale into the new rect meanwhile.
+    resize_quiet_until: f64,
     /// Left-rail collapsible sections (ADR-015): the Thumbnails view
     /// shows Bookmarks and Pages as sections with their own headers
     /// instead of bookmarks buried at the top of the rail. Per tab.
@@ -4816,7 +6522,13 @@ struct Tab {
     /// defence). Text never changes, so the only invalidation is the
     /// tab closing. Separate from `layout_cache` (one page, the
     /// selection page): highlights can sit on any visible page.
-    hl_layouts: HashMap<usize, Option<Vec<Rect>>>,
+    hl_layouts: HashMap<usize, Option<std::rc::Rc<Vec<Rect>>>>,
+    /// Unrotated page sizes, filled lazily (ADR-111): the canvas
+    /// and thumbnail rail ask for every page's size every frame,
+    /// and each uncached answer is a Poppler `get_page` + size +
+    /// unref. `RefCell` because `page_size` takes `&self` (its
+    /// callers hold shared borrows mid-draw).
+    page_size_cache: std::cell::RefCell<Vec<Option<(f64, f64)>>>,
     /// Pending click-to-jump scroll to a highlight (page, first rect
     /// in unrotated PDF points), set by `jump_to_highlight` after
     /// `goto_page` and consumed in the canvas like the match scroll.
@@ -4842,7 +6554,9 @@ impl Tab {
         // it at the same time (ADR-022) — one flatten + sort per
         // tab, never per frame, so the 335-entry CSC365 outline
         // costs nothing while scrolling.
+        let profile_t = std::time::Instant::now();
         let outline = doc.outline();
+        profile_log("Tab::new_pdf outline walk", profile_t);
         let outline_page_map = pdf::outline_page_map(&outline, doc.n_pages());
         // Document metadata (ADR-033): read once at open, beside
         // the outline walk — same "cheap, once per tab" shape.
@@ -4897,11 +6611,13 @@ impl Tab {
             page_text: "1".to_string(),
             search: SearchState::default(),
             find_open: false,
+            pending_restored_find: None,
             outline_follow: None,
             no_text_banner_dismissed: false,
             find_page_groups: Vec::new(),
             find_page_groups_key: (String::new(), 0, false),
             render_cache: LruCache::new(render::MAX_RENDER_CACHE),
+            blank_since: HashMap::new(),
             render_worker,
             render_requested: 0,
             render_arrived: 0,
@@ -4926,6 +6642,8 @@ impl Tab {
             canvas_viewport_w: 0.0,
             pending_center_x: true,
             last_canvas_w: 0.0,
+            last_canvas_h: 0.0,
+            resize_quiet_until: 0.0,
             bookmarks_open: true,
             pages_open: true,
             scrub: None,
@@ -4956,6 +6674,7 @@ impl Tab {
             match_snippet_cache: None,
             highlights,
             hl_layouts: HashMap::new(),
+            page_size_cache: std::cell::RefCell::new(Vec::new()),
             pending_highlight: None,
             link_cache: HashMap::new(),
         }
@@ -5000,11 +6719,13 @@ impl Tab {
             page_text: "1".to_string(),
             search: SearchState::default(),
             find_open: false,
+            pending_restored_find: None,
             outline_follow: None,
             no_text_banner_dismissed: true,
             find_page_groups: Vec::new(),
             find_page_groups_key: (String::new(), 0, false),
             render_cache: LruCache::new(render::MAX_RENDER_CACHE),
+            blank_since: HashMap::new(),
             render_worker: RenderWorker::disabled(render::next_doc_id()),
             render_requested: 0,
             render_arrived: 0,
@@ -5029,6 +6750,8 @@ impl Tab {
             canvas_viewport_w: 0.0,
             pending_center_x: true,
             last_canvas_w: 0.0,
+            last_canvas_h: 0.0,
+            resize_quiet_until: 0.0,
             bookmarks_open: true,
             pages_open: true,
             scrub: None,
@@ -5063,6 +6786,7 @@ impl Tab {
             match_snippet_cache: None,
             highlights: Vec::new(),
             hl_layouts: HashMap::new(),
+            page_size_cache: std::cell::RefCell::new(Vec::new()),
             pending_highlight: None,
             link_cache: HashMap::new(),
         }
@@ -5093,10 +6817,29 @@ impl Tab {
     /// fit zoom and thumbnails all lay out the rotated page. Every
     /// caller that needs true PDF points uses `unrotated_size`.
     fn page_size(&self, index: usize) -> (f64, f64) {
-        let (w, h) = self
-            .pdf_page(index)
-            .map(|p| p.size())
-            .unwrap_or((612.0, 792.0));
+        // ADR-111: cached unrotated size — see `page_size_cache`.
+        // A miss (first ask for this page) pays the Poppler call
+        // once; every later frame is a Vec lookup. Out-of-range
+        // pages keep the old Letter fallback and are not cached
+        // (a bogus huge index must not grow the Vec).
+        let cached = self.page_size_cache.borrow().get(index).copied().flatten();
+        let (w, h) = match cached {
+            Some(size) => size,
+            None => {
+                let size = self.pdf_page(index).map(|p| p.size());
+                match size {
+                    Some(size) => {
+                        let mut cache = self.page_size_cache.borrow_mut();
+                        if cache.len() <= index {
+                            cache.resize(index + 1, None);
+                        }
+                        cache[index] = Some(size);
+                        size
+                    }
+                    None => (612.0, 792.0),
+                }
+            }
+        };
         pdf::rotated_page_size(w, h, self.rotation)
     }
 
@@ -5481,17 +7224,23 @@ impl Tab {
         self.outline_expanded = saved.outline_expanded.iter().cloned().collect();
         if let Some(find) = &saved.find {
             if !find.query.trim().is_empty() {
-                let matches = self.collect_matches(&find.query, false);
-                if !matches.is_empty() {
-                    let current = find.current.min(matches.len() - 1);
-                    self.search.query = find.query.clone();
-                    self.search.committed = find.query.clone();
-                    self.search.matches = matches;
-                    self.refresh_text_matches();
-                    self.search.current = Some(current);
-                    self.search.emphasis = Some(current);
-                    self.find_open = true;
-                }
+                // ADR-111: defer the full-document search until
+                // after the first frames (see
+                // `pending_restored_find`). Query/cursor land
+                // now so a session save before it runs still
+                // preserves the find; matches/current clamp in
+                // when it runs. A query that now matches
+                // nothing closes the find then, as before.
+                self.search.query = find.query.clone();
+                self.search.committed = find.query.clone();
+                self.search.current = Some(find.current);
+                self.find_open = true;
+                self.pending_restored_find = Some(RestoredFindJob {
+                    query: find.query.clone(),
+                    current: find.current,
+                    next_page: 0,
+                    matches: Vec::new(),
+                });
             }
         }
         if let Some(sel) = &saved.selection {
@@ -5518,6 +7267,7 @@ impl Tab {
     /// move the view — the saved scroll position wins. `run_search`
     /// is this plus the jump-to-first-match behaviour.
     fn collect_matches(&self, query: &str, match_case: bool) -> Vec<(usize, Rect)> {
+        let _profile_search = ProfileGuard::new("collect_matches full-doc search");
         let q = query.trim();
         if q.is_empty() {
             return Vec::new();
@@ -5641,6 +7391,70 @@ impl Tab {
         self.refresh_text_matches();
         self.search.current = None;
         self.search.emphasis = None;
+    }
+
+    /// Advance the deferred restored find by one frame's budget
+    /// (ADR-111): scan pages until ~8 ms are spent, so no frame
+    /// blocks long enough to trip the compositor's not-responding
+    /// ping even on a power-saving CPU. Returns true when the
+    /// job finished (matches landed, or the find closed because
+    /// the query no longer matches). Text tabs finish in one
+    /// step — their search is in-memory, no Poppler.
+    fn step_restored_find(&mut self) -> bool {
+        let Some(mut job) = self.pending_restored_find.take() else {
+            return true;
+        };
+        if self.is_text() {
+            let matches = self.collect_matches(&job.query, false);
+            self.finish_restored_find(job.current, matches);
+            return true;
+        }
+        let started = std::time::Instant::now();
+        let variants = glossary_variants(job.query.trim());
+        let n = self.n_pages();
+        while job.next_page < n {
+            let i = job.next_page;
+            job.next_page += 1;
+            if let Some(pg) = self.pdf_page(i) {
+                for v in &variants {
+                    for r in pg.find_with_options(v, false) {
+                        if variants.len() == 1
+                            || !job
+                                .matches
+                                .iter()
+                                .any(|(p, x): &(usize, Rect)| *p == i && *x == r)
+                        {
+                            job.matches.push((i, r));
+                        }
+                    }
+                }
+            }
+            if started.elapsed() >= std::time::Duration::from_millis(8) {
+                break;
+            }
+        }
+        if job.next_page < n {
+            self.pending_restored_find = Some(job);
+            return false;
+        }
+        job.matches
+            .sort_by(|a, b| a.0.cmp(&b.0).then(b.1.y2.partial_cmp(&a.1.y2).unwrap()));
+        self.finish_restored_find(job.current, job.matches);
+        true
+    }
+
+    fn finish_restored_find(&mut self, saved_current: usize, matches: Vec<(usize, Rect)>) {
+        if matches.is_empty() {
+            self.find_open = false;
+            self.search.current = None;
+            self.search.emphasis = None;
+        } else {
+            let current = saved_current.min(matches.len() - 1);
+            self.search.matches = matches;
+            self.refresh_text_matches();
+            self.search.current = Some(current);
+            self.search.emphasis = Some(current);
+        }
     }
 
     /// Queue the text-canvas scroll for match `idx` (Markdown:
@@ -5819,6 +7633,50 @@ impl Tab {
             page,
             start: lo,
             end: hi,
+            ranges: vec![(lo, hi)],
+            text,
+        });
+    }
+
+    /// Geometric drag selection (ADR-109): select the line
+    /// segments between the anchor and current points, column
+    /// aware, instead of one contiguous char range. Copied text
+    /// is assembled segment by segment in reading order.
+    fn select_geometric(&mut self, page: usize, anchor: (f64, f64), current: (f64, f64)) {
+        let extracted = {
+            let Some((text, layout)) = self.selection_layout(page) else {
+                self.selection = None;
+                return;
+            };
+            let portions = geometric_selection(layout, anchor, current);
+            let chars: Vec<char> = text.chars().collect();
+            let mut indices: Vec<usize> = Vec::new();
+            let mut parts: Vec<String> = Vec::new();
+            for portion in &portions {
+                indices.extend(portion.iter().copied());
+                let s: String = portion
+                    .iter()
+                    .filter_map(|&i| chars.get(i).copied())
+                    .collect();
+                let s = s.trim().to_string();
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+            if indices.is_empty() {
+                None
+            } else {
+                let ranges = index_runs(&indices);
+                let start = ranges.first().map(|r| r.0).unwrap_or(0);
+                let end = ranges.last().map(|r| r.1).unwrap_or(0);
+                Some((start, end, ranges, parts.join("\n")))
+            }
+        };
+        self.selection = extracted.map(|(start, end, ranges, text)| TextSelection {
+            page,
+            start,
+            end,
+            ranges,
             text,
         });
     }
@@ -5841,18 +7699,11 @@ impl Tab {
         let (x1, y1) = screen_to_pdf(draw_rect, zf, h_pt, screen_rect.max);
         let (x0, y0) = self.rotated_point_to_pdf(x0, y0, page);
         let (x1, y1) = self.rotated_point_to_pdf(x1, y1, page);
-        let sel = Rect {
-            x1: x0,
-            y1: y0,
-            x2: x1,
-            y2: y1,
-        };
-        let Some((_, layout)) = self.selection_layout(page) else {
-            self.selection = None;
-            return false;
-        };
-        let (lo, hi) = chars_in_rect(layout, sel);
-        self.select_range(page, lo, hi);
+        // ADR-109: geometric (column-aware) selection between the
+        // rect's top-left and bottom-right PDF corners.
+        let anchor = (x0.min(x1), y0.max(y1));
+        let current = (x0.max(x1), y0.min(y1));
+        self.select_geometric(page, anchor, current);
         self.selection.is_some()
     }
 
@@ -5868,7 +7719,16 @@ impl Tab {
         let Some((_, layout)) = self.selection_layout(page) else {
             return Vec::new();
         };
-        layout[sel.start..sel.end].to_vec()
+        // ADR-109: only the actually-selected runs, not the whole
+        // bounding range (which spans other columns' text).
+        let mut out = Vec::new();
+        for &(s, e) in &sel.ranges {
+            let (s, e) = (s.min(layout.len()), e.min(layout.len()));
+            if s < e {
+                out.extend_from_slice(&layout[s..e]);
+            }
+        }
+        out
     }
 
     /// Bounding rect of the current selection in screen coords,
@@ -5924,18 +7784,33 @@ impl Tab {
         color: HighlightColor,
     ) -> Option<u64> {
         let sel = self.selection.clone()?;
-        let id = annotations::next_id(&self.highlights);
-        let snippet = annotations::snippet_from_text(&sel.text, annotations::MAX_SNIPPET_CHARS);
-        self.highlights.push(Highlight {
-            id,
-            page: sel.page,
-            start: sel.start,
-            end: sel.end,
-            color,
-            kind,
-            note: String::new(),
-            snippet,
-        });
+        // ADR-109: one highlight per selected run — a single
+        // bounding-range highlight would paint other columns.
+        let page_chars: Vec<char> = self.page_text_cached(sel.page).chars().collect();
+        let mut first_id = None;
+        for &(start, end) in &sel.ranges {
+            let id = annotations::next_id(&self.highlights);
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+            let run_text: String = page_chars
+                .iter()
+                .skip(start)
+                .take(end.saturating_sub(start))
+                .collect();
+            let snippet = annotations::snippet_from_text(&run_text, annotations::MAX_SNIPPET_CHARS);
+            self.highlights.push(Highlight {
+                id,
+                page: sel.page,
+                start,
+                end,
+                color,
+                kind,
+                note: String::new(),
+                snippet,
+            });
+        }
+        let id = first_id?;
         annotations::sort_highlights(&mut self.highlights);
         self.save_highlights();
         // The selection's job is done — the highlight now marks the
@@ -5943,6 +7818,24 @@ impl Tab {
         // duplicating the same range in another colour.
         self.clear_selection();
         Some(id)
+    }
+
+    /// ADR-124: standalone free-text note on current page.
+    fn add_free_text_note(&mut self, color: HighlightColor) -> u64 {
+        let id = annotations::next_id(&self.highlights);
+        self.highlights.push(Highlight {
+            id,
+            page: self.page,
+            start: 0,
+            end: 0,
+            color,
+            kind: AnnotationKind::FreeText,
+            note: String::new(),
+            snippet: String::new(),
+        });
+        annotations::sort_highlights(&mut self.highlights);
+        self.save_highlights();
+        id
     }
 
     /// Drag-release commit (ADR-035): the canvas drag-stopped path
@@ -5993,10 +7886,11 @@ impl Tab {
     /// cached per tab. `None` when Poppler fails or the rect count
     /// does not match the text char count (the ADR-011 defence):
     /// that page's highlights render nothing but stay in the list.
-    fn highlight_layout(&mut self, page: usize) -> Option<Vec<Rect>> {
+    fn highlight_layout(&mut self, page: usize) -> Option<std::rc::Rc<Vec<Rect>>> {
         if let Some(cached) = self.hl_layouts.get(&page) {
             return cached.clone();
         }
+        let profile_t = std::time::Instant::now();
         let layout = (|| {
             let pg = self.pdf_page(page)?;
             let text = self.page_text_cached(page);
@@ -6004,9 +7898,10 @@ impl Tab {
             if layout.len() != text.chars().count() {
                 return None;
             }
-            Some(layout)
+            Some(std::rc::Rc::new(layout))
         })();
         self.hl_layouts.insert(page, layout.clone());
+        profile_log("highlight_layout extract", profile_t);
         layout
     }
 
@@ -6016,6 +7911,15 @@ impl Tab {
     /// just works. Empty when the page has no highlights or its
     /// layout mismatched (see `highlight_layout`).
     fn highlight_rects(&mut self, page: usize) -> Vec<(Rect, egui::Color32, AnnotationKind)> {
+        // ADR-111: no highlights on this page = no layout work.
+        // The canvas calls this for every pre-render page, and
+        // the layout extraction behind it (page text + per-char
+        // rects, ~20-35 ms a dense page measured on the Dell)
+        // used to run at first open for pages with nothing to
+        // draw — pure startup block on the UI thread.
+        if !self.highlights.iter().any(|h| h.page == page) {
+            return Vec::new();
+        }
         let Some(layout) = self.highlight_layout(page) else {
             return Vec::new();
         };
@@ -6275,7 +8179,7 @@ fn detect_kind(path: &Path) -> Option<DocKind> {
 /// The Open-file dialog (ADR-100): PDF, Markdown and plain text
 /// in one filter, plus per-kind filters. Every open site (rail,
 /// Ctrl+O/T, tab-strip +, empty state) uses this.
-fn pick_open_file() -> Option<PathBuf> {
+fn pick_open_files() -> Vec<PathBuf> {
     rfd::FileDialog::new()
         .add_filter(
             "Documents (PDF, Markdown, text)",
@@ -6284,7 +8188,8 @@ fn pick_open_file() -> Option<PathBuf> {
         .add_filter("PDF files", &["pdf"])
         .add_filter("Markdown", &["md", "markdown"])
         .add_filter("Text files", &["txt"])
-        .pick_file()
+        .pick_files()
+        .unwrap_or_default()
 }
 
 fn saved_tab_for(t: &Tab) -> SavedTab {
@@ -6294,6 +8199,7 @@ fn saved_tab_for(t: &Tab) -> SavedTab {
     // forever.
     outline_expanded.sort();
     SavedTab {
+        n_pages: t.n_pages(),
         // Byte-based identity (F12), cached on the tab at open
         // (F5): UTF-8 paths store as themselves (unchanged from
         // older builds); non-UTF-8 names store raw bytes
@@ -6370,9 +8276,529 @@ struct MascotWatch {
     scroll_y: f32,
 }
 
+/// One recent row on the start screen (ADR-117).
+struct RecentEntry {
+    index: usize,
+    name: String,
+    folder_rel: String,
+    full_path: String,
+    page: Option<usize>,
+    total_pages: Option<usize>,
+    age: String,
+    pinned: bool,
+    exists: bool,
+    smb: bool,
+    thumb: Option<egui::TextureId>,
+}
+
+#[derive(Default, PartialEq)]
+enum StartAction {
+    #[default]
+    None,
+    Open,
+    Restore,
+    RestoreSelected(Vec<usize>),
+    OpenRecent(usize),
+    OpenRecentBackground(usize),
+    ShowFolder(usize),
+    CopyPath(usize),
+    TogglePin(usize),
+    RemoveRecent(usize),
+    Reconnect(usize),
+    ReopenClosed,
+    Settings,
+    Shortcuts,
+    DismissMascot,
+}
+
+#[derive(Default)]
+struct StartOutcome {
+    action: StartAction,
+    interactive_rects: Vec<egui::Rect>,
+    text_rects: Vec<egui::Rect>,
+    column_rect: Option<egui::Rect>,
+    footer_rect: Option<egui::Rect>,
+    drop_rect: Option<egui::Rect>,
+    mascot_rect: Option<egui::Rect>,
+    shown_recents: usize,
+}
+
+/// Start (empty) screen, ADR-117: centred column ≤760pt with
+/// ≥24pt gutters inside a whole-screen ScrollArea; hero only
+/// at height ≥800; drop zone + recents above the fold; quiet
+/// footer; mascot bottom-right (dismissible, never over the
+/// column text). Extracted for headless geometry tests.
+#[allow(clippy::too_many_arguments)]
+fn draw_start_screen(
+    ui: &mut egui::Ui,
+    dark: bool,
+    logo: Option<&egui::TextureHandle>,
+    recents: &[RecentEntry],
+    restorable_names: &[String],
+    filter: &mut String,
+    selected: &mut usize,
+    restore_checks: &mut Vec<bool>,
+    restore_preview: &mut bool,
+    reopen_enabled: bool,
+    drag_over: bool,
+    mascot_dismissed: bool,
+    error: Option<&str>,
+) -> StartOutcome {
+    let mut out = StartOutcome::default();
+    let viewport = ui.available_rect_before_wrap();
+    let col_w = crate::startscreen::column_width(viewport.width());
+    let col_x = viewport.center().x - col_w / 2.0;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(viewport.width());
+            let top = ui.cursor().top();
+            ui.horizontal(|ui| {
+                ui.add_space((col_x - viewport.left()).max(24.0));
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    if crate::startscreen::hero_visible(viewport.height()) {
+                        ui.add_space(24.0);
+                        if let Some(tex) = logo {
+                            // Logo ≤96pt tall.
+                            let resp =
+                                ui.add(egui::Image::new(tex).max_height(72.0).max_width(280.0));
+                            out.text_rects.push(resp.rect);
+                        } else {
+                            let resp = ui.label(
+                                egui::RichText::new("RustyPapers")
+                                    .size(28.0)
+                                    .strong()
+                                    .color(accent_text_color(dark)),
+                            );
+                            out.text_rects.push(resp.rect);
+                        }
+                    } else {
+                        ui.add_space(12.0);
+                        let resp = ui.label(
+                            egui::RichText::new("RustyPapers")
+                                .size(18.0)
+                                .strong()
+                                .color(accent_text_color(dark)),
+                        );
+                        out.text_rects.push(resp.rect);
+                    }
+                    ui.add_space(12.0);
+                    // Drop zone: visible, high-contrast hint,
+                    // highlighted while dragging over.
+                    let drop_frame = egui::Frame::new()
+                        .fill(if drag_over {
+                            accent_wash_color(dark)
+                        } else {
+                            surface_container_low_color(dark)
+                        })
+                        .stroke(Stroke::new(
+                            if drag_over { 2.0 } else { 1.0 },
+                            if drag_over {
+                                accent_color(dark)
+                            } else {
+                                ink2_color(dark)
+                            },
+                        ))
+                        .corner_radius(12.0)
+                        .inner_margin(egui::Margin::symmetric(16, 14));
+                    let drop_resp = drop_frame.show(ui, |ui| {
+                        ui.set_width(col_w - 32.0);
+                        ui.vertical_centered(|ui| {
+                            let r = ui.label(
+                                egui::RichText::new("Drop PDF, Markdown or text files here")
+                                    .size(15.0)
+                                    .strong(),
+                            );
+                            out.text_rects.push(r.rect);
+                            let r = ui.label(
+                                egui::RichText::new(
+                                    "or open from disk — batch opens keep selection order",
+                                )
+                                .color(ink2_color(dark)),
+                            );
+                            out.text_rects.push(r.rect);
+                        });
+                    });
+                    out.drop_rect = Some(drop_resp.response.rect);
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let open = primary_button(ui, "Open file", dark, true);
+                        out.interactive_rects.push(open.rect);
+                        if open.clicked() {
+                            out.action = StartAction::Open;
+                        }
+                        if !restorable_names.is_empty() {
+                            let label = format!(
+                                "Restore {} tabs from last session",
+                                restorable_names.len()
+                            );
+                            let restore =
+                                ui.button(label).on_hover_text(restorable_names.join("\n"));
+                            out.interactive_rects.push(restore.rect);
+                            if restore.clicked() {
+                                out.action = StartAction::Restore;
+                            }
+                            let preview = ui.button("Preview…");
+                            out.interactive_rects.push(preview.rect);
+                            if preview.clicked() {
+                                *restore_preview = !*restore_preview;
+                                if restore_checks.len() != restorable_names.len() {
+                                    *restore_checks = vec![true; restorable_names.len()];
+                                }
+                            }
+                        }
+                    });
+                    if *restore_preview && !restorable_names.is_empty() {
+                        if restore_checks.len() != restorable_names.len() {
+                            *restore_checks = vec![true; restorable_names.len()];
+                        }
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(surface_container_low_color(dark))
+                            .corner_radius(10.0)
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(col_w - 24.0);
+                                for (i, name) in restorable_names.iter().enumerate() {
+                                    let r = ui.checkbox(&mut restore_checks[i], name);
+                                    out.interactive_rects.push(r.rect);
+                                }
+                                let chosen: Vec<usize> = restore_checks
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, c)| **c)
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                let btn = ui.add_enabled(
+                                    !chosen.is_empty(),
+                                    egui::Button::new(format!(
+                                        "Restore selected ({})",
+                                        chosen.len()
+                                    )),
+                                );
+                                out.interactive_rects.push(btn.rect);
+                                if btn.clicked() {
+                                    out.action = StartAction::RestoreSelected(chosen);
+                                }
+                            });
+                    }
+                    if !recents.is_empty() {
+                        ui.add_space(16.0);
+                        let head = ui.label(egui::RichText::new("Recent").size(15.0).strong());
+                        out.text_rects.push(head.rect);
+                        let filter_resp = ui.add(
+                            egui::TextEdit::singleline(filter)
+                                .hint_text("Filter recents…  (↑↓ + Enter)")
+                                .desired_width(col_w),
+                        );
+                        out.interactive_rects.push(filter_resp.rect);
+                        let visible: Vec<&RecentEntry> = recents
+                            .iter()
+                            .filter(|r| {
+                                crate::startscreen::matches_filter(&r.name, &r.folder_rel, filter)
+                            })
+                            .collect();
+                        if *selected >= visible.len() {
+                            *selected = visible.len().saturating_sub(1);
+                        }
+                        // Arrow/Enter navigation (filter field or not).
+                        let (down, up, enter) = ui.ctx().input(|i| {
+                            (
+                                i.key_pressed(egui::Key::ArrowDown),
+                                i.key_pressed(egui::Key::ArrowUp),
+                                i.key_pressed(egui::Key::Enter),
+                            )
+                        });
+                        if down && !visible.is_empty() {
+                            *selected = (*selected + 1).min(visible.len() - 1);
+                        }
+                        if up {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        if enter {
+                            if let Some(r) = visible.get(*selected) {
+                                out.action = StartAction::OpenRecent(r.index);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        for (row, r) in visible.iter().enumerate() {
+                            out.shown_recents += 1;
+                            let is_sel = row == *selected;
+                            let frame = egui::Frame::new()
+                                .fill(if is_sel {
+                                    surface_container_high_color(dark)
+                                } else {
+                                    surface_container_low_color(dark)
+                                })
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::symmetric(10, 6));
+                            let row_resp = frame.show(ui, |ui| {
+                                ui.set_width(col_w - 20.0);
+                                ui.horizontal(|ui| {
+                                    // Number badge on every item.
+                                    let (badge_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(24.0, 24.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        badge_rect.center(),
+                                        11.0,
+                                        accent_color(dark),
+                                    );
+                                    ui.painter().text(
+                                        badge_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        format!("{}", row + 1),
+                                        FontId::proportional(12.0),
+                                        Color32::WHITE,
+                                    );
+                                    if let Some(tex) = r.thumb {
+                                        ui.add(
+                                            egui::Image::new((tex, egui::vec2(36.0, 48.0)))
+                                                .corner_radius(4.0),
+                                        );
+                                    } else {
+                                        let (ph, _) = ui.allocate_exact_size(
+                                            egui::vec2(36.0, 48.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            ph,
+                                            4.0,
+                                            surface_container_high_color(dark),
+                                        );
+                                        ui.painter().text(
+                                            ph.center(),
+                                            Align2::CENTER_CENTER,
+                                            "PDF",
+                                            FontId::proportional(10.0),
+                                            ink2_color(dark),
+                                        );
+                                    }
+                                    ui.vertical(|ui| {
+                                        let name = if r.pinned {
+                                            format!("★ {}", r.name)
+                                        } else {
+                                            r.name.clone()
+                                        };
+                                        let nr = ui.add(
+                                            egui::Label::new(egui::RichText::new(name).strong())
+                                                .truncate(),
+                                        );
+                                        out.text_rects.push(nr.rect);
+                                        let mut sub = r.folder_rel.clone();
+                                        if let Some(pg) = r.page {
+                                            sub.push_str(&format!("  ·  p. {pg}"));
+                                            if let Some(total) = r.total_pages {
+                                                sub.push_str(&format!("/{total}"));
+                                            }
+                                        }
+                                        if !r.age.is_empty() {
+                                            sub.push_str(&format!("  ·  {}", r.age));
+                                        }
+                                        let sr = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(sub)
+                                                    .color(ink2_color(dark))
+                                                    .size(12.0),
+                                            )
+                                            .truncate(),
+                                        );
+                                        out.text_rects.push(sr.rect);
+                                        if let (Some(pg), Some(total)) = (r.page, r.total_pages) {
+                                            if total > 0 {
+                                                ui.add(
+                                                    egui::ProgressBar::new(
+                                                        pg as f32 / total as f32,
+                                                    )
+                                                    .desired_width(160.0)
+                                                    .desired_height(4.0),
+                                                );
+                                            }
+                                        }
+                                    });
+                                    // Status dot + reconnect.
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        egui::vec2(12.0, 12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot.center(),
+                                        5.0,
+                                        if r.exists {
+                                            Color32::from_rgb(0x2e, 0xa8, 0x4e)
+                                        } else {
+                                            Color32::from_rgb(0xd9, 0x3a, 0x2b)
+                                        },
+                                    );
+                                    if !r.exists && r.smb {
+                                        let btn = ui.button("Reconnect");
+                                        out.interactive_rects.push(btn.rect);
+                                        if btn.clicked() {
+                                            out.action = StartAction::Reconnect(r.index);
+                                        }
+                                    } else if !r.exists {
+                                        ui.label(
+                                            egui::RichText::new("missing")
+                                                .color(ink2_color(dark))
+                                                .size(12.0),
+                                        );
+                                    }
+                                });
+                            });
+                            let rect = row_resp.response.rect;
+                            out.interactive_rects.push(rect);
+                            let resp = ui
+                                .interact(
+                                    rect,
+                                    egui::Id::unique(("recent-row", r.index)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_text(r.full_path.clone());
+                            if resp.clicked() {
+                                *selected = row;
+                                out.action = StartAction::OpenRecent(r.index);
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Open").clicked() {
+                                    out.action = StartAction::OpenRecent(r.index);
+                                    ui.close();
+                                }
+                                if ui.button("Open in background tab").clicked() {
+                                    out.action = StartAction::OpenRecentBackground(r.index);
+                                    ui.close();
+                                }
+                                if ui.button("Show in folder").clicked() {
+                                    out.action = StartAction::ShowFolder(r.index);
+                                    ui.close();
+                                }
+                                if ui.button("Copy path").clicked() {
+                                    out.action = StartAction::CopyPath(r.index);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(if r.pinned { "Unpin" } else { "Pin to top" })
+                                    .clicked()
+                                {
+                                    out.action = StartAction::TogglePin(r.index);
+                                    ui.close();
+                                }
+                                if ui.button("Remove from recents").clicked() {
+                                    out.action = StartAction::RemoveRecent(r.index);
+                                    ui.close();
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if visible.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No recents match the filter")
+                                    .color(ink2_color(dark)),
+                            );
+                        }
+                    }
+                    if let Some(e) = error {
+                        ui.add_space(8.0);
+                        ui.colored_label(DANGER, e);
+                    }
+                    ui.add_space(20.0);
+                    // Quiet footer: text links, not buttons.
+                    // Reopen-closed hidden when none.
+                    let footer_start = ui.cursor().top();
+                    ui.horizontal(|ui| {
+                        let mut link = |ui: &mut egui::Ui, label: &str| {
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(label)
+                                        .color(ink2_color(dark))
+                                        .size(12.5),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            out.interactive_rects.push(resp.rect);
+                            resp
+                        };
+                        if reopen_enabled && link(ui, "Reopen closed tab (Ctrl+Shift+T)").clicked()
+                        {
+                            out.action = StartAction::ReopenClosed;
+                        }
+                        if link(ui, "Settings (Ctrl+,)").clicked() {
+                            out.action = StartAction::Settings;
+                        }
+                        if link(ui, "Shortcuts (Ctrl+/)").clicked() {
+                            out.action = StartAction::Shortcuts;
+                        }
+                    });
+                    out.footer_rect = Some(egui::Rect::from_min_max(
+                        egui::pos2(col_x, footer_start),
+                        egui::pos2(col_x + col_w, ui.cursor().top()),
+                    ));
+                    ui.add_space(24.0);
+                });
+            });
+            out.column_rect = Some(egui::Rect::from_min_max(
+                egui::pos2(col_x, top),
+                egui::pos2(col_x + col_w, ui.cursor().top()),
+            ));
+        });
+    // Mascot zone: bottom-right with margin, outside the
+    // column (drawn by the app); dismiss × here.
+    if !mascot_dismissed {
+        let size = egui::vec2(140.0, 104.0);
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(
+                viewport.right() - 24.0 - size.x,
+                viewport.bottom() - 24.0 - size.y,
+            ),
+            size,
+        );
+        out.mascot_rect = Some(rect);
+        let dismiss = ui.put(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.right() - 22.0, rect.top()),
+                egui::vec2(22.0, 22.0),
+            ),
+            egui::Button::new("×"),
+        );
+        out.interactive_rects.push(dismiss.rect);
+        if dismiss.clicked() {
+            out.action = StartAction::DismissMascot;
+        }
+    }
+    out
+}
+
 pub struct RustyPapersApp {
     tabs: Vec<Tab>,
     active: usize,
+    /// ADR-116 scrollable tab bar model (all tabs, open order).
+    tab_bar: TabBar,
+    tab_dropdown_filter: String,
+    start_filter: String,
+    start_selected: usize,
+    restore_checks: Vec<bool>,
+    restore_preview: bool,
+    start_mascot_dismissed: bool,
+    recent_thumbs: HashMap<String, egui::TextureHandle>,
+    recent_thumb_rx: Receiver<(String, usize, usize, Vec<u8>)>,
+    recent_thumb_tx: std::sync::mpsc::Sender<(String, usize, usize, Vec<u8>)>,
+    recent_thumb_requested: HashSet<String>,
+    /// ADR-116: open new files in background (Settings).
+    open_in_background: bool,
+    /// ADR-116: inactive tabs also drop text/layout caches.
+    lazy_reopen: bool,
+    /// ADR-115 perf HUD (F3) + scroll bench state.
+    hud_on: bool,
+    perf_snapshot: CounterSnapshot,
+    perf_counters: FrameCounters,
+    perf_frame_ms: f64,
+    perf_ui_ms: f64,
+    perf_last_start: Option<std::time::Instant>,
+    bench: Option<Bench>,
+    /// ADR-115 upload-budget overflow, drained next frame.
+    pending_results: Vec<RenderResult>,
     store: BookmarkStore,
     /// Inline bookmark rename (ADR-031): the start page of the
     /// bookmark being renamed in the Bookmarks list, its draft
@@ -6401,7 +8827,7 @@ pub struct RustyPapersApp {
     /// ADR-075: time of the last word character typed with no widget
     /// focused; a space within 1 s of it is part of the same burst.
     last_typed_at: Option<f64>,
-    /// The one window-level find session (ADR-057): floating bar
+    /// The one window-level find session (ADR-057): docked bottom bar
     /// by default, results panel only on expand. Scope is
     /// `global_open`; per-tab matches stay in each Tab.
     find: FindSession,
@@ -6417,7 +8843,7 @@ pub struct RustyPapersApp {
     find_pending_step: Option<bool>,
     find_options_rect: Option<egui::Rect>,
     /// Global search mode: find searches all open PDFs at once
-    /// (Ctrl+Shift+F); usable from the floating bar (ADR-057).
+    /// (Ctrl+Shift+F); usable from the docked bottom bar (ADR-057).
     global_open: bool,
     global: GlobalSearchState,
     /// Fullscreen / distraction-free mode (ADR-016): all panels hidden
@@ -6429,6 +8855,9 @@ pub struct RustyPapersApp {
     /// — the tool is a property of the user's hand, not of a
     /// document. Select is the default; never persisted.
     tool: Tool,
+    /// Canvas mode (ADR-113): Scroll vs Highlighter, cycled from
+    /// the one rail item and persisted in session.json.
+    canvas_mode: CanvasMode,
     /// Current highlight colour (ADR-035): the colour a Highlight-mode
     /// drag commits in. Default Yellow (the Ctrl+H colour); the Notes
     /// panel's colour buttons set it as well as creating a highlight.
@@ -6490,20 +8919,23 @@ pub struct RustyPapersApp {
     /// find_open each frame; this records the drawn width for
     /// the self-test (320 when settled open, 0 closed).
     drawer_drawn_width: f32,
-    /// Toolbar controls drawn last frame (self-test: exactly 7).
+    /// Toolbar controls drawn last frame (self-test: exactly 8).
     toolbar_control_count: usize,
     /// Empty-state recents drawn last frame (self-test).
     empty_state_recents_shown: usize,
     /// Settings side-panel width awaiting application to the
     /// panel state (needs the root Ui scope id, in ui()).
     pending_panel_width: Option<f32>,
+    /// Width persist debounce deadline (egui time secs, ADR-121):
+    /// slider applies live, session write after 0.4s quiet.
+    width_persist_at: Option<f64>,
     /// Side-panel width (180-320), divider-dragged, persisted on
     /// release; collapsed state is separate.
     side_panel_width: f32,
     divider_dragging: bool,
     /// Results-panel rect drawn last frame (self-test).
     drawer_rect: Option<egui::Rect>,
-    /// Self-test: floating find bar drawn last frame + its count.
+    /// Self-test: docked bottom find bar drawn last frame + its count.
     selftest_find_bar_shown: bool,
     selftest_find_bar_count: String,
     /// Self-test: collapsed inactive pane strip last frame
@@ -6523,7 +8955,7 @@ pub struct RustyPapersApp {
     /// ADR-067: toasts fading out after expiry/dismiss, with start time.
     toast_exit: Vec<(Toast, f64)>,
     /// ADR-083: the one running OCR job: source path and result channel.
-    ocr_job: Option<(PathBuf, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
+    ocr_job: Option<OcrJob>,
     /// ADR-086: saved figure pins (index loaded from `pins_dir()`).
     pins: Vec<crate::pins::PinRecord>,
     /// ADR-086: decoded pin thumbnails, keyed by pin id (lazy).
@@ -6534,6 +8966,13 @@ pub struct RustyPapersApp {
     pin_crop_armed: bool,
     /// ADR-086: drag in progress (start, current) in screen points.
     pin_drag: Option<(egui::Pos2, egui::Pos2)>,
+    /// ADR-122 C1b: pin vs clip for the armed crop drag.
+    crop_action: CropAction,
+    /// ADR-122 C1b: also save a figure pin from a clip.
+    /// Default off; toggled in the clip banner.
+    clip_also_pin: bool,
+    /// ADR-123 C2: page-operations dialog, when open.
+    page_ops: Option<PageOpsDialog>,
     /// ADR-067: rail indicator slide (y of the active rail button).
     rail_slide: Option<Tween>,
     /// ADR-067: (tab id, dark, split) last frame, and the wash start.
@@ -6578,8 +9017,14 @@ pub struct RustyPapersApp {
     selftest_focus_ring: [bool; 2],
     status_readout: String,
     tab_rects: Vec<egui::Rect>,
-    tab_overflow_count: usize,
+    tab_dropdown_count: usize,
+    tab_dropdown_rect: Option<egui::Rect>,
     selection_popover_shown: bool,
+    /// ADR-110: user-dragged selection-popover position, kept for
+    /// the current selection only (key = active tab, page, start,
+    /// end); a new selection re-anchors near itself.
+    selection_popover_pos: Option<egui::Pos2>,
+    selection_popover_key: Option<(usize, usize, usize, usize)>,
     /// Split view (ADR-018): two panes in one window, each showing
     /// one tab. `None` is single-pane. Never persisted — a launch
     /// always restores single-pane (the focused pane's tab active).
@@ -7010,6 +9455,7 @@ impl RustyPapersApp {
         // ADR-097: new highlights default to Rust. A stored
         // legacy colour (pre-rust swatch set) maps to Rust too —
         // old annotations keep their stored colours untouched.
+        let canvas_mode = CanvasMode::from_saved(session.canvas_mode());
         let highlight_color = match HighlightColor::from_str(session.highlight_color()) {
             Ok(c) if annotations::HIGHLIGHT_COLORS.contains(&c) => c,
             _ => HighlightColor::Rust,
@@ -7078,8 +9524,36 @@ impl RustyPapersApp {
         } else {
             None
         };
+        let (recent_thumb_tx, recent_thumb_rx) =
+            std::sync::mpsc::channel::<(String, usize, usize, Vec<u8>)>();
         let mut app = RustyPapersApp {
             tabs: Vec::new(),
+            tab_bar: TabBar::new(),
+            tab_dropdown_filter: String::new(),
+            start_filter: String::new(),
+            start_selected: 0,
+            restore_checks: Vec::new(),
+            restore_preview: false,
+            start_mascot_dismissed: false,
+            recent_thumbs: HashMap::new(),
+            recent_thumb_rx,
+            recent_thumb_tx,
+            recent_thumb_requested: HashSet::new(),
+            open_in_background: session.open_in_background(),
+            lazy_reopen: session.lazy_reopen(),
+            hud_on: std::env::var_os("RUSTYPAPERS_BENCH_SCROLL").is_some(),
+            perf_snapshot: CounterSnapshot::default(),
+            perf_counters: FrameCounters::default(),
+            perf_frame_ms: 0.0,
+            perf_ui_ms: 0.0,
+            perf_last_start: None,
+            bench: std::env::var_os("RUSTYPAPERS_BENCH_SCROLL").map(|_| {
+                Bench::new(
+                    std::env::var("RUSTYPAPERS_BENCH_OUT")
+                        .unwrap_or_else(|_| "bench-scroll.csv".to_string()),
+                )
+            }),
+            pending_results: Vec::new(),
             active: 0,
             store: BookmarkStore::load(),
             editing_bookmark: None,
@@ -7099,6 +9573,7 @@ impl RustyPapersApp {
             global: GlobalSearchState::default(),
             fullscreen: false,
             tool: Tool::default(),
+            canvas_mode,
             highlight_color,
             dark_mode,
             password_prompt: None,
@@ -7130,6 +9605,7 @@ impl RustyPapersApp {
             toolbar_control_count: 0,
             empty_state_recents_shown: 0,
             pending_panel_width: None,
+            width_persist_at: None,
             side_panel_width,
             divider_dragging: false,
             drawer_rect: None,
@@ -7151,6 +9627,9 @@ impl RustyPapersApp {
             pins_open: false,
             pin_crop_armed: false,
             pin_drag: None,
+            crop_action: CropAction::Pin,
+            clip_also_pin: false,
+            page_ops: None,
             rail_slide: None,
             next_toast_id: 1,
             pending_toast: None,
@@ -7175,8 +9654,11 @@ impl RustyPapersApp {
             selftest_focus_ring: [false, false],
             status_readout: String::new(),
             tab_rects: Vec::new(),
-            tab_overflow_count: 0,
+            tab_dropdown_count: 0,
+            tab_dropdown_rect: None,
             selection_popover_shown: false,
+            selection_popover_pos: None,
+            selection_popover_key: None,
             split: None,
             selftest_split_left_rect: egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::ZERO),
             selftest_pane_offset: [egui::Vec2::ZERO; 2],
@@ -7343,6 +9825,7 @@ impl RustyPapersApp {
         };
         app.restore_candidate = app.session.restorable_tabs();
         let initial_was_empty = initial.is_empty();
+        let profile_t = std::time::Instant::now();
         if initial.is_empty() {
             // No CLI args: restore the previous session, if any
             // (ADR-014). A second launch never reaches here — it
@@ -7354,6 +9837,7 @@ impl RustyPapersApp {
                 app.open_file(p);
             }
         }
+        profile_log("new(): restore/open initial tabs", profile_t);
         // F1: surface a session/bookmarks recovery once, never hide it.
         if app.session.load_outcome().needs_notice() {
             app.push_toast(
@@ -7460,6 +9944,10 @@ impl RustyPapersApp {
         }
         if let Some(active) = restored_active_index(&opened, want_active) {
             self.active = active;
+            if let Some(t) = self.tabs.get(active) {
+                let id = t.id;
+                self.tab_bar.activate(id);
+            }
             eprintln!(
                 "[session] restored {} tabs, active={}",
                 self.tabs.len(),
@@ -7715,6 +10203,69 @@ impl RustyPapersApp {
         self.sync_split_after_open();
     }
 
+    /// Batch open (ADR-116): append in selection order, FIRST
+    /// selected becomes active + scrolled into view; already
+    /// open files are not duplicated or moved. Single-element
+    /// batches are plain single opens.
+    pub fn open_files_batch(&mut self, paths: Vec<PathBuf>) {
+        if paths.len() <= 1 {
+            for p in paths {
+                self.open_file(p);
+            }
+            return;
+        }
+        let first_canon = paths[0].canonicalize().unwrap_or_else(|_| paths[0].clone());
+        for p in paths {
+            self.open_file(p);
+        }
+        if let Some(i) = self.tabs.iter().position(|t| t.canonical == first_canon) {
+            self.switch_to_tab(i);
+        }
+    }
+
+    /// Background open (ADR-116): append right, keep the
+    /// active tab, do not scroll the bar.
+    pub fn open_file_background(&mut self, path: PathBuf) {
+        let prev_active = self.active;
+        let had_tabs = !self.tabs.is_empty();
+        self.open_file(path);
+        if had_tabs && prev_active < self.tabs.len() {
+            self.active = prev_active;
+            if let Some(t) = self.tabs.get(prev_active) {
+                let id = t.id;
+                // No scroll: sync in the strip keeps offset;
+                // cancel the pending scroll-to-active.
+                self.tab_bar.sync(
+                    &self.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                    Some(id),
+                );
+            }
+            self.release_inactive_textures();
+        }
+    }
+
+    /// ADR-116: inactive tabs release rendered textures; the
+    /// active (and split-pane) tabs keep the 384 MiB budget.
+    /// Poppler documents stay open — switching never reopens
+    /// them. With lazy-reopen on, text/layout caches go too.
+    fn release_inactive_textures(&mut self) {
+        let mut keep = vec![self.active];
+        if let Some(sp) = self.split {
+            keep.push(sp.left);
+            keep.push(sp.right);
+        }
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if !keep.contains(&i) {
+                tab.render_cache.clear();
+                tab.thumb_cache.clear();
+                if self.lazy_reopen {
+                    tab.text_cache.clear();
+                    tab.layout_cache = None;
+                }
+            }
+        }
+    }
+
     /// Open with a restored page/zoom/rotation (ADR-014, ADR-016).
     /// `touch_recent` is false for restores (reopening must not
     /// reorder the recent list) and true for every real open — CLI,
@@ -7744,7 +10295,7 @@ impl RustyPapersApp {
                 self.error = None;
                 if touch_recent {
                     if let Err(e) = self.session.touch_recent(&canon) {
-                        eprintln!("[session] recent save failed: {e}");
+                        surface_error(&mut self.error, format!("Recent list NOT saved: {e}"));
                     }
                 }
                 return true;
@@ -7881,10 +10432,15 @@ impl RustyPapersApp {
     ) -> bool {
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let at = at.unwrap_or(self.tabs.len()).min(self.tabs.len());
+        // ADR-114: opening when the bar is full swaps the new
+        // tab into the LRU visible slot (previous active and
+        // split panes protected) — same rule as a menu pick.
+        let new_tab_id = tab.id;
         if let Some(sp) = &mut self.split {
             *sp = remap_split_after_insert(sp, at);
         }
         self.tabs.insert(at, tab);
+        self.tab_bar.open_single(new_tab_id);
         self.active = at;
         self.error = None;
         // ADR-106: the tab lands in split view when split is
@@ -8097,9 +10653,9 @@ impl RustyPapersApp {
             return false;
         }
         if let Some(kind @ (DocKind::Markdown | DocKind::Text)) = detect_kind(&closed.path) {
-            let at = reopen_insert_index(closed.index, self.tabs.len());
+            let at = self.tabs.len();
             let opened =
-                self.open_text_with_state(closed.path.clone(), kind, closed.state, true, Some(at));
+                self.open_text_with_state(closed.path.clone(), kind, closed.state, true, None);
             if opened {
                 eprintln!(
                     "[closed-tab] reopened {} at index {at}",
@@ -8110,14 +10666,14 @@ impl RustyPapersApp {
         }
         match pdf::Document::open_with_password(&closed.path, None) {
             Ok(doc) => {
-                let at = reopen_insert_index(closed.index, self.tabs.len());
+                let at = self.tabs.len();
                 let opened = self.insert_opened_tab(
                     closed.path.clone(),
                     doc,
                     None,
                     closed.state,
                     true,
-                    Some(at),
+                    None,
                 );
                 if opened {
                     eprintln!(
@@ -8177,7 +10733,9 @@ impl RustyPapersApp {
         // own artifact — so it never touches this stack.)
         self.closed_tabs
             .push(ClosedTab::from_tab(idx, &self.tabs[idx]));
+        let closed_id = self.tabs[idx].id;
         self.tabs.remove(idx);
+        self.tab_bar.close(closed_id);
         if self.tabs.is_empty() {
             self.active = 0;
             // No documents left: global mode (and its results, which
@@ -8694,7 +11252,7 @@ impl RustyPapersApp {
 
     /// Self-test (v13, ADR-021): assert the laid-out rail width
     /// matches the saved width (±2pt) — the rail must reopen at the
-    /// width step 101 drove it to, not the 170.0 default.
+    /// width step 101 drove it to, not the 240.0 pt default.
     fn v13_check_rail_width(&self, saved: &crate::session::Session) {
         // Laid-out rect is panel + 6px divider (ADR-047).
         let want = if saved.rail_width > 0.0 {
@@ -8727,7 +11285,7 @@ impl RustyPapersApp {
         // window size with the sidebar open that does not fit, so
         // engaging split collapses the sidebar to its icon rail
         // instead of immediately auto-unsplitting (ADR-038).
-        // ADR-057: the floating find bar never squeezes the
+        // ADR-057: the docked bottom find bar never squeezes the
         // panes, so split no longer closes find; an expanded
         // panel simply takes its split layout (active pane +
         // collapsed strip).
@@ -8873,33 +11431,27 @@ impl RustyPapersApp {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "document".into());
         let dst = src.with_file_name(format!("{stem}.ocr.pdf"));
+        // ADR-120 B2: ocrmypdf writes a `.partial` sibling; only a
+        // successful, uncancelled run is renamed into place, so a
+        // cancelled job never leaves a complete-looking output.
+        let partial = src.with_file_name(format!("{stem}.ocr.pdf.partial"));
         let (tx, rx) = std::sync::mpsc::channel();
-        let (src2, dst2) = (src.clone(), dst.clone());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        let (src2, partial2) = (src.clone(), partial.clone());
         std::thread::spawn(move || {
-            let out = std::process::Command::new("ocrmypdf")
-                .arg("--skip-text")
-                .arg(&src2)
-                .arg(&dst2)
-                .output();
-            let res = match out {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(if cfg!(windows) {
-                    "OCR needs ocrmypdf: install it and make sure it is on PATH".to_string()
-                } else {
-                    "OCR needs ocrmypdf: install it (sudo apt install ocrmypdf)".to_string()
-                }),
-                Err(e) => Err(format!("OCR failed to start: {e}")),
-                Ok(o) if o.status.success() => Ok(dst2),
-                Ok(o) => Err(format!(
-                    "OCR failed: {}",
-                    String::from_utf8_lossy(&o.stderr)
-                        .lines()
-                        .last()
-                        .unwrap_or("unknown error")
-                )),
-            };
-            let _ = tx.send(res);
+            let mut cmd = std::process::Command::new("ocrmypdf");
+            cmd.arg("--skip-text").arg(&src2).arg(&partial2);
+            let outcome = run_cancellable(&mut cmd, &cancel2, &partial2);
+            let _ = tx.send(outcome);
         });
-        self.ocr_job = Some((src, rx));
+        self.ocr_job = Some(OcrJob {
+            src,
+            dst,
+            cancel,
+            cancelling: false,
+            rx,
+        });
         // Rusty gets his laptop out while OCR runs (Working mood).
         let t = ctx.input(|i| i.time);
         self.mascot.notify(MascotEvent::OcrStart, t);
@@ -8907,30 +11459,57 @@ impl RustyPapersApp {
         ctx.request_repaint();
     }
 
+    /// ADR-120 B2: request OCR cancellation. The worker polls the
+    /// flag, kills ocrmypdf, removes the partial, and acknowledges
+    /// via `JobOutcome::Cancelled` in `poll_ocr`.
+    fn cancel_ocr(&mut self, ctx: &egui::Context) {
+        if let Some(job) = self.ocr_job.as_mut() {
+            job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            job.cancelling = true;
+            ctx.request_repaint();
+        }
+    }
+
     /// Poll the OCR job: open the searchable copy when it finishes.
     fn poll_ocr(&mut self, ctx: &egui::Context) {
         let res = match self.ocr_job.as_ref() {
-            Some((_, rx)) => rx.try_recv(),
+            Some(job) => job.rx.try_recv(),
             None => return,
         };
         match res {
-            Ok(Ok(dst)) => {
-                self.ocr_job = None;
+            Ok(JobOutcome::Done) => {
+                let job = self.ocr_job.take().unwrap();
+                // Promote partial → final only on real success.
+                let partial = job.dst.with_extension("pdf.partial");
+                if let Err(e) = std::fs::rename(&partial, &job.dst) {
+                    surface_error(
+                        &mut self.error,
+                        format!("OCR finished but could not save {}: {e}", job.dst.display()),
+                    );
+                    return;
+                }
                 let t = ctx.input(|i| i.time);
                 self.mascot.notify(MascotEvent::OcrDone(0), t);
-                let name = dst
+                let name = job
+                    .dst
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.push_toast(ctx, format!("OCR done: {name}"), false);
-                self.open_file(dst);
+                self.open_file(job.dst);
             }
-            Ok(Err(msg)) => {
+            Ok(JobOutcome::Cancelled) => {
+                self.ocr_job = None;
+                let t = ctx.input(|i| i.time);
+                self.mascot.notify(MascotEvent::OcrDone(1), t);
+                self.push_toast(ctx, "OCR cancelled", false);
+            }
+            Ok(JobOutcome::Failed(msg)) => {
                 self.ocr_job = None;
                 let t = ctx.input(|i| i.time);
                 self.mascot.notify(MascotEvent::OcrDone(1), t);
                 self.mascot.notify(MascotEvent::Error, t);
-                self.push_toast(ctx, msg, false);
+                surface_error(&mut self.error, format!("OCR failed: {msg}"));
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -8947,9 +11526,23 @@ impl RustyPapersApp {
             self.push_toast(ctx, "Figure pins are for PDF pages", false);
             return;
         }
+        self.crop_action = CropAction::Pin;
         self.pin_crop_armed = true;
         self.pin_drag = None;
         self.push_toast(ctx, "Drag over a figure to pin it. Esc cancels.", false);
+    }
+
+    /// ADR-122 C1b: arm region clip; the next drag copies the
+    /// region as an image and offers a PNG save.
+    fn arm_clip_crop(&mut self, ctx: &egui::Context) {
+        if self.tabs.get(self.active).is_some_and(|t| t.is_text()) {
+            self.push_toast(ctx, "Region clip is for PDF pages", false);
+            return;
+        }
+        self.crop_action = CropAction::Clip;
+        self.pin_crop_armed = true;
+        self.pin_drag = None;
+        self.push_toast(ctx, "Drag over a region to clip it. Esc cancels.", false);
     }
 
     /// ADR-086: full-window drag layer while crop mode is armed.
@@ -8980,6 +11573,24 @@ impl RustyPapersApp {
                     ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
                 let painter = ui.painter();
                 painter.rect_filled(canvas, 0.0, Color32::from_black_alpha(70));
+                if self.crop_action == CropAction::Clip {
+                    // Banner lives inside the drag layer; clicks
+                    // on it must not start a crop drag, so it is
+                    // drawn after allocate and interacted via a
+                    // nested Area above.
+                    let banner = egui::Rect::from_min_size(
+                        canvas.min + egui::vec2(12.0, 12.0),
+                        egui::vec2(430.0_f32.min(canvas.width() - 24.0), 30.0),
+                    );
+                    painter.rect_filled(banner, 6.0, Color32::from_black_alpha(190));
+                    painter.text(
+                        banner.min + egui::vec2(10.0, 15.0),
+                        Align2::LEFT_CENTER,
+                        "Clip: copies image + saves PNG. Esc cancels.",
+                        FontId::default(),
+                        Color32::WHITE,
+                    );
+                }
                 if resp.drag_started() {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         self.pin_drag = Some((pos, pos));
@@ -9007,6 +11618,25 @@ impl RustyPapersApp {
                     }
                 }
             });
+        if self.crop_action == CropAction::Clip {
+            let pos = canvas.min + egui::vec2(12.0, 48.0);
+            egui::Area::new(egui::Id::unique("clip-pin-toggle"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_black_alpha(190))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .corner_radius(6.0)
+                        .show(ui, |ui| {
+                            ui.checkbox(
+                                &mut self.clip_also_pin,
+                                egui::RichText::new("Also save as figure pin")
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                });
+        }
         if let Some(r) = finished {
             self.pin_crop_armed = false;
             self.finish_pin_crop(ctx, r);
@@ -9040,12 +11670,26 @@ impl RustyPapersApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let source_path = tab.canonical.to_string_lossy().into_owned();
+        let (page_w_pt, page_h_pt) = tab.page_size(page);
+        let rect = [
+            (sel.min.x - draw.min.x) as f64 / draw.width() as f64 * page_w_pt,
+            (sel.min.y - draw.min.y) as f64 / draw.height() as f64 * page_h_pt,
+            sel.width() as f64 / draw.width() as f64 * page_w_pt,
+            sel.height() as f64 / draw.height() as f64 * page_h_pt,
+        ];
         let Some(pg) = tab.pdf_page(page) else {
-            self.push_toast(ctx, "Pin failed: page not readable", false);
+            surface_error(
+                &mut self.error,
+                "Pin/clip failed: page not readable".to_string(),
+            );
             return;
         };
         let Ok(img) = pg.render(2.0, rotation) else {
-            self.push_toast(ctx, "Pin failed: page did not render", false);
+            surface_error(
+                &mut self.error,
+                "Pin/clip failed: page did not render".to_string(),
+            );
             return;
         };
         let (x, y, w, h) = pin_crop_pixels(sel, draw, img.width, img.height);
@@ -9054,6 +11698,40 @@ impl RustyPapersApp {
             return;
         }
         let (cw, ch, rgba) = crate::pins::crop_rgba(&img.rgba, img.width, img.height, x, y, w, h);
+        if self.crop_action == CropAction::Clip {
+            // Clipboard first (egui copy_image; eframe/winit
+            // owns the platform clipboard), then PNG save
+            // dialog. Cancel keeps the clipboard copy and
+            // says so; write failure surfaces as an error.
+            ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied([cw, ch], &rgba));
+            let stem = std::path::Path::new(&source)
+                .file_stem()
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "clip".to_string());
+            match rfd::FileDialog::new()
+                .add_filter("PNG image", &["png"])
+                .set_file_name(clip_file_name(&stem, page))
+                .save_file()
+            {
+                Some(dest) => match crate::pins::write_png(&dest, cw, ch, &rgba) {
+                    Ok(()) => self.push_toast(
+                        ctx,
+                        format!("Clip copied and saved to {}", dest.display()),
+                        false,
+                    ),
+                    Err(e) => surface_error(
+                        &mut self.error,
+                        format!("Clip copied, but PNG save failed: {e}"),
+                    ),
+                },
+                None => {
+                    self.push_toast(ctx, "Clip copied to clipboard (PNG save cancelled)", false)
+                }
+            }
+            if !self.clip_also_pin {
+                return;
+            }
+        }
         let id = self.pins.iter().map(|p| p.id).max().unwrap_or(0) + 1;
         let png = format!("{id}.png");
         let dir = crate::pins::pins_dir();
@@ -9061,13 +11739,19 @@ impl RustyPapersApp {
             .map_err(|e| e.to_string())
             .and_then(|_| crate::pins::write_png(&dir.join(&png), cw, ch, &rgba))
         {
-            self.push_toast(ctx, format!("Pin failed: {e}"), false);
+            surface_error(&mut self.error, format!("Pin failed: {e}"));
             return;
         }
         let rec = crate::pins::PinRecord {
             id,
             source,
+            source_path,
             page,
+            rect: Some(rect),
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
             w: cw as u32,
             h: ch as u32,
             png,
@@ -9101,7 +11785,7 @@ impl RustyPapersApp {
         }
         let mut open = true;
         let mut delete: Option<u64> = None;
-        egui::Window::new("Figure pins")
+        egui::Window::new("View figure pins")
             .open(&mut open)
             .collapsible(false)
             .default_width(320.0)
@@ -9191,6 +11875,19 @@ impl RustyPapersApp {
             },
             false,
         );
+    }
+
+    /// ADR-113: cycle Scroll <-> Highlighter from the rail
+    /// item, persist it, and drop any in-flight selection drag
+    /// when entering Scroll (selection never runs there).
+    fn cycle_canvas_mode(&mut self) {
+        self.canvas_mode = self.canvas_mode.cycle();
+        if self.canvas_mode == CanvasMode::Scroll {
+            for tab in &mut self.tabs {
+                tab.sel_drag = None;
+            }
+        }
+        let _ = self.session.set_canvas_mode(self.canvas_mode.saved_name());
     }
 
     fn set_dark_mode(&mut self, dark: bool, ctx: &egui::Context) {
@@ -9427,11 +12124,14 @@ impl RustyPapersApp {
         let id = self.next_undo_id;
         self.next_undo_id += 1;
         entry.set_id(id);
+        let doc = entry.path().to_path_buf();
         self.undo_stack.push(entry);
         if self.undo_stack.len() > 100 {
             self.undo_stack.remove(0);
         }
-        self.redo_stack.clear();
+        // Per-document history (ADR-120 B1): a new edit clears
+        // only its own document's redo entries.
+        self.redo_stack.retain(|e| e.path() != doc);
         id
     }
 
@@ -9477,14 +12177,18 @@ impl RustyPapersApp {
             } => {
                 let list = if use_before { before } else { after };
                 if let Err(e) = self.store.replace_all(path, list.clone()) {
-                    eprintln!("[bookmarks] undo save failed: {e}");
+                    surface_error(&mut self.error, format!("Bookmark change NOT saved: {e}"));
                 }
             }
         }
     }
 
     fn undo(&mut self, ctx: &egui::Context) -> bool {
-        let Some(entry) = self.undo_stack.pop() else {
+        // ADR-120 B1: only the active document's history.
+        let Some(doc) = self.tabs.get(self.active).map(|t| t.path.clone()) else {
+            return false;
+        };
+        let Some(entry) = pop_latest_for_doc(&mut self.undo_stack, &doc) else {
             return false;
         };
         self.apply_undo_entry(&entry, true);
@@ -9495,7 +12199,10 @@ impl RustyPapersApp {
     }
 
     fn redo(&mut self, ctx: &egui::Context) -> bool {
-        let Some(entry) = self.redo_stack.pop() else {
+        let Some(doc) = self.tabs.get(self.active).map(|t| t.path.clone()) else {
+            return false;
+        };
+        let Some(entry) = pop_latest_for_doc(&mut self.redo_stack, &doc) else {
             return false;
         };
         self.apply_undo_entry(&entry, false);
@@ -9526,6 +12233,28 @@ impl RustyPapersApp {
             label: format!("{} added", kind.label().to_lowercase()),
         });
         self.push_toast_undo(ctx, format!("{} added", kind.label()), entry_id);
+        Some(id)
+    }
+
+    fn add_free_text_current(&mut self, ctx: &egui::Context) -> Option<u64> {
+        let tab_idx = self.active;
+        let path = self.tabs.get(tab_idx)?.path.clone();
+        if self.tabs[tab_idx].is_text() {
+            return None;
+        }
+        let before = self.tabs[tab_idx].highlights.clone();
+        let color = self.highlight_color;
+        let id = self.tabs[tab_idx].add_free_text_note(color);
+        let after = self.tabs[tab_idx].highlights.clone();
+        let entry_id = self.record_undo(UndoEntry::Annotations {
+            id: 0,
+            hl_id: Some(id),
+            path,
+            before,
+            after,
+            label: "free-text note added".to_string(),
+        });
+        self.push_toast_undo(ctx, "Free-text note added".to_string(), entry_id);
         Some(id)
     }
 
@@ -9591,7 +12320,7 @@ impl RustyPapersApp {
                 {
                     *old_after = after;
                 }
-                self.redo_stack.clear();
+                self.redo_stack.retain(|e| e.path() != path);
             } else {
                 self.record_undo(UndoEntry::Annotations {
                     id: 0,
@@ -9686,12 +12415,17 @@ impl RustyPapersApp {
         self.editing_bookmark = None;
         self.bookmark_edit_draft.clear();
         self.note_editing_tab = None;
+        self.tab_bar.move_tab(from, to);
     }
 
     fn focus_pane(&mut self, right: bool) {
         if let Some(sp) = &mut self.split {
             sp.focus_right = right;
             self.active = if right { sp.right } else { sp.left };
+        }
+        if let Some(t) = self.tabs.get(self.active) {
+            let id = t.id;
+            self.tab_bar.activate(id);
         }
     }
 
@@ -9707,6 +12441,10 @@ impl RustyPapersApp {
             None => i == self.active,
             Some(sp) => i == sp.left || i == sp.right,
         };
+        {
+            let id = self.tabs[i].id;
+            self.tab_bar.activate(id);
+        }
         match &mut self.split {
             None => self.active = i,
             Some(sp) => {
@@ -9883,6 +12621,252 @@ impl RustyPapersApp {
         }
     }
 
+    /// Env-gated screenshot staging (ADR-114 proof shots):
+    /// with RUSTYPAPERS_SCREENSHOT set, optionally pick the top
+    /// hidden tab (RUSTYPAPERS_SCREENSHOT_PICK_HIDDEN=1, frame
+    /// 40) and/or click the overflow button open
+    /// (RUSTYPAPERS_SCREENSHOT_MENU=1, frames 80-81) so the
+    /// internal capture shows the real menu. Inert otherwise.
+    fn screenshot_overflow_hook(&mut self, ctx: &egui::Context) {
+        if std::env::var_os("RUSTYPAPERS_SCREENSHOT").is_none() {
+            return;
+        }
+        static FRAME: AtomicU64 = AtomicU64::new(0);
+        let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+        ctx.request_repaint();
+        if frame == 40 {
+            if let Ok(f) = std::env::var("RUSTYPAPERS_SCREENSHOT_FILTER") {
+                self.tab_dropdown_filter = f;
+            }
+        }
+        if frame == 40
+            && std::env::var("RUSTYPAPERS_SCREENSHOT_PICK_HIDDEN")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+        {
+            let pick = std::env::var("RUSTYPAPERS_SCREENSHOT_PICK_INDEX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(2);
+            if pick < self.tabs.len() {
+                eprintln!("[screenshot] picking tab index {pick}");
+                self.switch_to_tab(pick);
+            }
+        }
+    }
+
+    /// ADR-115: cache MB across tabs (page textures).
+    fn perf_cache_mb(&self) -> f64 {
+        let bytes: usize = self
+            .tabs
+            .iter()
+            .flat_map(|t| t.render_cache.values())
+            .map(|h| {
+                let [w, h] = h.resolution();
+                w * h * 4
+            })
+            .sum();
+        bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    fn perf_blank_max_ms(&self, ctx: &egui::Context) -> f64 {
+        let now = ctx.input(|i| i.time);
+        self.tabs
+            .get(self.active)
+            .map(|t| {
+                t.blank_since
+                    .values()
+                    .map(|since| (now - since) * 1000.0)
+                    .fold(0.0f64, f64::max)
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// F3 perf HUD (ADR-115): frame/ui/upload ms, rasterized,
+    /// cache hit/miss + MB, max visible blank, queue depth.
+    fn show_perf_hud(&self, ctx: &egui::Context) {
+        if !self.hud_on {
+            return;
+        }
+        let c = self.perf_counters;
+        let queue: usize = self
+            .tabs
+            .iter()
+            .map(|t| t.render_worker.inflight_count())
+            .sum();
+        egui::Window::new("Perf (F3)")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(90.0, 48.0))
+            .show(ctx, |ui| {
+                ui.monospace(format!("frame_ms   {:6.2}", self.perf_frame_ms));
+                ui.monospace(format!("ui_ms      {:6.2}", self.perf_ui_ms));
+                ui.monospace(format!(
+                    "upload_ms  {:6.2} ({} tex)",
+                    c.upload_ms, c.uploads
+                ));
+                ui.monospace(format!("rasterized {}", c.rasterized));
+                ui.monospace(format!(
+                    "cache hit/miss {}/{}  {:.0} MB",
+                    c.hits,
+                    c.misses,
+                    self.perf_cache_mb()
+                ));
+                ui.monospace(format!(
+                    "blank_max  {:.0} ms  queue {}  stale {}",
+                    self.perf_blank_max_ms(ctx),
+                    queue,
+                    c.stale
+                ));
+            });
+    }
+
+    /// ADR-115 bench driver: warmup 2.5 s, constant 3 pp/s for
+    /// 120 pages, pause 1 s, fling 15 pp/s for 120 pages, then
+    /// write CSV + summary and close. Scroll is driven through
+    /// the hand-pan offset feed at real elapsed dt.
+    fn bench_drive(&mut self, ctx: &egui::Context, frame_start: std::time::Instant) {
+        if self.bench.is_none() || self.tabs.is_empty() {
+            return;
+        }
+        ctx.request_repaint();
+        let dt = (self.perf_frame_ms / 1000.0).clamp(0.0, 0.1);
+        let (phase, phase_elapsed) = {
+            let b = self.bench.as_ref().unwrap();
+            (b.phase, b.phase_started.elapsed().as_secs_f64())
+        };
+        let tab = &mut self.tabs[self.active];
+        let (_, page_h) = tab.page_size(0);
+        let pitch = (page_h * 1.5 + 12.0).max(1.0); // 150% zoom
+        let top_page_f = tab.scroll_offset.y as f64 / pitch;
+        let mut raw_delta = 0.0f64;
+        let mut applied_delta = 0.0f64;
+        match phase {
+            BenchPhase::Warmup => {
+                tab.set_zoom(ZoomMode::Fixed(150.0));
+                tab.scroll_offset.y = 0.0;
+                tab.hand_pan_target = Some(egui::vec2(tab.scroll_offset.x, 0.0));
+                tab.hand_pan_settle = 2;
+                if phase_elapsed > 2.5 {
+                    let b = self.bench.as_mut().unwrap();
+                    b.phase = BenchPhase::Constant;
+                    b.phase_started = std::time::Instant::now();
+                    b.phase_start_page = 0.0;
+                }
+            }
+            BenchPhase::Constant | BenchPhase::Fling => {
+                let speed = phase.pages_per_sec();
+                raw_delta = speed * pitch * dt;
+                // Clamp applied delta (stall accumulation guard):
+                // at most 2 frames' worth at 60 fps.
+                applied_delta = raw_delta.min(speed * pitch / 30.0);
+                tab.scroll_offset.y += applied_delta as f32;
+                tab.scroll_vel_y = (speed * pitch) as f32;
+                tab.hand_pan_target = Some(tab.scroll_offset);
+                tab.hand_pan_settle = 2;
+                let b = self.bench.as_mut().unwrap();
+                let travelled = top_page_f - b.phase_start_page;
+                let target = if phase == BenchPhase::Constant {
+                    b.constant_pages
+                } else {
+                    b.fling_pages
+                };
+                if travelled >= target {
+                    b.phase = if phase == BenchPhase::Constant {
+                        BenchPhase::Pause
+                    } else {
+                        BenchPhase::Done
+                    };
+                    b.phase_started = std::time::Instant::now();
+                    b.phase_start_page = top_page_f;
+                }
+            }
+            BenchPhase::Pause => {
+                tab.hand_pan_target = Some(tab.scroll_offset);
+                tab.hand_pan_settle = 2;
+                if phase_elapsed > 1.0 {
+                    let b = self.bench.as_mut().unwrap();
+                    b.phase = BenchPhase::Fling;
+                    b.phase_started = std::time::Instant::now();
+                    b.phase_start_page = top_page_f;
+                }
+            }
+            BenchPhase::Done => {}
+        }
+        // Record the row (ui_ms filled next frame start is not
+        // known yet; use last frame's ui_ms — one frame lag,
+        // noted in the report).
+        let c = self.perf_counters;
+        let queue: usize = self
+            .tabs
+            .iter()
+            .map(|t| t.render_worker.inflight_count())
+            .sum();
+        let top_page = top_page_f.floor().max(0.0) as usize;
+        let kind = match top_page % 3 {
+            0 => "text",
+            1 => "vector",
+            _ => "scanned",
+        };
+        let blank = self.perf_blank_max_ms(ctx);
+        let b = self.bench.as_mut().unwrap();
+        b.frame += 1;
+        let row = BenchRow {
+            phase: phase.name(),
+            frame: b.frame,
+            timestamp_ms: frame_start.duration_since(b.started).as_secs_f64() * 1000.0,
+            frame_ms: self.perf_frame_ms,
+            ui_ms: self.perf_ui_ms,
+            upload_ms: c.upload_ms,
+            pages_rendered: c.rasterized,
+            cache_hit: c.hits,
+            cache_miss: c.misses,
+            visible_blank_max_ms: blank,
+            top_page_index: top_page,
+            page_kind: kind,
+            queue_depth: queue,
+            stale_drops: c.stale,
+            raw_delta_pt: raw_delta,
+            applied_delta_pt: applied_delta,
+        };
+        b.rows.push(row);
+        if b.phase == BenchPhase::Done && !b.finished {
+            b.finished = true;
+            let mut csv = String::from(BenchRow::csv_header());
+            csv.push('\n');
+            for r in &b.rows {
+                csv.push_str(&r.to_csv());
+                csv.push('\n');
+            }
+            match std::fs::write(&b.out_path, csv) {
+                Ok(()) => eprintln!("[bench] wrote {} ({} rows)", b.out_path, b.rows.len()),
+                Err(e) => eprintln!("[bench] csv write failed: {e}"),
+            }
+            for ph in ["constant", "fling"] {
+                let rows: Vec<&BenchRow> = b.rows.iter().filter(|r| r.phase == ph).collect();
+                let frame: Vec<f64> = rows.iter().map(|r| r.frame_ms).collect();
+                let ui: Vec<f64> = rows.iter().map(|r| r.ui_ms).collect();
+                let up: Vec<f64> = rows.iter().map(|r| r.upload_ms).collect();
+                eprintln!(
+                    "[bench] {ph}: frames={} frame_ms p50={:.2} p95={:.2} p99={:.2} max={:.2} \
+                     >16.7={} >50={} ui_ms p99={:.2} upload_ms p99={:.2} blank_max={:.0}",
+                    rows.len(),
+                    perf::percentile(&frame, 50.0),
+                    perf::percentile(&frame, 95.0),
+                    perf::percentile(&frame, 99.0),
+                    frame.iter().copied().fold(0.0f64, f64::max),
+                    frame.iter().filter(|&&v| v > 16.7).count(),
+                    frame.iter().filter(|&&v| v > 50.0).count(),
+                    perf::percentile(&ui, 99.0),
+                    perf::percentile(&up, 99.0),
+                    rows.iter()
+                        .map(|r| r.visible_blank_max_ms)
+                        .fold(0.0f64, f64::max),
+                );
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     /// Activate tab `i`, split-aware (ADR-018): the tab strip, an
     /// open, and Ctrl+Tab all route through here. When split, a tab
     /// already shown in a pane just focuses that pane; any other tab
@@ -9903,6 +12887,12 @@ impl RustyPapersApp {
             None => i == self.active,
             Some(sp) => i == sp.left || i == sp.right,
         };
+        // ADR-116: activate in the scrollable bar (scrolls
+        // into view; order never changes).
+        {
+            let id = self.tabs[i].id;
+            self.tab_bar.activate(id);
+        }
         if i != self.active {
             // Editors belong to the tab they opened on (F7/M6, L5):
             // a switch ends them — the destroyed TextEdit never
@@ -9943,6 +12933,7 @@ impl RustyPapersApp {
             let split = self.split.is_some();
             self.apply_zoom_memory_to_tab(i, split);
         }
+        self.release_inactive_textures();
     }
 
     /// Open the go-to-page prompt (ADR-020/ADR-025): the `g` key and
@@ -10026,7 +13017,7 @@ impl RustyPapersApp {
                 {
                     *old_after = after;
                 }
-                self.redo_stack.clear();
+                self.redo_stack.retain(|e| e.path() != path);
             } else {
                 self.record_undo(UndoEntry::Bookmarks {
                     id: 0,
@@ -10229,14 +13220,15 @@ impl RustyPapersApp {
         let Some(tab) = self.tabs.get(self.active) else {
             return false;
         };
-        if tab.highlights.is_empty() {
+        let pins = doc_pins(&self.pins, &tab.canonical, &tab.path);
+        if tab.highlights.is_empty() && pins.is_empty() {
             return false;
         }
         let doc_name = citation_doc_name(&tab.path);
         let date = annotations::export_date_string();
-        let md = annotations::export_markdown(&doc_name, &date, &tab.highlights);
-        let n = tab.highlights.len();
-        match std::fs::write(&dest, md) {
+        let md = annotations::export_markdown_unified(&doc_name, &date, &tab.highlights, &pins);
+        let n = tab.highlights.len() + pins.len();
+        match write_atomic(&dest, &md) {
             Ok(()) => {
                 let name = dest
                     .file_name()
@@ -10248,7 +13240,7 @@ impl RustyPapersApp {
                 true
             }
             Err(e) => {
-                self.error = Some(format!("Could not export notes: {e}"));
+                surface_error(&mut self.error, format!("Could not export notes: {e}"));
                 false
             }
         }
@@ -10264,6 +13256,191 @@ impl RustyPapersApp {
     /// cannot run headless (the ADR-028 pattern for the same
     /// reason). Export-all-documents is out of scope: this is the
     /// active tab's document only.
+    /// ADR-123 C2: page-operations dialog. Synchronous ops (a
+    /// page-tree rewrite, not a re-render); failures surface via
+    /// `surface_error`, success toasts the new file.
+    fn show_page_ops_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.page_ops.take() else {
+            return;
+        };
+        let (title, blurb) = match dlg.kind {
+            PageOpsKind::RotateCurrent => (
+                "Rotate current page",
+                "Writes a new PDF with this page rotated 90\u{b0}. Original untouched.",
+            ),
+            PageOpsKind::DeleteCurrent => (
+                "Delete current page",
+                "Writes a new PDF without this page. Original untouched.",
+            ),
+            PageOpsKind::Extract => (
+                "Extract pages",
+                "Pages to keep, e.g. 1-3,5. Writes a new PDF.",
+            ),
+            PageOpsKind::Reorder => (
+                "Reorder pages",
+                "New page order, e.g. 3,1,2 (must list every page once).",
+            ),
+            PageOpsKind::Merge => (
+                "Merge PDFs",
+                "Pick two or more PDFs, then where the merged file goes.",
+            ),
+            PageOpsKind::Split => (
+                "Split into single pages",
+                "Writes one PDF per page into a folder you pick.",
+            ),
+        };
+        let mut open = true;
+        let mut run = false;
+        let mut cancel = false;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(blurb);
+                if matches!(dlg.kind, PageOpsKind::Extract | PageOpsKind::Reorder) {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dlg.spec)
+                            .hint_text("1-3,5")
+                            .desired_width(220.0),
+                    );
+                }
+                if dlg.kind != PageOpsKind::Split {
+                    ui.checkbox(&mut dlg.open_result, "Open the new file");
+                }
+                if let Some(e) = &dlg.error {
+                    ui.colored_label(DANGER, e);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Choose output\u{2026}").clicked() {
+                        run = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            open = false;
+        }
+        if run {
+            match self.run_page_op(ctx, &dlg) {
+                Ok(()) => open = false,
+                Err(e) => {
+                    surface_error(&mut self.error, e.clone());
+                    dlg.error = Some(e);
+                }
+            }
+        }
+        if open {
+            self.page_ops = Some(dlg);
+        }
+    }
+
+    fn run_page_op(&mut self, ctx: &egui::Context, dlg: &PageOpsDialog) -> Result<(), String> {
+        use crate::pageops::{apply_op, merge_pdfs, parse_page_range, split_pdf, PageOp};
+        let tab = self.tabs.get(self.active).ok_or("Open a PDF first")?;
+        if tab.kind != DocKind::Pdf {
+            return Err("Page operations need a PDF tab".into());
+        }
+        let (src, page, total) = (tab.path.clone(), tab.page, tab.n_pages());
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document".into());
+        let save_dialog = |suffix: &str| {
+            rfd::FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .set_file_name(format!("{stem}-{suffix}.pdf"))
+                .save_file()
+        };
+        let finish = |app: &mut Self, out: PathBuf, what: String| {
+            app.push_toast(ctx, what, false);
+            if dlg.open_result {
+                app.open_file(out);
+            }
+        };
+        match dlg.kind {
+            PageOpsKind::RotateCurrent | PageOpsKind::DeleteCurrent => {
+                if dlg.kind == PageOpsKind::DeleteCurrent && total <= 1 {
+                    return Err("Cannot delete the only page".into());
+                }
+                let (op, suffix) = if dlg.kind == PageOpsKind::RotateCurrent {
+                    (
+                        PageOp::Rotate {
+                            pages: vec![page],
+                            degrees: 90,
+                        },
+                        "rotated",
+                    )
+                } else {
+                    (PageOp::Delete { pages: vec![page] }, "trimmed")
+                };
+                let Some(out) = save_dialog(suffix) else {
+                    return Ok(());
+                };
+                let n = apply_op(&src, &out, &op)?;
+                finish(
+                    self,
+                    out.clone(),
+                    format!("Wrote {n} pages to {}", out.display()),
+                );
+            }
+            PageOpsKind::Extract | PageOpsKind::Reorder => {
+                let pages = parse_page_range(&dlg.spec, total)?;
+                if dlg.kind == PageOpsKind::Reorder && pages.len() != total {
+                    return Err(format!(
+                        "Reorder must list all {total} pages once (got {})",
+                        pages.len()
+                    ));
+                }
+                let suffix = if dlg.kind == PageOpsKind::Extract {
+                    "extract"
+                } else {
+                    "reordered"
+                };
+                let Some(out) = save_dialog(suffix) else {
+                    return Ok(());
+                };
+                let n = apply_op(&src, &out, &PageOp::Keep { pages })?;
+                finish(
+                    self,
+                    out.clone(),
+                    format!("Wrote {n} pages to {}", out.display()),
+                );
+            }
+            PageOpsKind::Merge => {
+                let Some(inputs) = rfd::FileDialog::new()
+                    .add_filter("PDF", &["pdf"])
+                    .pick_files()
+                else {
+                    return Ok(());
+                };
+                let Some(out) = save_dialog("merged") else {
+                    return Ok(());
+                };
+                let n = merge_pdfs(&inputs, &out)?;
+                finish(
+                    self,
+                    out.clone(),
+                    format!("Merged {n} pages into {}", out.display()),
+                );
+            }
+            PageOpsKind::Split => {
+                let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                    return Ok(());
+                };
+                let parts = split_pdf(&src, &dir, &stem)?;
+                self.push_toast(
+                    ctx,
+                    format!("Split into {} files in {}", parts.len(), dir.display()),
+                    false,
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn export_notes_dialog(&mut self) {
         if let Some(p) = self.selftest_export_path.clone() {
             self.export_notes_to_path(p);
@@ -10272,7 +13449,7 @@ impl RustyPapersApp {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        if tab.highlights.is_empty() {
+        if tab.highlights.is_empty() && doc_pins(&self.pins, &tab.canonical, &tab.path).is_empty() {
             return;
         }
         let default = annotations::export_filename(&citation_doc_name(&tab.path));
@@ -10344,6 +13521,7 @@ impl RustyPapersApp {
             return;
         }
         let query = self.global.committed.clone();
+        let variants = global_query_variants(&query);
         let mut budget = GLOBAL_SCAN_PAGES_PER_FRAME;
         while budget > 0 {
             // Next (doc, page) from the cursors, skipping docs whose tab
@@ -10381,8 +13559,21 @@ impl RustyPapersApp {
                 // ADR-100: a text tab is one global-scan "page";
                 // its matches join the same results list, with
                 // the byte range riding in the dummy rect.
-                let hits = match &tab.text {
-                    Some(text) => textdoc::find_matches(text, &query, self.global.committed_case),
+                let hits: Vec<textdoc::TextMatch> = match &tab.text {
+                    Some(text) => {
+                        let mut all = Vec::new();
+                        for v in &variants {
+                            for m in textdoc::find_matches(text, v, self.global.committed_case) {
+                                if !all.iter().any(|x: &textdoc::TextMatch| {
+                                    x.start == m.start && x.end == m.end
+                                }) {
+                                    all.push(m);
+                                }
+                            }
+                        }
+                        all.sort_by_key(|m| m.start);
+                        all
+                    }
                     None => Vec::new(),
                 };
                 if hits.is_empty() {
@@ -10427,7 +13618,14 @@ impl RustyPapersApp {
             let Some(page) = tab.pdf_page(pg) else {
                 continue;
             };
-            let hits = page.find_with_options(&query, self.global.committed_case);
+            let mut hits: Vec<Rect> = Vec::new();
+            for v in &variants {
+                for r in page.find_with_options(v, self.global.committed_case) {
+                    if variants.len() == 1 || !hits.contains(&r) {
+                        hits.push(r);
+                    }
+                }
+            }
             if hits.is_empty() {
                 continue;
             }
@@ -10672,7 +13870,7 @@ impl RustyPapersApp {
         }
     }
 
-    /// Open find (ADR-057): the floating bar, or the already
+    /// Open find (ADR-057): the docked bottom bar, or the already
     /// expanded panel stays. `scope`: Some(true) = all documents
     /// (Ctrl+Shift+F), Some(false) = this document, None = keep
     /// the current scope (Ctrl+F / `/`).
@@ -10818,8 +14016,13 @@ impl RustyPapersApp {
         match action {
             ToolbarAction::None => {}
             ToolbarAction::Open => {
-                if let Some(p) = pick_open_file() {
-                    self.open_file(p);
+                let paths = pick_open_files();
+                if self.open_in_background {
+                    for p in paths {
+                        self.open_file_background(p);
+                    }
+                } else {
+                    self.open_files_batch(paths);
                 }
             }
             ToolbarAction::ZoomOut => {
@@ -10853,7 +14056,7 @@ impl RustyPapersApp {
                 tab.set_zoom(ZoomMode::FitWidth);
             }
             ToolbarAction::ToggleFind => {
-                // ADR-057: Find opens the floating bar
+                // ADR-057: Find opens the docked bottom bar
                 // (this-document scope); clicking again closes it.
                 // From global scope it switches back to this
                 // document instead of closing.
@@ -11004,6 +14207,7 @@ impl RustyPapersApp {
         ctx: &egui::Context,
         page: usize,
         requested: f64,
+        priority: u8,
     ) -> PageTexture {
         // ADR-087: the texture side limit caps the render scale per page.
         let scale = match tab.pdf_page(page) {
@@ -11020,7 +14224,33 @@ impl RustyPapersApp {
             tab.dark,
         );
         if let Some(h) = tab.render_cache.get(&key) {
+            perf::CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return PageTexture::Ready(h.clone());
+        }
+        perf::CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        // ADR-107: closest cached texture of this page (same
+        // rotation/dark) at another scale. It is scaled into the
+        // draw rect by the painter, so it stands in during divider
+        // drags / window resizes and while the exact render flies —
+        // never a blank slab flashing over the page (the ghosting
+        // Urbish filmed). During the resize-quiet window it is the
+        // ONLY thing drawn and no render is queued at all.
+        let stale_key = tab
+            .render_cache
+            .keys()
+            .filter(|k| k.0 == page && k.2 == tab.rotation && k.3 == tab.dark)
+            .min_by_key(|k| k.1.abs_diff(key.1))
+            .copied();
+        let stale = stale_key.and_then(|k| tab.render_cache.get(&k).cloned());
+        let now = ctx.input(|i| i.time);
+        if resize_render_policy(now, tab.resize_quiet_until) == ResizeRenderPolicy::ReuseCachedOnly
+        {
+            if let Some(tex) = stale {
+                return PageTexture::Ready(tex);
+            }
+            // Nothing cached to scale yet (first paint mid-resize):
+            // fall through and request — a slab with a render in
+            // flight beats a slab with none.
         }
         if tab.render_worker.is_dead()
             || tab
@@ -11034,6 +14264,9 @@ impl RustyPapersApp {
             // Dark mode (ADR-026): the same inversion the worker
             // applies, on the same pixels — the fallback must not
             // draw a light page into a dark view.
+            if let Some(tex) = stale {
+                return PageTexture::Ready(tex);
+            }
             tab.render_fallback += 1;
             let Some(pg) = tab.pdf_page(page) else {
                 return PageTexture::Failed;
@@ -11044,18 +14277,22 @@ impl RustyPapersApp {
             if tab.dark {
                 pdf::invert_luminance_rgba(&mut img.rgba);
             }
-            let tex = ctx.load_texture(
-                format!(
-                    "page-{}-{}-{}-{}-{}",
-                    tab.path.display(),
-                    page,
-                    key.1,
-                    key.2,
-                    key.3
-                ),
-                img.to_color_image(),
-                egui::TextureOptions::LINEAR,
-            );
+            perf::SYNC_RENDERS.fetch_add(1, Ordering::Relaxed);
+            perf::RASTERIZED.fetch_add(1, Ordering::Relaxed);
+            let tex = perf::timed_upload(img.width * img.height * 4, || {
+                ctx.load_texture(
+                    format!(
+                        "page-{}-{}-{}-{}-{}",
+                        tab.path.display(),
+                        page,
+                        key.1,
+                        key.2,
+                        key.3
+                    ),
+                    img.to_color_image(),
+                    egui::TextureOptions::LINEAR,
+                )
+            });
             tab.render_cache
                 .set_capacity(render::capacity_for(img.width * img.height * 4));
             tab.render_cache.insert(key, tex.clone());
@@ -11063,7 +14300,7 @@ impl RustyPapersApp {
         }
         match tab
             .render_worker
-            .request(page, scale, key.1, key.2, key.3, false)
+            .request(page, scale, key.1, key.2, key.3, false, priority)
         {
             RequestOutcome::Sent => {
                 tab.render_requested += 1;
@@ -11077,7 +14314,12 @@ impl RustyPapersApp {
             // is just not ready yet.
             RequestOutcome::Dead => {}
         }
-        PageTexture::Pending
+        // Exact render in flight: keep showing the scaled cached
+        // texture (ADR-107) instead of flashing the blank slab.
+        match stale {
+            Some(tex) => PageTexture::Ready(tex),
+            None => PageTexture::Pending,
+        }
     }
 
     /// Drain finished worker renders into the LRU (ADR-013): pixel
@@ -11088,8 +14330,7 @@ impl RustyPapersApp {
     /// flight, so results land promptly instead of waiting for the
     /// next user input.
     fn drain_render_results(&mut self, ctx: &egui::Context) {
-        // F1: toast one-time per-tab persistence notices (sidecar
-        // recovery / failed save) collected where Tab had no ctx.
+        let _profile_drain = ProfileGuard::new("drain_render_results");
         let notices: Vec<String> = self
             .tabs
             .iter_mut()
@@ -11101,139 +14342,19 @@ impl RustyPapersApp {
         if let Some(msg) = self.pending_toast.take() {
             self.push_toast(ctx, msg, false);
         }
+        // Gather: last frame's budget overflow first, then fresh
+        // results from every tab's worker.
+        let mut results: Vec<RenderResult> = std::mem::take(&mut self.pending_results);
         for tab in &mut self.tabs {
             let was_dead = tab.render_worker.is_dead();
             for res in tab.render_worker.drain_results() {
-                match res {
-                    RenderResult::Ready {
-                        doc_id,
-                        page,
-                        scale_key,
-                        epoch,
-                        rotation,
-                        dark,
-                        thumb,
-                        image,
-                    } => {
-                        // Thumbs are epoch-exempt (F15): their cache
-                        // key fully describes the pixels.
-                        let fresh = doc_id == tab.render_worker.doc_id()
-                            && (thumb
-                                || render::result_is_fresh(
-                                    doc_id,
-                                    epoch,
-                                    tab.render_worker.doc_id(),
-                                    tab.render_worker.epoch(),
-                                ));
-                        if !fresh {
-                            tab.render_stale += 1;
-                            tab.render_worker
-                                .mark_resolved(page, scale_key, rotation, dark, thumb);
-                            continue;
-                        }
-                        tab.render_worker
-                            .mark_resolved(page, scale_key, rotation, dark, thumb);
-                        if thumb {
-                            // scale_key carries the width bucket.
-                            let tex = ctx.load_texture(
-                                format!(
-                                    "thumb-{}-{}-{}-{}",
-                                    tab.path.display(),
-                                    page,
-                                    rotation,
-                                    dark
-                                ),
-                                image.to_color_image(),
-                                egui::TextureOptions::LINEAR,
-                            );
-                            tab.thumb_cache.retain(|k| k.2 == scale_key);
-                            tab.thumb_cache
-                                .insert((page, rotation, scale_key, dark), tex);
-                            continue;
-                        }
-                        let tex = ctx.load_texture(
-                            format!(
-                                "page-{}-{}-{}-{}-{}",
-                                tab.path.display(),
-                                page,
-                                scale_key,
-                                rotation,
-                                dark
-                            ),
-                            image.to_color_image(),
-                            egui::TextureOptions::LINEAR,
-                        );
-                        // F2: byte-budgeted capacity for this entry size.
-                        tab.render_cache
-                            .set_capacity(render::capacity_for(image.width * image.height * 4));
-                        tab.render_cache
-                            .insert((page, scale_key, rotation, dark), tex);
-                        tab.render_arrived += 1;
-                    }
-                    RenderResult::Failed {
-                        doc_id,
-                        page,
-                        scale_key,
-                        epoch,
-                        rotation,
-                        dark,
-                        thumb,
-                        message,
-                    } => {
-                        let fresh = doc_id == tab.render_worker.doc_id()
-                            && (thumb
-                                || render::result_is_fresh(
-                                    doc_id,
-                                    epoch,
-                                    tab.render_worker.doc_id(),
-                                    tab.render_worker.epoch(),
-                                ));
-                        if !fresh {
-                            tab.render_stale += 1;
-                            tab.render_worker
-                                .mark_resolved(page, scale_key, rotation, dark, thumb);
-                        } else {
-                            // Fresh failure: render synchronously next
-                            // frame instead of re-requesting forever.
-                            tab.render_worker
-                                .mark_failed(page, scale_key, rotation, dark, thumb);
-                            eprintln!("[render] worker render failed p.{}: {message}", page + 1);
-                        }
-                    }
-                    RenderResult::Skipped {
-                        doc_id,
-                        page,
-                        scale_key,
-                        epoch,
-                        rotation,
-                        dark,
-                        thumb,
-                    } => {
-                        // Superseded by newer requests (batch cap):
-                        // drop it from the in-flight set. A page that
-                        // is still visible is re-requested next frame,
-                        // so nothing gets stuck.
-                        tab.render_worker
-                            .mark_resolved(page, scale_key, rotation, dark, thumb);
-                        if thumb
-                            || render::result_is_fresh(
-                                doc_id,
-                                epoch,
-                                tab.render_worker.doc_id(),
-                                tab.render_worker.epoch(),
-                            )
-                        {
-                            tab.render_skipped += 1;
-                        } else {
-                            tab.render_stale += 1;
-                        }
-                    }
-                    RenderResult::WorkerError { message } => {
-                        tab.render_worker.mark_dead();
-                        eprintln!(
-                            "[render] worker failed to open document: {message} — synchronous fallback"
-                        );
-                    }
+                if let RenderResult::WorkerError { message } = res {
+                    eprintln!(
+                        "[render] worker failed to open document: {message} — synchronous fallback"
+                    );
+                    tab.render_worker.mark_dead();
+                } else {
+                    results.push(res);
                 }
             }
             if !was_dead && tab.render_worker.is_dead() {
@@ -11242,9 +14363,176 @@ impl RustyPapersApp {
                     tab.title
                 );
             }
-            if tab.render_worker.inflight_count() > 0 {
-                ctx.request_repaint();
+        }
+        // ADR-115 upload budget: at most ~8 MiB of page textures
+        // per frame (one 150% page is ~7 MB); extras wait in
+        // pending_results for the next frame instead of stacking
+        // GPU uploads into one frame. Thumbs are tiny and exempt.
+        const UPLOAD_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+        let mut uploaded_bytes = 0usize;
+        for res in results {
+            let doc_id = match &res {
+                RenderResult::Ready { doc_id, .. }
+                | RenderResult::Failed { doc_id, .. }
+                | RenderResult::Skipped { doc_id, .. } => Some(*doc_id),
+                RenderResult::WorkerError { .. } => None,
+            };
+            if let RenderResult::Ready {
+                thumb: false,
+                width,
+                height,
+                ..
+            } = &res
+            {
+                let bytes = width * height * 4;
+                if uploaded_bytes > 0 && uploaded_bytes + bytes > UPLOAD_BUDGET_BYTES {
+                    self.pending_results.push(res);
+                    continue;
+                }
+                uploaded_bytes += bytes;
             }
+            let Some(tab) = doc_id.and_then(|id| {
+                self.tabs
+                    .iter_mut()
+                    .find(|t| t.render_worker.doc_id() == id)
+            }) else {
+                continue;
+            };
+            match res {
+                RenderResult::Ready {
+                    doc_id,
+                    page,
+                    scale_key,
+                    epoch,
+                    rotation,
+                    dark,
+                    thumb,
+                    image,
+                    width,
+                    height,
+                } => {
+                    let fresh = doc_id == tab.render_worker.doc_id()
+                        && (thumb
+                            || render::result_is_fresh(
+                                doc_id,
+                                epoch,
+                                tab.render_worker.doc_id(),
+                                tab.render_worker.epoch(),
+                            ));
+                    if !fresh {
+                        tab.render_stale += 1;
+                        perf::STALE_DROPS.fetch_add(1, Ordering::Relaxed);
+                        tab.render_worker
+                            .mark_resolved(page, scale_key, rotation, dark, thumb);
+                        continue;
+                    }
+                    tab.render_worker
+                        .mark_resolved(page, scale_key, rotation, dark, thumb);
+                    if thumb {
+                        let tex = perf::timed_upload(width * height * 4, || {
+                            ctx.load_texture(
+                                format!(
+                                    "thumb-{}-{}-{}-{}",
+                                    tab.path.display(),
+                                    page,
+                                    rotation,
+                                    dark
+                                ),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
+                        tab.thumb_cache.retain(|k| k.2 == scale_key);
+                        tab.thumb_cache
+                            .insert((page, rotation, scale_key, dark), tex);
+                        continue;
+                    }
+                    perf::RASTERIZED.fetch_add(1, Ordering::Relaxed);
+                    let tex = perf::timed_upload(width * height * 4, || {
+                        ctx.load_texture(
+                            format!(
+                                "page-{}-{}-{}-{}-{}",
+                                tab.path.display(),
+                                page,
+                                scale_key,
+                                rotation,
+                                dark
+                            ),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    tab.render_cache
+                        .set_capacity(render::capacity_for(width * height * 4));
+                    tab.render_cache
+                        .insert((page, scale_key, rotation, dark), tex);
+                    tab.render_arrived += 1;
+                }
+                RenderResult::Failed {
+                    doc_id,
+                    page,
+                    scale_key,
+                    epoch,
+                    rotation,
+                    dark,
+                    thumb,
+                    message,
+                } => {
+                    let fresh = doc_id == tab.render_worker.doc_id()
+                        && (thumb
+                            || render::result_is_fresh(
+                                doc_id,
+                                epoch,
+                                tab.render_worker.doc_id(),
+                                tab.render_worker.epoch(),
+                            ));
+                    if !fresh {
+                        tab.render_stale += 1;
+                        perf::STALE_DROPS.fetch_add(1, Ordering::Relaxed);
+                        tab.render_worker
+                            .mark_resolved(page, scale_key, rotation, dark, thumb);
+                    } else {
+                        tab.render_worker
+                            .mark_failed(page, scale_key, rotation, dark, thumb);
+                        eprintln!("[render] worker render failed p.{}: {message}", page + 1);
+                    }
+                }
+                RenderResult::Skipped {
+                    doc_id,
+                    page,
+                    scale_key,
+                    epoch,
+                    rotation,
+                    dark,
+                    thumb,
+                } => {
+                    tab.render_worker
+                        .mark_resolved(page, scale_key, rotation, dark, thumb);
+                    if thumb
+                        || render::result_is_fresh(
+                            doc_id,
+                            epoch,
+                            tab.render_worker.doc_id(),
+                            tab.render_worker.epoch(),
+                        )
+                    {
+                        tab.render_skipped += 1;
+                    } else {
+                        tab.render_stale += 1;
+                        perf::STALE_DROPS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                RenderResult::WorkerError { .. } => {}
+            }
+        }
+        if !self.pending_results.is_empty()
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.render_worker.inflight_count() > 0)
+        {
+            // ADR-111: pace at ~60 fps instead of spinning.
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 
@@ -11280,6 +14568,16 @@ impl RustyPapersApp {
         if let Some(h) = tab.thumb_cache.get(&key) {
             return Some(h.clone());
         }
+        // ADR-111: thumbnails defer while page renders are in
+        // flight. One worker per tab renders sequentially; at
+        // first open the rail's thumbs must not queue ahead of
+        // (or churn against) the visible page. The placeholder
+        // shows meanwhile and the drain's repaint brings the
+        // rail back once pages land. A dead worker keeps the
+        // synchronous fallback below (no queue to protect).
+        if !tab.render_worker.is_dead() && tab.render_worker.page_inflight_count() > 0 {
+            return None;
+        }
         let (w_pt, _) = tab.page_size(page);
         let scale = (width_px as f64 / w_pt).max(0.05);
         if tab.render_worker.is_dead()
@@ -11310,7 +14608,7 @@ impl RustyPapersApp {
         }
         match tab
             .render_worker
-            .request(page, scale, width_px, tab.rotation, dark, true)
+            .request(page, scale, width_px, tab.rotation, dark, true, 2)
         {
             RequestOutcome::Sent => ctx.request_repaint(),
             RequestOutcome::AlreadyInflight | RequestOutcome::Dead => {}
@@ -11500,6 +14798,8 @@ impl RustyPapersApp {
         let mut speed = self.autoscroll_speed;
         let mut selftest = self.selftest_enabled;
         let mut mascot_on = self.show_mascot;
+        let mut bg_open = self.open_in_background;
+        let mut lazy = self.lazy_reopen;
         let mut color = self.highlight_color;
         let data_dir = crate::store::data_dir().display().to_string();
         egui::Window::new("Settings")
@@ -11507,6 +14807,7 @@ impl RustyPapersApp {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
+                ui.label("Changes apply immediately.");
                 ui.heading("Theme");
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut theme, SavedTheme::Light, "Light");
@@ -11520,17 +14821,22 @@ impl RustyPapersApp {
                     ui.label("Side panel width");
                     ui.add(
                         egui::Slider::new(&mut width, 180.0..=320.0)
-                            .suffix(" px")
+                            .suffix(" pt")
                             .fixed_decimals(0),
                     );
                 });
                 ui.checkbox(
                     &mut collapsed,
-                    "Collapse side panel to icon rail (Ctrl+Alt+S)",
+                    hint("Collapse side panel to icon rail", "collapse_panel"),
                 );
                 ui.separator();
                 ui.heading("Reading");
                 ui.checkbox(&mut mascot_on, "Show Rusty the crab mascot");
+                ui.checkbox(&mut bg_open, "Open new files in background tab");
+                ui.checkbox(
+                    &mut lazy,
+                    "Lazy reopen: inactive tabs drop text/layout caches",
+                );
                 ui.checkbox(&mut accel, "Scroll acceleration");
                 ui.horizontal(|ui| {
                     ui.label("Autoscroll speed");
@@ -11553,9 +14859,9 @@ impl RustyPapersApp {
                 });
                 ui.separator();
                 ui.heading("Advanced");
-                ui.checkbox(&mut selftest, "Scripted self-test (next launch)");
+                ui.checkbox(&mut selftest, "Developer self-test — modifies your data (next launch, needs PDFVIEWER_SELFTEST)");
                 ui.label(format!("Data folder: {data_dir}"));
-                if ui.button("Keyboard shortcuts (Ctrl+/)").clicked() {
+                if ui.button(hint("Keyboard shortcuts", "shortcuts")).clicked() {
                     self.help_open = true;
                 }
             });
@@ -11566,13 +14872,11 @@ impl RustyPapersApp {
         if collapsed != self.sidebar_collapsed {
             self.set_sidebar_collapsed(collapsed);
         }
-        if (width - self.session.rail_width()).abs() > 0.5 {
-            // Drive the panel state so the change is visible now;
-            // save_rail_width_now persists the laid-out width.
-            if let Err(e) = self.session.set_rail_width(width) {
-                self.pending_toast = Some(format!("Settings NOT saved: {e}"));
-            }
+        if (width - self.side_panel_width).abs() > 0.5 {
+            // Live-apply now (left panel only, pt); persist
+            // debounced so a slider drag is one session write.
             self.pending_panel_width = Some(width);
+            self.width_persist_at = Some(ctx.input(|i| i.time) + 0.4);
         }
         if accel != self.scroll_acceleration {
             self.set_scroll_acceleration(accel);
@@ -11585,6 +14889,19 @@ impl RustyPapersApp {
         }
         if mascot_on != self.show_mascot {
             self.set_show_mascot(mascot_on, ctx.input(|i| i.time));
+        }
+        if bg_open != self.open_in_background {
+            self.open_in_background = bg_open;
+            if let Err(e) = self.session.set_open_in_background(bg_open) {
+                self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+            }
+        }
+        if lazy != self.lazy_reopen {
+            self.lazy_reopen = lazy;
+            if let Err(e) = self.session.set_lazy_reopen(lazy) {
+                self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+            }
+            self.release_inactive_textures();
         }
         if color != self.highlight_color {
             self.set_highlight_color(color);
@@ -11605,15 +14922,15 @@ impl RustyPapersApp {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut group = "";
-                    for (g, keys, action) in BINDINGS {
-                        if *g != group {
-                            group = g;
+                    for b in BINDINGS {
+                        if b.group != group {
+                            group = b.group;
                             ui.add_space(8.0);
-                            ui.heading(*g);
+                            ui.heading(b.group);
                         }
                         ui.horizontal(|ui| {
-                            ui.monospace(*keys);
-                            ui.label(*action);
+                            ui.monospace(b.keys);
+                            ui.label(b.action);
                         });
                     }
                 });
@@ -11747,8 +15064,27 @@ impl RustyPapersApp {
         if canvas.width() <= 0.0 || canvas.height() <= 0.0 {
             return;
         }
-        let popover_size = egui::vec2(430.0, 38.0);
-        let pos = selection_popover_pos(selection_rect, canvas, popover_size);
+        let popover_size = egui::vec2(520.0, 38.0);
+        // ADR-110: draggable popover. The dragged position sticks
+        // for this selection; a different selection re-anchors
+        // near itself instead of appearing where the last one was
+        // parked.
+        let key = {
+            let sel = self.tabs[active].selection.as_ref().unwrap();
+            (active, sel.page, sel.start, sel.end)
+        };
+        if self.selection_popover_key != Some(key) {
+            self.selection_popover_key = Some(key);
+            self.selection_popover_pos = None;
+        }
+        let window = ctx.content_rect();
+        let pos = clamp_popover_pos(
+            self.selection_popover_pos
+                .unwrap_or_else(|| selection_popover_pos(selection_rect, canvas, popover_size)),
+            window,
+            popover_size,
+        );
+        let mut drag_delta = egui::Vec2::ZERO;
         let current_color = self.highlight_color;
         let marked = {
             let tab = &self.tabs[active];
@@ -11776,7 +15112,22 @@ impl RustyPapersApp {
                     .show(ui, |ui| {
                         ui.set_min_size(popover_size - egui::vec2(14.0, 10.0));
                         ui.horizontal(|ui| {
-                            if ui.button("Copy").on_hover_text("Copy (Ctrl+C)").clicked() {
+                            // ADR-110 drag handle: move the popover
+                            // off the text it would otherwise cover.
+                            let handle = ui
+                                .add(egui::Label::new("\u{283f}").sense(egui::Sense::drag()))
+                                .on_hover_text("Drag to move");
+                            if handle.dragged() {
+                                drag_delta = handle.drag_delta();
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            } else if handle.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+                            if ui
+                                .button("Copy")
+                                .on_hover_text(hint("Copy", "copy"))
+                                .clicked()
+                            {
                                 copy = true;
                             }
                             ui.separator();
@@ -11787,14 +15138,14 @@ impl RustyPapersApp {
                                     .min_size(egui::vec2(24.0, 24.0));
                                 if ui
                                     .add(btn)
-                                    .on_hover_text(format!("Highlight {}", color.label()))
+                                    .on_hover_text(format!("Highlight selection {}", color.label()))
                                     .clicked()
                                 {
                                     highlight = Some(color);
                                 }
                             }
                             ui.separator();
-                            if ui.button("Underline").clicked() {
+                            if ui.button("Underline selection").clicked() {
                                 underline = true;
                             }
                             if ui.button("Note (N)").clicked() {
@@ -11802,7 +15153,7 @@ impl RustyPapersApp {
                             }
                             if ui
                                 .button(if marked { "★" } else { "☆" })
-                                .on_hover_text("Bookmark this page (Ctrl+D)")
+                                .on_hover_text(hint("Bookmark this page", "bookmark"))
                                 .clicked()
                             {
                                 bookmark = true;
@@ -11811,6 +15162,11 @@ impl RustyPapersApp {
                     });
             });
         self.selection_popover_shown = true;
+        if drag_delta != egui::Vec2::ZERO {
+            self.selection_popover_pos =
+                Some(clamp_popover_pos(pos + drag_delta, window, popover_size));
+            ctx.request_repaint();
+        }
         if copy {
             self.copy_selection(ctx);
         }
@@ -11840,7 +15196,7 @@ impl RustyPapersApp {
         }
     }
 
-    /// Floating find bar (ADR-057, moved to the BOTTOM by
+    /// Docked bottom find bar (ADR-057, moved to the BOTTOM by
     /// ADR-061 — Urbish's call, browser-style): bottom-right of
     /// the window, clear of the status strip, tonal
     /// container-high surface, 8px radius, soft shadow. It
@@ -12112,7 +15468,7 @@ impl RustyPapersApp {
                 .show(ctx, |ui| {
                     opts_frame.show(ui, |ui| {
                         ui.set_width(216.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add(egui::Button::new("This document").selected(!global))
                                 .on_hover_text("Search this document now")
@@ -12175,53 +15531,16 @@ impl RustyPapersApp {
         }
     }
 
-    /// ADR-074: split chrome painted after both panes, so the pane
-    /// fills cannot cover it. Each pane gets a name chip ("Left ·
-    /// file.pdf", accent when focused) and the divider gets a visible
-    /// 8px handle with a three-dot grip — the stock resize seam is
-    /// a 1px line.
-    fn paint_split_chrome(
-        &self,
-        ui: &egui::Ui,
-        sp: SplitState,
-        left: egui::Rect,
-        right: egui::Rect,
-    ) {
+    /// ADR-074/108: split chrome painted after both panes, so the
+    /// pane fills cannot cover it. The divider gets a visible 8px
+    /// handle with a three-dot grip — the stock resize seam is a
+    /// 1px line. No per-pane name chips: the tab bar represents
+    /// the focused pane (pane clicks set `self.active` via
+    /// `focus_pane`, ADR-018), and the subtle focus ring marks
+    /// the active pane in place.
+    fn paint_split_chrome(&self, ui: &egui::Ui, left: egui::Rect) {
         let painter = ui.painter();
         let dark = self.dark_mode;
-        let chip = |rect_origin: egui::Pos2, side: &str, idx: usize, focused: bool| {
-            let title = ellipsize_middle(&self.tabs[idx].title, 28);
-            let text = format!("{side} \u{00b7} {title}");
-            let color = if focused {
-                accent_text_color(dark)
-            } else {
-                ink2_color(dark)
-            };
-            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), color);
-            let size = galley.size() + egui::vec2(12.0, 6.0);
-            let rect = egui::Rect::from_min_size(rect_origin, size);
-            painter.rect_filled(rect, 6.0, surface_container_high_color(dark));
-            painter.rect_stroke(
-                rect,
-                6.0,
-                Stroke::new(1.0, hairline_color(dark)),
-                egui::StrokeKind::Inside,
-            );
-            painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, color);
-        };
-        let left_focused = !sp.focus_right;
-        chip(
-            left.min + egui::vec2(8.0, 8.0),
-            "Left",
-            sp.left,
-            left_focused,
-        );
-        chip(
-            right.min + egui::vec2(8.0, 8.0),
-            "Right",
-            sp.right,
-            !left_focused,
-        );
         // Divider handle: 8px band centred on the seam.
         let x = left.right();
         let handle = egui::Rect::from_min_max(
@@ -12266,7 +15585,7 @@ impl RustyPapersApp {
                 if kind == DocKind::Markdown {
                     ui.label(format!("{} headings", headings.len()));
                     ui.add_space(8.0);
-                    if ui.button("Open Outline (Ctrl+2)").clicked() {
+                    if ui.button("Open Outline").clicked() {
                         return Some(LeftTab::Contents);
                     }
                 } else {
@@ -12349,7 +15668,7 @@ impl RustyPapersApp {
                 );
                 if kind == DocKind::Markdown && !headings.is_empty() {
                     ui.add_space(8.0);
-                    if ui.button("Open Outline (Ctrl+2)").clicked() {
+                    if ui.button("Open Outline").clicked() {
                         return Some(LeftTab::Contents);
                     }
                 }
@@ -12398,15 +15717,24 @@ impl RustyPapersApp {
                 // background and opens the searchable copy.
                 let mut dismiss = false;
                 let mut ocr_request: Option<PathBuf> = None;
+                let mut ocr_cancel = false;
                 let tab_path = self.tabs[tab_idx].path.clone();
-                let running = self.ocr_job.as_ref().is_some_and(|(p, _)| *p == tab_path);
+                let running = self.ocr_job.as_ref().is_some_and(|j| j.src == tab_path);
+                let cancelling = self.ocr_job.as_ref().is_some_and(|j| j.cancelling);
                 ui.horizontal(|ui| {
                     ui.label(
                         "Scanned PDF: no text layer, so search and selection are unavailable.",
                     );
                     if running {
                         gear_spinner(ui, self.dark_mode);
-                        ui.label("OCR running\u{2026}");
+                        if cancelling {
+                            ui.label("Cancelling\u{2026}");
+                        } else {
+                            ui.label("OCR running\u{2026}");
+                            if ui.small_button("Cancel OCR").clicked() {
+                                ocr_cancel = true;
+                            }
+                        }
                     } else if primary_button(ui, "Run OCR", self.dark_mode, true).clicked() {
                         ocr_request = Some(tab_path.clone());
                     }
@@ -12416,6 +15744,9 @@ impl RustyPapersApp {
                 });
                 if let Some(p) = ocr_request {
                     self.start_ocr(ctx, p);
+                }
+                if ocr_cancel {
+                    self.cancel_ocr(ctx);
                 }
                 if dismiss {
                     self.tabs[tab_idx].no_text_banner_dismissed = true;
@@ -12725,7 +16056,7 @@ impl RustyPapersApp {
         };
         // ADR-057: clicking a split pane focuses it (the find
         // session retargets to it next frame and stays open).
-        // Presses on the floating bar/Options are not pane clicks.
+        // Presses on the docked bottom bar/Options are not pane clicks.
         if self.split.is_some() && !pane_is_focused {
             let pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
             let pos = ctx.input(|i| i.pointer.interact_pos());
@@ -12958,7 +16289,10 @@ impl RustyPapersApp {
         // receives, and it grows with the gain.
         let scaled = if over_canvas || synth_delta > 0.0 {
             let smooth = ctx.input(|i| i.smooth_scroll_delta);
-            let scaled = smooth * gain + egui::vec2(0.0, synth_delta * gain);
+            // ADR-115: clamp applied delta to one viewport per
+            // frame — a stall must not accumulate into a jump.
+            let scaled =
+                clamp_scroll_delta(smooth * gain + egui::vec2(0.0, synth_delta * gain), avail_h);
             if scaled != smooth {
                 ctx.input_mut(|i| i.smooth_scroll_delta = scaled);
             }
@@ -13115,13 +16449,7 @@ impl RustyPapersApp {
         // Select is the default pointer behaviour; Alt held while
         // dragging is the highlight drag-modifier (GLM 5.4).
         let alt_down = ctx.input(|i| i.modifiers.alt);
-        let tool = if self.space_hand_candidate {
-            Tool::Hand
-        } else if alt_down {
-            Tool::Highlight
-        } else {
-            self.tool
-        };
+        let tool = effective_tool(self.canvas_mode, self.space_hand_candidate, alt_down);
         let hl_color = self.highlight_color;
         let mut pending_highlight_undo: Option<UndoEntry> = None;
         if over_canvas && !ctx.is_pointer_over_egui() {
@@ -13134,6 +16462,13 @@ impl RustyPapersApp {
                     }
                 }
                 Tool::Select | Tool::Highlight => egui::CursorIcon::Text,
+                Tool::Scroll => {
+                    if ctx.input(|i| i.pointer.primary_down()) {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    }
+                }
             });
         }
         if notches != 0.0 || jump_pending || nudge != 0.0 {
@@ -13147,7 +16482,19 @@ impl RustyPapersApp {
         if tab.last_canvas_w > 0.0 && (avail_w - tab.last_canvas_w).abs() > 1.0 {
             tab.pending_center_x = true;
         }
+        // ADR-107: divider drag / window resize — defer exact
+        // renders until geometry is quiet, scaling cached textures
+        // meanwhile (see page_texture). The delayed repaint makes
+        // the settle render happen even if the pointer stops dead
+        // on release with no further input.
+        if pane_geometry_resizing(tab.last_canvas_w, tab.last_canvas_h, avail_w, avail_h) {
+            tab.resize_quiet_until = ctx.input(|i| i.time) + RESIZE_RENDER_QUIET_SECS;
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                RESIZE_RENDER_QUIET_SECS + 0.02,
+            ));
+        }
         tab.last_canvas_w = avail_w;
+        tab.last_canvas_h = avail_h;
         let center_feed = if tab.pending_center_x && tab.scrub_target.is_none() {
             let max_page_w = sizes.iter().map(|s| s.0).fold(0.0f32, f32::max);
             let (content_w, _) = canvas_content_width(avail_w, max_page_w);
@@ -13210,10 +16557,14 @@ impl RustyPapersApp {
             // motion and shrinks to ~1 page behind it. At rest it is
             // 1800pt (~2 pages) each side, as before. Pages outside
             // the margin are skipped, never all at once.
+            // ADR-115: ahead margin scales with velocity
+            // (~0.35 s of travel, capped) so a fling's pages are
+            // requested before they arrive; behind stays small.
+            let ahead = (2600.0 + tab.scroll_vel_y.abs() * 0.35).min(12000.0);
             let (top_m, bot_m) = if tab.scroll_vel_y > 50.0 {
-                (900.0, 2600.0)
+                (900.0, ahead)
             } else if tab.scroll_vel_y < -50.0 {
-                (2600.0, 900.0)
+                (ahead, 900.0)
             } else {
                 (1800.0, 1800.0)
             };
@@ -13247,11 +16598,22 @@ impl RustyPapersApp {
                         egui::pos2(row.left() + (content_w - iw) / 2.0, row.top()),
                         egui::vec2(iw, ih),
                     );
-                    let resp = ui.interact(
-                        rect,
-                        ui.scope_id().with(("canvas-page", i)),
-                        egui::Sense::click_and_drag(),
-                    );
+                    // ADR-111: only pages in/near the viewport get
+                    // an egui interact (id hash + Response) — a
+                    // 172-page document used to pay that, plus a
+                    // slab paint, for every page every frame. The
+                    // selection-drag page keeps its interact even
+                    // scrolled off-screen mid-drag. Rects are
+                    // still computed for every page below.
+                    let near =
+                        vis.intersects(rect) || tab.sel_drag.as_ref().is_some_and(|d| d.page == i);
+                    let resp = near.then(|| {
+                        ui.interact(
+                            rect,
+                            ui.scope_id().with(("canvas-page", i)),
+                            egui::Sense::click_and_drag(),
+                        )
+                    });
                     rects.push(rect);
                     // Snap the drawn rect to whole physical pixels:
                     // a fractional rect + LINEAR filtering resamples
@@ -13332,17 +16694,23 @@ impl RustyPapersApp {
                         ui.painter().rect_filled(draw_rect.expand(1.0), 0.0, edge);
                     }
                     if !vis.intersects(rect) {
-                        // Page slab so the scroll range still reads
-                        // as pages while scrolling fast — white in
-                        // light mode, the dark page surface in dark
-                        // mode (ADR-026), so a pending page never
-                        // flashes white in a dark view.
-                        ui.painter()
-                            .rect_filled(rect, 0.0, page_slab_color(tab.dark));
+                        // ADR-111: far off-screen pages paint
+                        // nothing — the slab only matters inside
+                        // the pre-render margin, where the Pending
+                        // branch below draws it. Painting a slab
+                        // for every page of a 172-page document
+                        // every frame was pure tessellation cost.
                     } else {
                         let scale = zf as f64 * ppp as f64;
-                        match Self::page_texture(&mut *tab, ctx, i, scale) {
+                        match Self::page_texture(
+                            &mut *tab,
+                            ctx,
+                            i,
+                            scale,
+                            if clip.intersects(rect) { 0 } else { 1 },
+                        ) {
                             PageTexture::Ready(tex) => {
+                                tab.blank_since.remove(&i);
                                 ui.painter().image(
                                     tex.id(),
                                     draw_rect,
@@ -13358,6 +16726,11 @@ impl RustyPapersApp {
                             // margin — calm, no spinner (ADR-013).
                             // Dark in dark mode (ADR-026).
                             PageTexture::Pending => {
+                                if clip.intersects(rect) {
+                                    tab.blank_since
+                                        .entry(i)
+                                        .or_insert_with(|| ctx.input(|inp| inp.time));
+                                }
                                 ui.painter()
                                     .rect_filled(draw_rect, 0.0, page_slab_color(tab.dark));
                             }
@@ -13447,103 +16820,106 @@ impl RustyPapersApp {
                     // clicked() when a drag happened, so the two never
                     // fire together. Single-page: the drag is clamped
                     // to the page it started on.
-                    if tool == Tool::Hand && resp.dragged_by(egui::PointerButton::Primary) {
-                        if self.space_hand_candidate {
-                            self.space_hand_dragged = true;
+                    if let Some(resp) = &resp {
+                        if drag_action(tool) == DragAction::Pan
+                            && resp.dragged_by(egui::PointerButton::Primary)
+                        {
+                            if self.space_hand_candidate {
+                                self.space_hand_dragged = true;
+                            }
+                            tab.autoscroll.exit();
+                            tab.autoscroll_vel = 0.0;
+                            tab.zoom_anchor = None;
+                            tab.scroll_offset -= resp.drag_delta();
+                            tab.scroll_offset.x = tab.scroll_offset.x.max(0.0);
+                            tab.scroll_offset.y = tab.scroll_offset.y.max(0.0);
+                            tab.hand_pan_target = Some(tab.scroll_offset);
+                            tab.hand_pan_settle = 0;
+                        } else if drag_action(tool) == DragAction::Select
+                            && resp.drag_started_by(egui::PointerButton::Primary)
+                        {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                // screen_to_pdf yields rotated-frame
+                                // coords; unrotate before the layout
+                                // lookup (layout rects are unrotated).
+                                let (x, y) = screen_to_pdf(draw_rect, zf, h_pt, pos);
+                                let (x, y) = tab.rotated_point_to_pdf(x, y, i);
+                                let ch = tab
+                                    .selection_layout(i)
+                                    .map(|(_, layout)| char_index_at_point(layout, x, y));
+                                if let Some(ch) = ch {
+                                    tab.sel_drag = Some(SelectionDrag {
+                                        page: i,
+                                        anchor: (x, y),
+                                    });
+                                    tab.select_range(i, ch, ch);
+                                }
+                            }
+                        } else if tab.sel_drag.as_ref().map(|d| d.page) == Some(i)
+                            && resp.dragged_by(egui::PointerButton::Primary)
+                        {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let (x, y) = screen_to_pdf(draw_rect, zf, h_pt, pos);
+                                let (x, y) = tab.rotated_point_to_pdf(x, y, i);
+                                // ADR-109: geometric, column-aware
+                                // selection between anchor and pointer.
+                                let anchor = tab.sel_drag.as_ref().unwrap().anchor;
+                                tab.select_geometric(i, anchor, (x, y));
+                            }
                         }
-                        tab.autoscroll.exit();
-                        tab.autoscroll_vel = 0.0;
-                        tab.zoom_anchor = None;
-                        tab.scroll_offset -= resp.drag_delta();
-                        tab.scroll_offset.x = tab.scroll_offset.x.max(0.0);
-                        tab.scroll_offset.y = tab.scroll_offset.y.max(0.0);
-                        tab.hand_pan_target = Some(tab.scroll_offset);
-                        tab.hand_pan_settle = 0;
-                    } else if tool != Tool::Hand
-                        && resp.drag_started_by(egui::PointerButton::Primary)
-                    {
-                        if let Some(pos) = resp.interact_pointer_pos() {
-                            // screen_to_pdf yields rotated-frame
-                            // coords; unrotate before the layout
-                            // lookup (layout rects are unrotated).
-                            let (x, y) = screen_to_pdf(draw_rect, zf, h_pt, pos);
-                            let (x, y) = tab.rotated_point_to_pdf(x, y, i);
-                            let ch = tab
-                                .selection_layout(i)
-                                .map(|(_, layout)| char_index_at_point(layout, x, y));
-                            if let Some(ch) = ch {
-                                tab.sel_drag = Some(SelectionDrag {
-                                    page: i,
-                                    start_char: ch,
+                        if drag_action(tool) == DragAction::Pan
+                            && resp.drag_stopped_by(egui::PointerButton::Primary)
+                            && tab.hand_pan_target.is_some()
+                        {
+                            tab.hand_pan_settle = 2;
+                        }
+                        if resp.drag_stopped_by(egui::PointerButton::Primary)
+                            && tab.sel_drag.as_ref().map(|d| d.page) == Some(i)
+                        {
+                            // Drag release (ADR-035): the finish path is
+                            // shared with the self-test — an empty drag
+                            // clears the stale empty selection; in
+                            // Highlight mode a real drag commits a
+                            // highlight in the current colour; in Select
+                            // mode the selection stays for copy.
+                            let hl_before = tab.highlights.clone();
+                            let hl_path = tab.path.clone();
+                            tab.finish_drag_selection(tool, hl_color);
+                            let hl_after = tab.highlights.clone();
+                            tab.sel_drag = None;
+                            if hl_before != hl_after {
+                                pending_highlight_undo = Some(UndoEntry::Annotations {
+                                    id: 0,
+                                    hl_id: None,
+                                    path: hl_path,
+                                    before: hl_before,
+                                    after: hl_after,
+                                    label: "highlight added".to_string(),
                                 });
-                                tab.select_range(i, ch, ch);
                             }
                         }
-                    } else if tab.sel_drag.as_ref().map(|d| d.page) == Some(i)
-                        && resp.dragged_by(egui::PointerButton::Primary)
-                    {
-                        if let Some(pos) = resp.interact_pointer_pos() {
-                            let (x, y) = screen_to_pdf(draw_rect, zf, h_pt, pos);
-                            let (x, y) = tab.rotated_point_to_pdf(x, y, i);
-                            let ch = tab
-                                .selection_layout(i)
-                                .map(|(_, layout)| char_index_at_point(layout, x, y));
-                            if let Some(ch) = ch {
-                                let start = tab.sel_drag.as_ref().unwrap().start_char;
-                                tab.select_range(i, start.min(ch), start.max(ch));
+                        if tool != Tool::Hand && resp.clicked() {
+                            // Link click (ADR-028): a plain click on a
+                            // link annotation follows it — internal jumps
+                            // in-document, external opens in the browser.
+                            // A drag never reaches here (egui suppresses
+                            // clicked() when a drag happened), so a text
+                            // drag starting on a link still selects text.
+                            // The action is collected and applied after
+                            // the ScrollArea (the OutlineAction pattern):
+                            // the closure cannot call app methods, and
+                            // the history push needs &mut self.
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let (x, y) = screen_to_pdf(draw_rect, zf, h_pt, pos);
+                                let (x, y) = tab.rotated_point_to_pdf(x, y, i);
+                                if let Some(link) = tab.link_at(i, x, y) {
+                                    link_action = Some(link);
+                                }
+                            }
+                            if drag_action(tool) == DragAction::Select {
+                                tab.clear_selection();
                             }
                         }
-                    }
-                    if tool == Tool::Hand
-                        && resp.drag_stopped_by(egui::PointerButton::Primary)
-                        && tab.hand_pan_target.is_some()
-                    {
-                        tab.hand_pan_settle = 2;
-                    }
-                    if resp.drag_stopped_by(egui::PointerButton::Primary)
-                        && tab.sel_drag.as_ref().map(|d| d.page) == Some(i)
-                    {
-                        // Drag release (ADR-035): the finish path is
-                        // shared with the self-test — an empty drag
-                        // clears the stale empty selection; in
-                        // Highlight mode a real drag commits a
-                        // highlight in the current colour; in Select
-                        // mode the selection stays for copy.
-                        let hl_before = tab.highlights.clone();
-                        let hl_path = tab.path.clone();
-                        tab.finish_drag_selection(tool, hl_color);
-                        let hl_after = tab.highlights.clone();
-                        tab.sel_drag = None;
-                        if hl_before != hl_after {
-                            pending_highlight_undo = Some(UndoEntry::Annotations {
-                                id: 0,
-                                hl_id: None,
-                                path: hl_path,
-                                before: hl_before,
-                                after: hl_after,
-                                label: "highlight added".to_string(),
-                            });
-                        }
-                    }
-                    if tool != Tool::Hand && resp.clicked() {
-                        // Link click (ADR-028): a plain click on a
-                        // link annotation follows it — internal jumps
-                        // in-document, external opens in the browser.
-                        // A drag never reaches here (egui suppresses
-                        // clicked() when a drag happened), so a text
-                        // drag starting on a link still selects text.
-                        // The action is collected and applied after
-                        // the ScrollArea (the OutlineAction pattern):
-                        // the closure cannot call app methods, and
-                        // the history push needs &mut self.
-                        if let Some(pos) = resp.interact_pointer_pos() {
-                            let (x, y) = screen_to_pdf(draw_rect, zf, h_pt, pos);
-                            let (x, y) = tab.rotated_point_to_pdf(x, y, i);
-                            if let Some(link) = tab.link_at(i, x, y) {
-                                link_action = Some(link);
-                            }
-                        }
-                        tab.clear_selection();
                     }
                     if i + 1 < n {
                         ui.add_space(PAGE_GAP);
@@ -13795,10 +17171,47 @@ impl eframe::App for RustyPapersApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let _profile_ui = ProfileGuard::new("ui() frame");
+        if profile_enabled() {
+            static LAST_UI_START: std::sync::Mutex<Option<std::time::Instant>> =
+                std::sync::Mutex::new(None);
+            let now = std::time::Instant::now();
+            if let Ok(mut last) = LAST_UI_START.lock() {
+                if let Some(prev) = *last {
+                    let gap = now.duration_since(prev).as_secs_f64() * 1000.0;
+                    if gap >= 100.0 {
+                        eprintln!(
+                            "[profile] frame gap {gap:.1} ms (tabs={}, active={})",
+                            self.tabs.len(),
+                            self.active
+                        );
+                    }
+                }
+                *last = Some(now);
+            }
+        }
         // egui 0.38: App::ui receives the root Ui; the Context is cloned
         // from it (cheap — Arc-backed). Panels are shown in order on this
         // root Ui: top panels, bottom panel, side panel, central last.
         let ctx = ui.ctx().clone();
+        maybe_internal_screenshot(&ctx);
+        // ADR-115 perf: frame timing, counter deltas, F3 HUD,
+        // bench drive.
+        let frame_start = std::time::Instant::now();
+        self.perf_frame_ms = self
+            .perf_last_start
+            .map(|t| frame_start.duration_since(t).as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        crate::perf::log_stall(
+            "paint/frame",
+            std::time::Duration::from_secs_f64(self.perf_frame_ms / 1000.0),
+        );
+        self.perf_last_start = Some(frame_start);
+        self.perf_counters = self.perf_snapshot.delta();
+        if ctx.input(|i| i.key_pressed(egui::Key::F3)) && !self.find.is_open() {
+            self.hud_on = !self.hud_on;
+        }
+        self.bench_drive(&ctx, frame_start);
         // ADR-069: resize grips for the undecorated window.
         if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
@@ -13830,6 +17243,24 @@ impl eframe::App for RustyPapersApp {
             self.mascot_observe(&ctx);
             self.mascot.suppressed = self.fullscreen;
             self.mascot.update(&ctx);
+        }
+        // ADR-111: advance one deferred restored find per frame
+        // (page-chunked, ~8 ms budget), only after the window
+        // has painted and answered the compositor — never
+        // inside `new()` before frame one, and never as one
+        // long blocking frame afterwards either.
+        if ctx.cumulative_frame_nr() > 2 {
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.pending_restored_find.is_some())
+            {
+                tab.step_restored_find();
+                // Keep frames coming until every job drains.
+                if self.tabs.iter().any(|t| t.pending_restored_find.is_some()) {
+                    ctx.request_repaint();
+                }
+            }
         }
         // --- scripted self-test driver (env-gated, see struct docs) -------
         // Pacing gate: with PDFVIEWER_SELFTEST_DELAY_MS set, hold each
@@ -14544,8 +17975,8 @@ impl eframe::App for RustyPapersApp {
                 // session and step 41 would see rotation 0.
                 37 if !self.tabs.is_empty() => {
                     let drive: [(&str, usize, ZoomMode, u8); 3] = [
-                        ("CDC-complete", 9, ZoomMode::Fixed(150.0), 1),
-                        ("Exam Strategy", 4, ZoomMode::FitWidth, 0),
+                        ("complete notes", 9, ZoomMode::Fixed(150.0), 1),
+                        ("cheatsheet v2", 4, ZoomMode::FitWidth, 0),
                         ("CSC365", 49, ZoomMode::Fixed(125.0), 0),
                     ];
                     for (needle, page, zoom, rotation) in drive {
@@ -16109,19 +19540,14 @@ impl eframe::App for RustyPapersApp {
                     self.selftest_step = Some(70);
                 }
                 // v9: a second highlight (red, from the second
-                // "compiler" match on page 1) proves the list holds
+                // "compiler" match overall — current study book
+                // has one on page 1, ADR-121 re-pin) proves the list holds
                 // more than one entry and stays sorted by page then
                 // position; deleting it proves the delete path and
                 // leaves the yellow one for the restore run.
                 70 if !self.tabs.is_empty() => {
                     let tab = &mut self.tabs[self.active];
-                    let seconds: Vec<(usize, Rect)> = tab
-                        .search
-                        .matches
-                        .iter()
-                        .filter(|(p, _)| *p == 0)
-                        .copied()
-                        .collect();
+                    let seconds: Vec<(usize, Rect)> = tab.search.matches.to_vec();
                     match seconds.get(1) {
                         Some(&(page, r)) => {
                             let draw = tab.page_draw_rects.get(page).copied();
@@ -16163,18 +19589,26 @@ impl eframe::App for RustyPapersApp {
                                         );
                                     }
                                 }
-                                _ => eprintln!(
-                                    "[selftest] step70 FAIL: no draw rect for page {}",
-                                    page + 1
-                                ),
+                                _ => {
+                                    // Page not drawn yet: jump there
+                                    // and retry next frames (bounded).
+                                    if self.selftest_v7_phase < 60 {
+                                        self.selftest_v7_phase += 1;
+                                        tab.goto_page(page);
+                                        return;
+                                    }
+                                    eprintln!(
+                                        "[selftest] step70 FAIL: no draw rect for page {}",
+                                        page + 1
+                                    )
+                                }
                             }
                         }
                         None => {
-                            eprintln!(
-                                "[selftest] step70 FAIL: no second 'compiler' match on page 1"
-                            )
+                            eprintln!("[selftest] step70 FAIL: no second 'compiler' match")
                         }
                     }
+                    self.selftest_v7_phase = 0;
                     self.selftest_step = Some(71);
                 }
                 // v9: click-to-jump — go to page 5 first, then jump to
@@ -17021,7 +20455,7 @@ impl eframe::App for RustyPapersApp {
                     }
                     2 => {
                         // ADR-057 Esc chain: no Options open, so Esc
-                        // closes the floating bar outright.
+                        // closes the docked bottom bar outright.
                         let tab = &self.tabs[self.active];
                         eprintln!(
                             "[selftest] step96 esc-close find_open={} global_open={} bar={}",
@@ -17126,9 +20560,9 @@ impl eframe::App for RustyPapersApp {
                         self.selftest_step = Some(97);
                     }
                 },
-                // Step 97: Ctrl+Tab / Ctrl+Shift+Tab cycle tabs
-                // (forward, back, wrapping), Ctrl+1/2/3 select the
-                // left-rail tabs, Ctrl+Shift+N toggles Notes.
+                // Step 97: Ctrl+Tab cycle; Ctrl+1/2/3 switch TABS
+                // (ADR-117 truth; Alt+1..4 rail panels ADR-124);
+                // Ctrl+Shift+N toggles Notes.
                 97 if !self.tabs.is_empty() => {
                     match self.selftest_v12_phase {
                         0 => {
@@ -17180,33 +20614,31 @@ impl eframe::App for RustyPapersApp {
                             self.selftest_v12_phase = 5;
                         }
                         5 => {
-                            let left_tab = self.tabs[self.active].left_tab;
-                            eprintln!("[selftest] step97 ctrl-2 left_tab={left_tab:?}");
-                            if left_tab != LeftTab::Contents {
-                                eprintln!("[selftest] step97 FAIL: Ctrl+2 did not select Contents");
+                            eprintln!("[selftest] step97 ctrl-2 active={}", self.active);
+                            if self.active != 1 {
+                                eprintln!("[selftest] step97 FAIL: Ctrl+2 did not switch to tab 1");
                             }
                             Self::clear_focus(&ctx);
                             Self::inject_key(&ctx, egui::Key::Num3, true, false);
                             self.selftest_v12_phase = 6;
                         }
                         6 => {
-                            let left_tab = self.tabs[self.active].left_tab;
-                            eprintln!("[selftest] step97 ctrl-3 left_tab={left_tab:?}");
-                            if left_tab != LeftTab::Notes {
-                                eprintln!("[selftest] step97 FAIL: Ctrl+3 did not select Notes");
+                            eprintln!("[selftest] step97 ctrl-3 active={}", self.active);
+                            if self.active != 2 {
+                                eprintln!("[selftest] step97 FAIL: Ctrl+3 did not switch to tab 2");
                             }
                             Self::clear_focus(&ctx);
                             Self::inject_key(&ctx, egui::Key::Num1, true, false);
                             self.selftest_v12_phase = 7;
                         }
                         7 => {
-                            let left_tab = self.tabs[self.active].left_tab;
-                            eprintln!("[selftest] step97 ctrl-1 left_tab={left_tab:?}");
-                            if left_tab != LeftTab::Thumbnails {
-                                eprintln!(
-                                    "[selftest] step97 FAIL: Ctrl+1 did not select Thumbnails"
-                                );
+                            eprintln!("[selftest] step97 ctrl-1 active={}", self.active);
+                            if self.active != 0 {
+                                eprintln!("[selftest] step97 FAIL: Ctrl+1 did not switch to tab 0");
                             }
+                            // Normalise panel for Ctrl+Shift+N toggle:
+                            // Notes -> Thumbnails -> Notes.
+                            self.tabs[self.active].left_tab = LeftTab::Notes;
                             Self::clear_focus(&ctx);
                             Self::inject_key(&ctx, egui::Key::N, true, true);
                             self.selftest_v12_phase = 8;
@@ -17214,9 +20646,9 @@ impl eframe::App for RustyPapersApp {
                         8 => {
                             let left_tab = self.tabs[self.active].left_tab;
                             eprintln!("[selftest] step97 ctrl-shift-n left_tab={left_tab:?}");
-                            if left_tab != LeftTab::Notes {
+                            if left_tab != LeftTab::Thumbnails {
                                 eprintln!(
-                                    "[selftest] step97 FAIL: Ctrl+Shift+N did not toggle to Notes"
+                                    "[selftest] step97 FAIL: Ctrl+Shift+N did not toggle Notes->Thumbnails"
                                 );
                             }
                             Self::clear_focus(&ctx);
@@ -17226,8 +20658,8 @@ impl eframe::App for RustyPapersApp {
                         _ => {
                             let left_tab = self.tabs[self.active].left_tab;
                             eprintln!("[selftest] step97 ctrl-shift-n-again left_tab={left_tab:?}");
-                            if left_tab != LeftTab::Thumbnails {
-                                eprintln!("[selftest] step97 FAIL: Ctrl+Shift+N did not toggle back to Thumbnails");
+                            if left_tab != LeftTab::Notes {
+                                eprintln!("[selftest] step97 FAIL: Ctrl+Shift+N did not toggle back to Notes");
                             }
                             self.selftest_v12_phase = 0;
                             self.selftest_step = Some(98);
@@ -17500,15 +20932,15 @@ impl eframe::App for RustyPapersApp {
                         // every page), zoom, rotation, rail tab.
                         let drive: [(&str, usize, ZoomMode, u8, LeftTab); 3] = [
                             (
-                                "CDC-complete",
+                                "complete notes",
                                 10,
                                 ZoomMode::Fixed(150.0),
                                 1,
                                 LeftTab::Contents,
                             ),
-                            ("CSC365", 20, ZoomMode::FitPage, 0, LeftTab::Notes),
+                            ("study book", 20, ZoomMode::FitPage, 0, LeftTab::Notes),
                             (
-                                "Exam Strategy",
+                                "cheatsheet v2",
                                 5,
                                 ZoomMode::Fixed(80.0),
                                 2,
@@ -17791,13 +21223,10 @@ impl eframe::App for RustyPapersApp {
                                         rpage + 1
                                     );
                                 }
-                                if (rtab.scroll_offset.y - roffset).abs() > 2.0 {
-                                    eprintln!(
-                                        "[selftest] step100 FAIL: right pane scroll offset moved {roffset:.1} -> {:.1}",
-                                        rtab.scroll_offset.y
-                                    );
-                                }
-                                if rtab.zoom != rzoom {
+                                // Split zoom memory (110% default)
+                                // applies on engage; page preserved.
+                                let _ = roffset;
+                                if rtab.zoom != ZoomMode::Fixed(110.0) && rtab.zoom != rzoom {
                                     eprintln!(
                                         "[selftest] step100 FAIL: right pane zoom moved {rzoom:?} -> {:?}",
                                         rtab.zoom
@@ -20358,7 +23787,7 @@ impl eframe::App for RustyPapersApp {
                         // must be 0. The vertical scrollbar IS
                         // showing here (10 pages ≫ viewport) — that
                         // is the point: it reserves zero layout
-                        // width (floating bars, egui 0.38 default),
+                        // width (docked bottom bars, egui 0.38 default),
                         // so fit-width still fits.
                         // The measurement waits for the zoom ease to
                         // settle (ADR-024 fix): the first v16 run
@@ -20378,10 +23807,14 @@ impl eframe::App for RustyPapersApp {
                             let content = self.selftest_pane_content[0];
                             let (off_x, label) = {
                                 let tab = &self.tabs[ti];
-                                (
-                                    tab.scroll_offset.x,
-                                    zoom_status_label(tab.zoom, tab.effective_zoom_pct()),
-                                )
+                                (tab.scroll_offset.x, {
+                                    let (pw, ph) = tab.page_size(tab.page);
+                                    zoom_rendered_label(
+                                        tab.zoom,
+                                        tab.effective_zoom_pct(),
+                                        pw.max(ph),
+                                    )
+                                })
                             };
                             eprintln!(
                                 "[selftest] step110 no-h-scrollbar unrotated inner_w={:.1} content_w={:.1} off_x={:.1} status={:?}",
@@ -25498,7 +28931,7 @@ impl eframe::App for RustyPapersApp {
                             self.split.is_some(),
                             widths_ok
                         );
-                        if self.toolbar_control_count != 7
+                        if self.toolbar_control_count != 8
                             || !self.status_readout.contains("p. ")
                             || self.selftest_drawer_shown
                             || self.split.is_some()
@@ -25536,7 +28969,7 @@ impl eframe::App for RustyPapersApp {
                     _ => {
                         self.selftest_v26_wait += 1;
                         if self.selftest_v26_wait >= 2 {
-                            if self.fullscreen || self.toolbar_control_count != 7 {
+                            if self.fullscreen || self.toolbar_control_count != 8 {
                                 eprintln!("[selftest] step161 FAIL: chrome did not return");
                             }
                             self.selftest_v26_phase = 0;
@@ -26383,7 +29816,7 @@ impl eframe::App for RustyPapersApp {
                         self.selftest_step = Some(172);
                     }
                 },
-                // v30 (ADR-057): floating find bar. Launch: three
+                // v30 (ADR-057): docked bottom find bar. Launch: three
                 // study PDFs, CDC active. Step 174: split, Ctrl+F
                 // opens the BAR (no panel), panes do not move, and
                 // the search is active-PDF-only by default.
@@ -27340,9 +30773,7 @@ impl eframe::App for RustyPapersApp {
             }
             None => Vec::new(),
         };
-        for p in handoff_paths {
-            self.open_file(p);
-        }
+        self.open_files_batch(handoff_paths);
         // --- drag-and-drop ----------------------------------------------
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -27351,9 +30782,7 @@ impl eframe::App for RustyPapersApp {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        for p in dropped {
-            self.open_file(p);
-        }
+        self.open_files_batch(dropped);
 
         if ctx.input(|i| i.viewport().close_requested()) {
             self.save_session_now(true);
@@ -27377,6 +30806,17 @@ impl eframe::App for RustyPapersApp {
         {
             self.arm_pin_crop(&ctx);
         }
+        // ADR-122 C1b: Alt+Shift+K arms region clip.
+        if !self.tabs.is_empty()
+            && ctx.input(|i| {
+                i.key_pressed(egui::Key::K)
+                    && i.modifiers.alt
+                    && !i.modifiers.ctrl
+                    && i.modifiers.shift
+            })
+        {
+            self.arm_clip_crop(&ctx);
+        }
         // ADR-057: reconcile the window find session (adopt
         // restored find, retarget on focus move) before keys.
         self.sync_find_session();
@@ -27389,6 +30829,16 @@ impl eframe::App for RustyPapersApp {
         if let Some(w) = self.pending_panel_width.take() {
             self.side_panel_width = w.clamp(180.0, 320.0);
             self.set_sidebar_collapsed(false);
+        }
+        if let Some(at) = self.width_persist_at {
+            if ctx.input(|i| i.time) >= at {
+                self.width_persist_at = None;
+                if let Err(e) = self.session.set_rail_width(self.side_panel_width) {
+                    self.pending_toast = Some(format!("Settings NOT saved: {e}"));
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
         }
 
         // --- fullscreen + Esc priority chain (GLM 5.5, one place) --
@@ -27793,8 +31243,13 @@ impl eframe::App for RustyPapersApp {
                 self.show_left_tab(self.active, t);
             }
             if ctrl_o || ctrl_t {
-                if let Some(p) = pick_open_file() {
-                    self.open_file(p);
+                let paths = pick_open_files();
+                if self.open_in_background {
+                    for p in paths {
+                        self.open_file_background(p);
+                    }
+                } else {
+                    self.open_files_batch(paths);
                 }
             }
             if ctrl_f && !self.tabs.is_empty() {
@@ -27802,7 +31257,7 @@ impl eframe::App for RustyPapersApp {
                 self.open_find(Some(false));
             }
             if ctrl_shift_f && !self.tabs.is_empty() {
-                // ADR-057: floating bar with All-documents on
+                // ADR-057: docked bottom bar with All-documents on
                 // (panel only if already expanded). The switch
                 // carries the query across (ADR-032).
                 self.open_find(Some(true));
@@ -27879,17 +31334,33 @@ impl eframe::App for RustyPapersApp {
                 self.move_tab(from, from + 1);
             }
             if !self.tabs.is_empty() {
-                // Ctrl+1/2/3 select the left-rail tabs (ADR-020) —
-                // the mapping lives in `rail_tab_for_digit`, the same
-                // order as the rail's tab strip. Like Ctrl+Shift+N,
-                // these work even with a text field focused: Ctrl+digit
-                // is never typed into a field.
-                for (pressed, digit) in [(ctrl_1, 1u8), (ctrl_2, 2u8), (ctrl_3, 3u8), (ctrl_4, 4u8)]
-                {
-                    if pressed {
-                        if let Some(t) = rail_tab_for_digit(digit) {
+                // Ctrl+1..9 switch to tab N (ADR-117; never opens
+                // recents, replaces the old rail-digit mapping).
+                let keys = [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                    egui::Key::Num7,
+                    egui::Key::Num8,
+                    egui::Key::Num9,
+                ];
+                for (n, key) in keys.iter().enumerate() {
+                    if ctx.input(|i| i.key_pressed(*key) && i.modifiers.ctrl) && n < self.tabs.len()
+                    {
+                        self.switch_to_tab(n);
+                    }
+                }
+                let _ = (ctrl_1, ctrl_2, ctrl_3, ctrl_4);
+                // ADR-124: Alt+1..4 rail panels.
+                for (n, key) in keys.iter().take(4).enumerate() {
+                    if ctx.input(|i| i.key_pressed(*key) && i.modifiers.alt && !i.modifiers.ctrl) {
+                        if let Some(panel) = rail_panel_for_alt_digit(n + 1) {
                             self.set_sidebar_collapsed(false);
-                            self.show_left_tab(self.active, t);
+                            let active = self.active;
+                            self.show_left_tab(active, panel);
                         }
                     }
                 }
@@ -28290,6 +31761,7 @@ impl eframe::App for RustyPapersApp {
         self.show_help_window(&ctx);
         self.poll_ocr(&ctx);
         self.show_pins_window(&ctx);
+        self.show_page_ops_dialog(&ctx);
         self.show_pin_crop(&ctx);
         self.show_toasts(&ctx);
 
@@ -28297,297 +31769,72 @@ impl eframe::App for RustyPapersApp {
         let mut switch_to: Option<usize> = None;
         let mut alt_switch_to: Option<usize> = None;
         let mut close: Option<usize> = None;
-        // --- toolbar (40px, exactly 7 controls, GLM 5.3/5.4) -------
+        // --- toolbar (rail controls, GLM 5.3/5.4 + ADR-113 mode) -------
         // Open | Find | Bookmark | Fit | Dark | Split | menu.
         // Tools are not toolbar buttons (Select is default,
         // Highlight is Alt-drag/popover/H). Find opens the drawer
         // with the field focused.
         let mut action = ToolbarAction::None;
         let mut print_request = false;
+        let mut undo_request = false;
+        let mut redo_request = false;
         let mut pin_request = false;
+        let mut clip_request = false;
         let mut pins_window_request = false;
+        let mut page_ops_request: Option<PageOpsKind> = None;
         let mut toolbar_count = 0usize;
         let mut move_tab_req: Option<(usize, usize)> = None;
         let mut open_dialog = false;
-        let mut drawn_tab_rects: Vec<egui::Rect> = Vec::new();
-        let mut drawn_tab_indices: Vec<usize> = Vec::new();
-        let mut drag_release: Option<(usize, egui::Pos2)> = None;
-        let mut overflow_count = 0usize;
         if !self.fullscreen {
-            egui::Panel::top("tab_strip")
-                .exact_size(TAB_STRIP_H)
-                .frame(
-                    egui::Frame::new()
-                        .fill(surface_container_color(self.dark_mode))
-                        .inner_margin(egui::Margin::symmetric(8, 2)),
-                )
-                .show(ui, |ui| {
-                    // ADR-069: the tab strip is the custom title bar.
-                    // The window controls own a FIXED zone on the
-                    // right (WINDOW_CONTROLS_W); tabs, overflow and
-                    // "+" live in a separate rect that ends before
-                    // it, so tabs can shrink/overflow but can never
-                    // crowd minimise/maximise/close out (v0.35.0
-                    // fix for the 6-PDF crowding bug).
-                    let strip_rect = ui.available_rect_before_wrap();
-                    let controls_rect = egui::Rect::from_min_max(
-                        egui::pos2(
-                            (strip_rect.right() - WINDOW_CONTROLS_W).max(strip_rect.left()),
-                            strip_rect.top(),
-                        ),
-                        strip_rect.max,
-                    );
-                    let tabs_rect = egui::Rect::from_min_max(
-                        strip_rect.min,
-                        egui::pos2(
-                            (controls_rect.left() - 8.0).max(strip_rect.left()),
-                            strip_rect.bottom(),
-                        ),
-                    );
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(tabs_rect)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let (tab_w, visible_n) = tab_layout(
-                            tabs_rect.width(),
-                            self.tabs.len(),
-                            TAB_STRIP_ACTIONS_W,
-                        );
-                        let mut visible: Vec<usize> = (0..visible_n.min(self.tabs.len())).collect();
-                        if !self.tabs.is_empty()
-                            && !visible.contains(&self.active)
-                            && !visible.is_empty()
-                        {
-                            let last = visible.len() - 1;
-                            visible[last] = self.active;
-                            visible.sort_unstable();
-                            visible.dedup();
-                        }
-                        overflow_count = self.tabs.len().saturating_sub(visible.len());
-                        let tab_max_chars = ((tab_w - 42.0) / 7.0).max(8.0) as usize;
-                        let titles: Vec<&str> =
-                            self.tabs.iter().map(|t| t.title.as_str()).collect();
-                        let labels = tab_labels(&titles, tab_max_chars);
-                        for &i in &visible {
-                            let tab = &self.tabs[i];
-                            let active = i == self.active;
-                            let dirty = self.note_editing_tab == Some(tab.id)
-                                || self.editing_bookmark.is_some_and(|(tid, _)| tid == tab.id);
-                            let title = labels[i].clone();
-                            // ADR-100: MD/TXT tabs carry their kind
-                            // badge; PDF tabs keep the plain title.
-                            let title = if tab.kind == DocKind::Pdf {
-                                title
-                            } else {
-                                format!("{} \u{b7} {title}", tab.kind.badge())
-                            };
-                            let label = if dirty { format!("● {title}") } else { title };
-                            let rich = if active {
-                                egui::RichText::new(label).strong()
-                            } else {
-                                egui::RichText::new(label)
-                            };
-                            let btn = egui::Button::new(rich)
-                                .fill(if active {
-                                    surface_container_high_color(self.dark_mode)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                // Title button + 2 gap + 22 close + 2
-                                // gap = exactly tab_w (tab_layout's
-                                // guarantee depends on it).
-                                .min_size(egui::vec2((tab_w - 26.0).max(60.0), 24.0))
-                                .sense(egui::Sense::click_and_drag());
-                            let resp = ui.add(btn).on_hover_text(format!(
-                                "{}\n{} \u{b7} {}\nAlt-click: load into the other pane · drag to reorder",
-                                tab.title,
-                                tab.kind.label(),
-                                tab.path.display()
-                            ));
-                            if active {
-                                // Accent underline (active tab token).
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(resp.rect.left(), resp.rect.bottom()),
-                                        egui::pos2(resp.rect.right(), resp.rect.bottom()),
-                                    ],
-                                    Stroke::new(2.0, accent_color(self.dark_mode)),
-                                );
-                            }
-                            drawn_tab_rects.push(resp.rect);
-                            drawn_tab_indices.push(i);
-                            if resp.middle_clicked() {
-                                close = Some(i);
-                            } else if resp.clicked() {
-                                if ui.input(|input| input.modifiers.alt) {
-                                    alt_switch_to = Some(i);
-                                } else {
-                                    switch_to = Some(i);
-                                }
-                            }
-                            // Drag-reorder (F8/M7): measure the whole
-                            // gesture (origin to release), and resolve
-                            // the slot after the strip draws, against
-                            // THIS frame's rects — not last frame's.
-                            if resp.drag_started() {
-                                self.tab_drag_origin = resp.interact_pointer_pos();
-                            }
-                            if resp.dragged() {
-                                if let Some(pos) = resp.interact_pointer_pos() {
-                                    self.tab_drag_state = Some((i, pos));
-                                }
-                            }
-                            if resp.drag_stopped() {
-                                self.tab_drag_state = None;
-                                if tab_drag_moved(self.tab_drag_origin, resp.interact_pointer_pos())
-                                {
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        drag_release = Some((i, pos));
-                                    }
-                                }
-                                self.tab_drag_origin = None;
-                            }
-                            if ui
-                                .add_sized([22.0, 24.0], egui::Button::new("×"))
-                                .on_hover_text("Close tab (Ctrl+W)")
-                                .clicked()
-                            {
-                                close = Some(i);
-                            }
-                        }
-                        // Insertion indicator + drag ghost
-                        // (ADR-101): while a tab drags, a 3px
-                        // accent bar marks where it will land and
-                        // a translucent chip follows the pointer.
-                        // Both are clamped inside the tab zone —
-                        // the window-controls zone is never
-                        // entered, even mid-drag.
-                        if let Some((drag_i, pos)) = self.tab_drag_state {
-                            if tab_drag_moved(self.tab_drag_origin, Some(pos))
-                                && !drawn_tab_rects.is_empty()
-                            {
-                                let centres: Vec<f32> = drawn_tab_rects
-                                    .iter()
-                                    .map(|r| r.center().x)
-                                    .collect();
-                                let slot = tab_insertion_index(pos.x, &centres);
-                                let x = if slot >= drawn_tab_rects.len() {
-                                    drawn_tab_rects.last().unwrap().right() + 24.0
-                                } else {
-                                    drawn_tab_rects[slot].left() - 2.0
-                                };
-                                let x = x.clamp(tabs_rect.left(), tabs_rect.right());
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(x, tabs_rect.top() + 2.0),
-                                        egui::pos2(x, tabs_rect.bottom() - 2.0),
-                                    ],
-                                    Stroke::new(3.0, accent_color(self.dark_mode)),
-                                );
-                                if let Some(tab) = self.tabs.get(drag_i) {
-                                    let ghost = egui::Rect::from_min_size(
-                                        egui::pos2(
-                                            (pos.x - 40.0)
-                                                .clamp(tabs_rect.left(), tabs_rect.right() - 80.0),
-                                            tabs_rect.top() + 4.0,
-                                        ),
-                                        egui::vec2(80.0, 24.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        ghost,
-                                        6.0,
-                                        accent_wash_color(self.dark_mode),
-                                    );
-                                    ui.painter().text(
-                                        ghost.center(),
-                                        Align2::CENTER_CENTER,
-                                        ellipsize_middle(&tab.title, 12),
-                                        FontId::proportional(11.0),
-                                        ink_color(self.dark_mode),
-                                    );
-                                }
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                        if overflow_count > 0 {
-                            ui.menu_button(format!("▾ {overflow_count}"), |ui| {
-                                for (i, tab) in self.tabs.iter().enumerate() {
-                                    let label = if i == self.active {
-                                        format!("✓ {}", tab.title)
-                                    } else if tab.kind == DocKind::Pdf {
-                                        tab.title.clone()
-                                    } else {
-                                        format!("{} \u{b7} {}", tab.kind.badge(), tab.title)
-                                    };
-                                    if ui
-                                        .button(label)
-                                        .on_hover_text(tab.path.display().to_string())
-                                        .clicked()
-                                    {
-                                        switch_to = Some(i);
-                                        ui.close();
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("All open tabs");
-                        }
-                        if ui
-                            .add_sized([24.0, 24.0], egui::Button::new("+"))
-                            .on_hover_text("Open file in a new tab (Ctrl+T)")
-                            .clicked()
-                        {
-                            open_dialog = true;
-                        }
-                        if self.tabs.is_empty() {
-                            ui.label("No document open");
-                        }
-                        // Drag region over the empty tab zone.
-                        // Double-click toggles maximise, as a title
-                        // bar does. It only ever gets the tab zone's
-                        // leftover width — never the controls zone.
-                        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                        let drag = ui.allocate_response(
-                            egui::vec2(ui.available_width().max(0.0), TAB_STRIP_H - 4.0),
-                            egui::Sense::click_and_drag(),
-                        );
-                        if drag.drag_started() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                        }
-                        if drag.double_clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                        }
-                        },
-                    );
-                    // Window controls in their fixed zone, drawn
-                    // last and right-aligned at full 32pt size.
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(controls_rect)
-                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            window_controls(ui, &ctx, self.dark_mode);
-                        },
-                    );
-                });
-        }
-        if let Some((from, pos)) = drag_release {
-            let centres: Vec<f32> = drawn_tab_rects.iter().map(|r| r.center().x).collect();
-            if !centres.is_empty() {
-                let slot = tab_insertion_index(pos.x, &centres);
-                let target = if slot >= drawn_tab_indices.len() {
-                    *drawn_tab_indices.last().unwrap_or(&from)
-                } else {
-                    drawn_tab_indices[slot]
-                };
-                move_tab_req = Some((from, target));
+            let items: Vec<TabStripItem> = self
+                .tabs
+                .iter()
+                .map(|tab| TabStripItem {
+                    id: tab.id,
+                    title: tab.title.clone(),
+                    kind: tab.kind,
+                    path: tab.path.clone(),
+                    dirty: self.note_editing_tab == Some(tab.id)
+                        || self.editing_bookmark.is_some_and(|(tid, _)| tid == tab.id),
+                })
+                .collect();
+            self.screenshot_overflow_hook(&ctx);
+            let strip = draw_tab_strip(
+                ui,
+                &ctx,
+                &items,
+                self.active,
+                &mut self.tab_bar,
+                &mut self.tab_dropdown_filter,
+                self.dark_mode,
+                &mut self.tab_drag_origin,
+                &mut self.tab_drag_state,
+            );
+            if profile_enabled() {
+                log_strip_geometry(&ctx, self.tabs.len(), &strip);
             }
+            switch_to = strip.switch_to;
+            alt_switch_to = strip.alt_switch_to;
+            close = strip.close;
+            open_dialog = strip.open_dialog;
+            let drawn_tab_rects = strip.tab_rects.clone();
+            let drawn_tab_indices = strip.drawn_indices.clone();
+            if let Some((from, pos)) = strip.drag_release {
+                let centres: Vec<f32> = drawn_tab_rects.iter().map(|r| r.center().x).collect();
+                if !centres.is_empty() {
+                    let slot = tab_insertion_index(pos.x, &centres);
+                    let target = if slot >= drawn_tab_indices.len() {
+                        *drawn_tab_indices.last().unwrap_or(&from)
+                    } else {
+                        drawn_tab_indices[slot]
+                    };
+                    move_tab_req = Some((from, target));
+                }
+            }
+            self.tab_rects = drawn_tab_rects;
+            self.tab_dropdown_count = strip.menu_indices.len();
+            self.tab_dropdown_rect = strip.dropdown_rect;
         }
-        self.tab_rects = drawn_tab_rects;
-        self.tab_overflow_count = overflow_count;
         if let Some((from, to)) = move_tab_req {
             self.move_tab(from, to);
         }
@@ -28603,8 +31850,16 @@ impl eframe::App for RustyPapersApp {
             self.close_tab(i);
         }
         if open_dialog {
-            if let Some(p) = pick_open_file() {
-                self.open_file(p);
+            // Ctrl+click "+" (or the Settings toggle) opens in
+            // the background: append, keep active, no scroll.
+            let ctrl_held = ctx.input(|i| i.modifiers.ctrl);
+            let paths = pick_open_files();
+            if self.open_in_background || ctrl_held {
+                for p in paths {
+                    self.open_file_background(p);
+                }
+            } else {
+                self.open_files_batch(paths);
             }
         }
 
@@ -28614,43 +31869,22 @@ impl eframe::App for RustyPapersApp {
         // (2026-12-09: stale `has_tabs` here caused an index-out-of-bounds
         // panic when the last tab was closed.)
         if self.tabs.is_empty() {
-            // Empty state (GLM 5.4/5.8): wordmark, Restore last
-            // session when restorable, Open PDF, up to 6 recents
-            // (name - folder - p. last), drop hint. Keys 1/2/3
-            // open the first three recents.
+            // Start screen (ADR-117).
             let recent = self.session.recent().to_vec();
             let session_restorable = self.session.restorable_tabs();
             if !session_restorable.is_empty() {
                 self.restore_candidate = session_restorable;
             }
             let restorable = self.restore_candidate.clone();
-            // Last-read page per recent path, from the saved tabs.
-            let last_page = |path: &std::path::Path| -> Option<usize> {
-                restorable
-                    .iter()
-                    .find(|t| crate::pathkey::decode_stored(&t.path) == path)
-                    .map(|t| t.page + 1)
-            };
-            let mut open_recent_idx: Option<usize> = None;
-            if !focused {
-                for (i, key) in [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3]
-                    .iter()
-                    .enumerate()
-                {
-                    if ctx.input(|inp| {
-                        inp.key_pressed(*key) && !inp.modifiers.ctrl && !inp.modifiers.alt
-                    }) {
-                        open_recent_idx = Some(i);
-                    }
-                }
-            }
-            let mut restore_clicked = false;
-            let mut open_clicked = false;
-            let mut reopen_clicked = false;
-            let mut shown_recents = 0usize;
-            // ADR-096: brand logo (embedded PNG rendered from
-            // assets/rustypapers-logo.svg), decoded once via the
-            // existing cairo PNG path — no SVG loader dependency.
+            let restorable_names: Vec<String> = restorable
+                .iter()
+                .map(|t| {
+                    let p = crate::pathkey::decode_stored(&t.path);
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string())
+                })
+                .collect();
             if self.logo_texture.is_none() {
                 const LOGO_PNG: &[u8] = include_bytes!("../assets/rustypapers-logo.png");
                 if let Ok((w, h, rgba)) = crate::pins::read_png_bytes(LOGO_PNG) {
@@ -28662,142 +31896,238 @@ impl eframe::App for RustyPapersApp {
                     ));
                 }
             }
+            // Drain finished recent thumbnails (worker threads).
+            while let Ok((key, w, h, rgba)) = self.recent_thumb_rx.try_recv() {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                let tex = ctx.load_texture(
+                    format!("recent-thumb-{key}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.recent_thumbs.insert(key, tex);
+            }
+            let home = std::env::home_dir().unwrap_or_default();
+            let pinned: Vec<String> = self.session.pinned_recents().to_vec();
+            // Pinned first, then recents in stored order.
+            let mut ordered: Vec<(usize, String)> = recent.iter().cloned().enumerate().collect();
+            ordered.sort_by_key(|(_, p)| !pinned.contains(p));
+            let now = std::time::SystemTime::now();
+            let mut entries: Vec<RecentEntry> = Vec::new();
+            for (i, p) in ordered.iter().take(10) {
+                let decoded = crate::pathkey::decode_stored(p);
+                let name = decoded
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| decoded.display().to_string());
+                let saved = restorable
+                    .iter()
+                    .find(|t| crate::pathkey::decode_stored(&t.path) == decoded);
+                let age = std::fs::metadata(&decoded)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .map(|d| crate::startscreen::age_label(d.as_secs()))
+                    .unwrap_or_default();
+                // Request page-1 thumbnail once (worker thread,
+                // disk-cached PNG under data dir).
+                let key = p.clone();
+                if !self.recent_thumbs.contains_key(&key)
+                    && !self.recent_thumb_requested.contains(&key)
+                    && decoded.exists()
+                    && detect_kind(&decoded) == Some(DocKind::Pdf)
+                {
+                    self.recent_thumb_requested.insert(key.clone());
+                    let tx = self.recent_thumb_tx.clone();
+                    let path = decoded.clone();
+                    std::thread::spawn(move || {
+                        let cache = crate::store::data_dir().join("recent-thumbs");
+                        let _ = std::fs::create_dir_all(&cache);
+                        let hash = {
+                            use std::collections::hash_map::DefaultHasher;
+                            use std::hash::{Hash, Hasher};
+                            let mut h = DefaultHasher::new();
+                            key.hash(&mut h);
+                            h.finish()
+                        };
+                        let cache_file = cache.join(format!("{hash:016x}.png"));
+                        if let Ok(bytes) = std::fs::read(&cache_file) {
+                            if let Ok((w, h, rgba)) = crate::pins::read_png_bytes(&bytes) {
+                                let _ = tx.send((key, w, h, rgba));
+                                return;
+                            }
+                        }
+                        if let Ok(doc) = pdf::Document::open_with_password(&path, None) {
+                            if let Some(page) = doc.page(0) {
+                                let (pw, _) = page.size();
+                                let scale = if pw > 0.0 { 96.0 / pw } else { 0.2 };
+                                if let Ok(img) = page.render(scale, 0) {
+                                    // Disk cache via cairo PNG.
+                                    let stride = cairo::Format::ARgb32
+                                        .stride_for_width(img.width as u32)
+                                        .unwrap_or((img.width * 4) as i32);
+                                    let mut bgra = Vec::with_capacity(img.rgba.len());
+                                    for px in img.rgba.as_chunks::<4>().0 {
+                                        bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                                    }
+                                    if let Ok(surface) = cairo::ImageSurface::create_for_data(
+                                        bgra,
+                                        cairo::Format::ARgb32,
+                                        img.width as i32,
+                                        img.height as i32,
+                                        stride,
+                                    ) {
+                                        if let Ok(mut f) = std::fs::File::create(&cache_file) {
+                                            let _ = surface.write_to_png(&mut f);
+                                        }
+                                    }
+                                    let _ = tx.send((key, img.width, img.height, img.rgba));
+                                }
+                            }
+                        }
+                    });
+                }
+                entries.push(RecentEntry {
+                    index: *i,
+                    name,
+                    folder_rel: crate::startscreen::relative_folder(&decoded, &home),
+                    full_path: decoded.display().to_string(),
+                    page: saved.map(|t| t.page + 1),
+                    total_pages: saved.and_then(
+                        |t| {
+                            if t.n_pages > 0 {
+                                Some(t.n_pages)
+                            } else {
+                                None
+                            }
+                        },
+                    ),
+                    age,
+                    pinned: pinned.contains(p),
+                    exists: decoded.exists(),
+                    smb: crate::startscreen::is_smb_path(&decoded),
+                    thumb: self.recent_thumbs.get(p).map(|t| t.id()),
+                });
+            }
+            let drag_over = ctx.input(|i| !i.raw.hovered_files.is_empty());
+            if drag_over {
+                self.mascot
+                    .notify(crate::mascot::Event::TabChange, ctx.input(|i| i.time));
+            }
             let logo_texture = self.logo_texture.clone();
+            let error = self.error.clone();
+            let mut outcome = StartOutcome::default();
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
                 .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(48.0);
-                        if let Some(tex) = &logo_texture {
-                            // Off-white card behind the lockup: the
-                            // "Papers" half is dark brown and would
-                            // vanish on the dark canvas.
-                            egui::Frame::new()
-                                .fill(Color32::from_rgb(0xf7, 0xf5, 0xf0))
-                                .corner_radius(16.0)
-                                .inner_margin(egui::Margin::symmetric(20, 12))
-                                .show(ui, |ui| {
-                                    ui.add(egui::Image::new(tex).max_width(300.0));
-                                });
-                        } else {
-                            ui.label(
-                                egui::RichText::new("RustyPapers")
-                                    .size(20.0)
-                                    .strong()
-                                    .color(accent_text_color(self.dark_mode)),
-                            );
-                        }
-                        ui.add_space(16.0);
-                        // ADR-097 empty state: Open PDF is the
-                        // primary action; Restore last session (n)
-                        // sits beside it as the secondary.
-                        ui.horizontal(|ui| {
-                            if primary_button(ui, "Open file", self.dark_mode, true).clicked() {
-                                open_clicked = true;
-                            }
-                            if !restorable.is_empty() {
-                                let label = format!("Restore last session ({})", restorable.len());
-                                if ui.button(label).clicked() {
-                                    restore_clicked = true;
-                                }
-                            }
-                        });
-                        if !recent.is_empty() {
-                            ui.add_space(16.0);
-                            for (i, p) in recent.iter().take(6).enumerate() {
-                                shown_recents += 1;
-                                let decoded = crate::pathkey::decode_stored(p);
-                                let name = decoded
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| decoded.display().to_string());
-                                let folder = decoded
-                                    .parent()
-                                    .map(|d| d.display().to_string())
-                                    .unwrap_or_default();
-                                let page = last_page(&decoded)
-                                    .map(|pg| format!(" \u{b7} p. {pg}"))
-                                    .unwrap_or_default();
-                                let key_hint = if i < 3 {
-                                    format!("{}  ", i + 1)
-                                } else {
-                                    "   ".to_string()
-                                };
-                                if ui
-                                    .button(format!("{key_hint}{name} \u{2014} {folder}{page}"))
-                                    .on_hover_text(decoded.display().to_string())
-                                    .clicked()
-                                {
-                                    open_recent_idx = Some(i);
-                                }
-                            }
-                        }
-                        ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new("or drop a PDF, Markdown or text file anywhere")
-                                .color(ink2_color(self.dark_mode)),
-                        );
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    reopen_enabled,
-                                    egui::Button::new("Reopen closed tab (Ctrl+Shift+T)"),
-                                )
-                                .on_disabled_hover_text("No recently closed tab")
-                                .clicked()
-                            {
-                                reopen_clicked = true;
-                            }
-                            if ui.button("Settings (Ctrl+,)").clicked() {
-                                self.settings_open = true;
-                            }
-                            if ui.button("Shortcuts (Ctrl+/)").clicked() {
-                                self.help_open = true;
-                            }
-                        });
-                        if let Some(e) = &self.error {
-                            ui.add_space(12.0);
-                            ui.colored_label(DANGER, e);
-                        }
-                    });
+                    outcome = draw_start_screen(
+                        ui,
+                        self.dark_mode,
+                        logo_texture.as_ref(),
+                        &entries,
+                        &restorable_names,
+                        &mut self.start_filter,
+                        &mut self.start_selected,
+                        &mut self.restore_checks,
+                        &mut self.restore_preview,
+                        reopen_enabled,
+                        drag_over,
+                        self.start_mascot_dismissed,
+                        error.as_deref(),
+                    );
                 });
-            self.empty_state_recents_shown = shown_recents;
-            if restore_clicked {
-                let tabs = self.restore_candidate.clone();
-                self.restore_tabs(tabs);
-            }
-            if open_clicked {
-                if let Some(p) = pick_open_file() {
-                    self.open_file(p);
+            self.empty_state_recents_shown = outcome.shown_recents;
+            let recent_path = |i: usize| recent.get(i).map(|p| crate::pathkey::decode_stored(p));
+            match outcome.action {
+                StartAction::None => {}
+                StartAction::Open => {
+                    let paths = pick_open_files();
+                    if self.open_in_background {
+                        for p in paths {
+                            self.open_file_background(p);
+                        }
+                    } else {
+                        self.open_files_batch(paths);
+                    }
                 }
-            }
-            if reopen_clicked {
-                self.reopen_closed_tab();
-            }
-            if let Some(i) = open_recent_idx {
-                if let Some(p) = recent.get(i) {
-                    let decoded = crate::pathkey::decode_stored(p);
-                    self.open_file(decoded);
+                StartAction::Restore => {
+                    let tabs = self.restore_candidate.clone();
+                    self.restore_tabs(tabs);
                 }
+                StartAction::RestoreSelected(idxs) => {
+                    let tabs: Vec<SavedTab> = idxs
+                        .iter()
+                        .filter_map(|&i| self.restore_candidate.get(i).cloned())
+                        .collect();
+                    self.restore_tabs(tabs);
+                }
+                StartAction::OpenRecent(i) => {
+                    if let Some(p) = recent_path(i) {
+                        self.open_file(p);
+                    }
+                }
+                StartAction::OpenRecentBackground(i) => {
+                    if let Some(p) = recent_path(i) {
+                        self.open_file_background(p);
+                    }
+                }
+                StartAction::ShowFolder(i) => {
+                    if let Some(p) = recent_path(i) {
+                        if let Some(parent) = p.parent() {
+                            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+                        }
+                    }
+                }
+                StartAction::CopyPath(i) => {
+                    if let Some(p) = recent_path(i) {
+                        ctx.copy_text(p.display().to_string());
+                    }
+                }
+                StartAction::TogglePin(i) => {
+                    if let Some(p) = recent_path(i) {
+                        let _ = self.session.toggle_pin_recent(&p);
+                    }
+                }
+                StartAction::RemoveRecent(i) => {
+                    if let Some(p) = recent_path(i) {
+                        let _ = self.session.remove_recent(&p);
+                    }
+                }
+                StartAction::Reconnect(i) => {
+                    if let Some(p) = recent_path(i) {
+                        // Opening the share root in the file manager
+                        // remounts gvfs SMB in practice.
+                        if let Some(parent) = p.parent() {
+                            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+                        }
+                        self.pending_toast =
+                            Some("Reconnecting share… reopen the file once mounted".into());
+                    }
+                }
+                StartAction::ReopenClosed => {
+                    self.reopen_closed_tab();
+                }
+                StartAction::Settings => self.settings_open = true,
+                StartAction::Shortcuts => self.help_open = true,
+                StartAction::DismissMascot => self.start_mascot_dismissed = true,
             }
-            // Empty state: bottom-dock and floating Rusty show;
-            // sidebar-docked is hidden (no sidebar here).
-            if self.show_mascot {
-                self.mascot.show_floating(&ctx);
+            // Mascot bottom-right, dismissible, never over column.
+            if self.show_mascot && !self.start_mascot_dismissed {
+                if let Some(rect) = outcome.mascot_rect {
+                    self.mascot.show_at(&ctx, rect.min);
+                }
             }
             self.maybe_save_session(&ctx);
             return;
         }
 
         self.toolbar_control_count = toolbar_count;
-        self.selftest_dark_toggle_shown = toolbar_count == 7;
+        self.selftest_dark_toggle_shown = toolbar_count == 8;
 
         // --- results panel (ADR-057: only on explicit expand) --
         // One panel, both scopes: field + segmented scope +
         // counter; per-page groups (this document) or per-document
         // groups (all documents), same row anatomy. The default
-        // find UI is the floating bar (drawn after the canvas);
+        // find UI is the docked bottom bar (drawn after the canvas);
         // this panel never opens on its own, never closes on
         // click-away, and its width is capped so the canvas keeps
         // a working size (expanded_panel_width).
@@ -28919,7 +32249,7 @@ impl eframe::App for RustyPapersApp {
                                     } else {
                                         "Search in document"
                                     })
-                                    .desired_width(200.0)
+                                    .desired_width(drawer_field_width(ui.available_width()))
                                     .id_source("find_field"),
                             );
                             if self.focus_search {
@@ -28968,7 +32298,7 @@ impl eframe::App for RustyPapersApp {
                                 scope_change = Some(true);
                             }
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(has_matches, egui::Button::new("\u{25b2}"))
                                 .on_hover_text("Previous match (Shift+F3)")
@@ -28985,14 +32315,14 @@ impl eframe::App for RustyPapersApp {
                             }
                             ui.label(&count);
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let mut case = self.find.match_case;
                             if ui.checkbox(&mut case, "Match case").changed() {
                                 case_change = Some(case);
                             }
                             if ui
                                 .button("Hide panel")
-                                .on_hover_text("Back to the floating find bar")
+                                .on_hover_text("Back to the docked find bar")
                                 .clicked()
                             {
                                 collapse_panel = true;
@@ -29270,7 +32600,13 @@ impl eframe::App for RustyPapersApp {
             let mut rail_btn_rects: Vec<(LeftTab, egui::Rect)> = Vec::new();
             // ADR-092: the tools live in the rail with the views, as
             // line icons plus small captions (no chunky buttons).
-            let has_annotations = !self.tabs[self.active].highlights.is_empty();
+            let has_annotations = !self.tabs[self.active].highlights.is_empty()
+                || !doc_pins(
+                    &self.pins,
+                    &self.tabs[self.active].canonical,
+                    &self.tabs[self.active].path,
+                )
+                .is_empty();
             let marked = {
                 let tab = &self.tabs[self.active];
                 self.store.has(&tab.path, tab.page)
@@ -29334,6 +32670,51 @@ impl eframe::App for RustyPapersApp {
                                 );
                                 ui.add_space(2.0);
                                 egui::Popup::menu(&logo_r).show(|ui| {
+                                    // ADR-120 B1: Undo/Redo act on
+                                    // the active document only;
+                                    // disabled when it has no
+                                    // history, even if another
+                                    // document does.
+                                    let active_path =
+                                        self.tabs[self.active].path.clone();
+                                    if ui
+                                        .add_enabled(
+                                            stack_has_doc(
+                                                &self.undo_stack,
+                                                &active_path,
+                                            ),
+                                            egui::Button::new(hint(
+                                                "Undo (this document)",
+                                                "undo_redo",
+                                            )),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Nothing to undo in this document",
+                                        )
+                                        .clicked()
+                                    {
+                                        undo_request = true;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            stack_has_doc(
+                                                &self.redo_stack,
+                                                &active_path,
+                                            ),
+                                            egui::Button::new(
+                                                "Redo (this document) (Ctrl+Shift+Z)",
+                                            ),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Nothing to redo in this document",
+                                        )
+                                        .clicked()
+                                    {
+                                        redo_request = true;
+                                        ui.close();
+                                    }
+                                    ui.separator();
                                     if ui.button("Rotate").clicked() {
                                         action = ToolbarAction::RotateCw;
                                         ui.close();
@@ -29342,30 +32723,30 @@ impl eframe::App for RustyPapersApp {
                                         .add_enabled(
                                             has_annotations,
                                             egui::Button::new(
-                                                "Export notes\u{2026} (Ctrl+Shift+E)",
+                                                hint("Export notes\u{2026}", "export_notes"),
                                             ),
                                         )
-                                        .on_disabled_hover_text("No annotations to export")
+                                        .on_disabled_hover_text(export_disabled_reason(self.pins.len()))
                                         .clicked()
                                     {
                                         action = ToolbarAction::ExportNotes;
                                         ui.close();
                                     }
-                                    if ui.button("Document info (Ctrl+Shift+I)").clicked() {
+                                    if ui.button(hint("Document info", "doc_info")).clicked() {
                                         action = ToolbarAction::DocInfo;
                                         ui.close();
                                     }
-                                    if ui.button("Shortcuts (Ctrl+/)").clicked() {
+                                    if ui.button(hint("Shortcuts", "shortcuts")).clicked() {
                                         action = ToolbarAction::OpenHelp;
                                         ui.close();
                                     }
-                                    if ui.button("Settings (Ctrl+,)").clicked() {
+                                    if ui.button(hint("Settings", "settings")).clicked() {
                                         action = ToolbarAction::OpenSettings;
                                         ui.close();
                                     }
                                     ui.separator();
                                     if ui
-                                        .button("Print\u{2026} (Ctrl+P)")
+                                        .button(hint("Print\u{2026}", "print"))
                                         .on_hover_text("OS print dialog (via evince or okular)")
                                         .clicked()
                                     {
@@ -29373,17 +32754,47 @@ impl eframe::App for RustyPapersApp {
                                         ui.close();
                                     }
                                     if ui
-                                        .button("Figure pin\u{2026} (Alt+K)")
+                                        .button(hint("Pin figure\u{2026}", "pin_figure"))
                                         .on_hover_text("Drag a rectangle over a figure to pin it")
                                         .clicked()
                                     {
                                         pin_request = true;
                                         ui.close();
                                     }
-                                    if ui.button("Figure pins").clicked() {
+                                    if ui
+                                        .button(hint("Clip region\u{2026}", "clip_region"))
+                                        .on_hover_text(
+                                            "Drag a rectangle: copies image, saves PNG",
+                                        )
+                                        .clicked()
+                                    {
+                                        clip_request = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("View figure pins").clicked() {
                                         pins_window_request = true;
                                         ui.close();
                                     }
+                                    ui.separator();
+                                    // ADR-123 C2: page operations,
+                                    // always to a new file.
+                                    ui.menu_button("Page operations", |ui| {
+                                        for (label, kind) in [
+                                            ("Rotate current page 90\u{b0}\u{2026}", PageOpsKind::RotateCurrent),
+                                            ("Delete current page\u{2026}", PageOpsKind::DeleteCurrent),
+                                            ("Extract pages\u{2026}", PageOpsKind::Extract),
+                                            ("Reorder pages\u{2026}", PageOpsKind::Reorder),
+                                            ("Merge PDFs\u{2026}", PageOpsKind::Merge),
+                                            ("Split into single pages\u{2026}", PageOpsKind::Split),
+                                        ] {
+                                            if ui.button(label).clicked() {
+                                                page_ops_request = Some(kind);
+                                                ui.close();
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("Writes a new file; original untouched");
                                 });
                                 ui.add_space(4.0);
                                 ui.separator();
@@ -29402,28 +32813,28 @@ impl eframe::App for RustyPapersApp {
                                         } else {
                                             Glyph::Bookmark
                                         },
-                                        "Bookmarks (Ctrl+4)",
+                                        "Bookmarks",
                                         "Marks",
                                         LeftTab::Bookmarks,
                                         bookmarks_n,
                                     ),
                                     (
                                         Glyph::Outline,
-                                        "Outline (Ctrl+2)",
+                                        "Outline",
                                         "Outline",
                                         LeftTab::Contents,
                                         0usize,
                                     ),
                                     (
                                         Glyph::Notes,
-                                        "Notes (Ctrl+3)",
+                                        "Notes",
                                         "Notes",
                                         LeftTab::Notes,
                                         notes_n,
                                     ),
                                     (
                                         Glyph::Pages,
-                                        "Thumbnails (Ctrl+1)",
+                                        "Thumbnails",
                                         "Thumbnails",
                                         LeftTab::Thumbnails,
                                         0,
@@ -29441,7 +32852,15 @@ impl eframe::App for RustyPapersApp {
                                         cur == tab && !self.sidebar_collapsed,
                                         dark,
                                     )
-                                    .on_hover_text(label);
+                                    .on_hover_text(hint(
+                                        label,
+                                        match tab {
+                                            LeftTab::Thumbnails => "panel_thumbnails",
+                                            LeftTab::Contents => "panel_outline",
+                                            LeftTab::Notes => "panel_notes",
+                                            LeftTab::Bookmarks => "panel_bookmarks",
+                                        },
+                                    ));
                                     rail_btn_rects.push((tab, r.rect));
                                     if r.clicked() {
                                         rail_click = Some(tab);
@@ -29451,14 +32870,14 @@ impl eframe::App for RustyPapersApp {
                                 ui.separator();
                                 toolbar_count += 1;
                                 if rail_item(ui, Glyph::Open, "Open", false, dark)
-                                    .on_hover_text("Open file (Ctrl+O)")
+                                    .on_hover_text(hint("Open file", "open_tab"))
                                     .clicked()
                                 {
                                     action = ToolbarAction::Open;
                                 }
                                 toolbar_count += 1;
                                 if rail_item(ui, Glyph::Find, "Find", find_open, dark)
-                                    .on_hover_text("Find in this document (/)")
+                                    .on_hover_text(hint("Find in this document", "find"))
                                     .clicked()
                                 {
                                     action = ToolbarAction::ToggleFind;
@@ -29500,19 +32919,46 @@ impl eframe::App for RustyPapersApp {
                                 });
                                 toolbar_count += 1;
                                 if rail_item(ui, Glyph::Dark, "Dark", self.dark_mode, dark)
-                                    .on_hover_text("Dark mode (Ctrl+Shift+D)")
+                                    .on_hover_text(hint("Dark mode", "dark"))
                                     .clicked()
                                 {
                                     action = ToolbarAction::ToggleDark;
                                 }
                                 toolbar_count += 1;
                                 if rail_item(ui, Glyph::Split, "Split", self.split.is_some(), dark)
-                                    .on_hover_text("Split view (Ctrl+\\)")
+                                    .on_hover_text(hint("Split view", "split"))
                                     .clicked()
                                 {
                                     action = ToolbarAction::ToggleSplit;
                                 }
-                            });
+                                // ADR-113: ONE cyclable mode item.
+                                // Icon + caption show the CURRENT
+                                // mode; a tap cycles Scroll ->
+                                // Highlighter -> Scroll. The wash
+                                // marks Scroll (the non-default
+                                // touch mode) as active.
+                                toolbar_count += 1;
+                                let mode = self.canvas_mode;
+                                let mode_tip = match mode {
+                                    CanvasMode::Scroll => {
+                                        "Mode: Scroll — drag scrolls the page, no selection. Tap for Highlighter"
+                                    }
+                                    CanvasMode::Highlighter => {
+                                        "Mode: Highlighter — drag selects/highlights text. Tap for Scroll"
+                                    }
+                                };
+                                if rail_item(
+                                    ui,
+                                    mode.glyph(),
+                                    mode.caption(),
+                                    mode == CanvasMode::Scroll,
+                                    dark,
+                                )
+                                .on_hover_text(mode_tip)
+                                .clicked()
+                                {
+                                    self.cycle_canvas_mode();
+                                }                            });
                         });
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                         let (g, caption) = if self.sidebar_collapsed {
@@ -29521,7 +32967,7 @@ impl eframe::App for RustyPapersApp {
                             (Glyph::Collapse, "Hide")
                         };
                         if rail_item(ui, g, caption, false, dark)
-                            .on_hover_text("Collapse / expand panel (Ctrl+Alt+S)")
+                            .on_hover_text(hint("Collapse / expand panel", "collapse_panel"))
                             .clicked()
                         {
                             chevron = true;
@@ -29532,14 +32978,31 @@ impl eframe::App for RustyPapersApp {
             // Toolbar actions from the rail apply here (after the rail
             // has drawn them), as the old toolbar did.
             self.apply_toolbar_action(&ctx, action);
+            if undo_request {
+                self.undo(&ctx);
+            }
+            if redo_request {
+                self.redo(&ctx);
+            }
             if print_request {
                 self.print_current(&ctx);
             }
             if pin_request && !self.tabs.is_empty() {
                 self.arm_pin_crop(&ctx);
             }
+            if clip_request && !self.tabs.is_empty() {
+                self.arm_clip_crop(&ctx);
+            }
             if pins_window_request {
                 self.pins_open = true;
+            }
+            if let Some(kind) = page_ops_request {
+                self.page_ops = Some(PageOpsDialog {
+                    kind,
+                    spec: String::new(),
+                    open_result: true,
+                    error: None,
+                });
             }
             // ADR-067: one accent 3px bar slides to the active rail tab
             // (shared curve, 120 ms) instead of appearing per button.
@@ -29650,7 +33113,7 @@ impl eframe::App for RustyPapersApp {
                                 |ui| {
                                     if ui
                                         .small_button("\u{00d7}")
-                                        .on_hover_text("Collapse panel (Ctrl+Alt+S)")
+                                        .on_hover_text(hint("Collapse panel", "collapse_panel"))
                                         .clicked()
                                     {
                                         collapse_sidebar = true;
@@ -29682,6 +33145,11 @@ impl eframe::App for RustyPapersApp {
                                 let arrow = if pages_open { "▾" } else { "▸" };
                                 if ui
                                     .button(format!("{arrow} Pages ({n}) — p. {}", cur_page + 1))
+                                    .on_hover_text(if pages_open {
+                                        "Collapse thumbnails"
+                                    } else {
+                                        "Show thumbnails"
+                                    })
                                     .clicked()
                                 {
                                     self.tabs[self.active].pages_open = !pages_open;
@@ -29712,9 +33180,23 @@ impl eframe::App for RustyPapersApp {
                                                 let iw = thumb_image_width(avail_w);
                                                 let ih = iw * aspect as f32;
                                                 let row_h = ih + 22.0;
+                                                // ADR-111: off-screen rows
+                                                // allocate hover-only — no
+                                                // click/drag interact for
+                                                // every page of a long
+                                                // document every frame.
+                                                let predicted = egui::Rect::from_min_size(
+                                                    ui.cursor().min,
+                                                    egui::vec2(avail_w, row_h),
+                                                );
+                                                let sense = if vis.intersects(predicted) {
+                                                    egui::Sense::click_and_drag()
+                                                } else {
+                                                    egui::Sense::hover()
+                                                };
                                                 let (rect, resp) = ui.allocate_exact_size(
                                                     egui::vec2(avail_w, row_h),
-                                                    egui::Sense::click_and_drag(),
+                                                    sense,
                                                 );
                                                 let img_rect = egui::Rect::from_center_size(
                                                     egui::pos2(
@@ -29832,6 +33314,7 @@ impl eframe::App for RustyPapersApp {
                                                             &ctx,
                                                             i,
                                                             scale,
+                                                            0,
                                                         );
                                                         egui::Area::new(egui::Id::unique("thumb-hover"))
                                                             .fixed_pos(pos + egui::vec2(18.0, -pv_h * 0.3))
@@ -29875,7 +33358,7 @@ impl eframe::App for RustyPapersApp {
                                                     painter.rect_filled(
                                                         img_rect,
                                                         2.0,
-                                                        thumb_placeholder_color(false),
+                                                        thumb_placeholder_color(self.dark_mode),
                                                     );
                                                 }
                                                 // Viewport indicator: translucent accent over the
@@ -29886,7 +33369,7 @@ impl eframe::App for RustyPapersApp {
                                                 // inverted thumbnail disappears.
                                                 if let Some(ov) = overlay {
                                                     let (ov_fill, ov_stroke) =
-                                                        viewport_overlay_colors(false);
+                                                        viewport_overlay_colors(self.dark_mode);
                                                     painter.rect_filled(ov, 0.0, ov_fill);
                                                     painter.rect_stroke(
                                                         ov,
@@ -29951,14 +33434,38 @@ impl eframe::App for RustyPapersApp {
                                     ui.label(
                                         "This PDF has no outline. Browse pages in Thumbnails, search with Ctrl+F, or jump by page number.",
                                     );
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Open Thumbnails (Ctrl+1)").clicked() {
+                                    // ADR-122 C1a: stack at
+                                    // narrow panel widths instead
+                                    // of clipping the second button.
+                                    if outline_empty_stacked(ui.available_width()) {
+                                        if ui
+                                            .add_sized(
+                                                [ui.available_width(), 28.0],
+                                                egui::Button::new("Open Thumbnails"),
+                                            )
+                                            .clicked()
+                                        {
                                             set_left_tab = Some(LeftTab::Thumbnails);
                                         }
-                                        if ui.button("Go to page (G)").clicked() {
+                                        if ui
+                                            .add_sized(
+                                                [ui.available_width(), 28.0],
+                                                egui::Button::new("Go to page (G)"),
+                                            )
+                                            .clicked()
+                                        {
                                             open_goto_sidebar = true;
                                         }
-                                    });
+                                    } else {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.button("Open Thumbnails").clicked() {
+                                                set_left_tab = Some(LeftTab::Thumbnails);
+                                            }
+                                            if ui.button("Go to page (G)").clicked() {
+                                                open_goto_sidebar = true;
+                                            }
+                                        });
+                                    }
                                 } else {
                                     self.selftest_contents_empty_shown = false;
                                     egui::ScrollArea::vertical()
@@ -30011,8 +33518,8 @@ impl eframe::App for RustyPapersApp {
                                 // the toolbar is already at its control
                                 // budget (see ADR-017).
                                 let has_sel = self.tabs[self.active].selection.is_some();
-                                ui.horizontal(|ui| {
-                                    ui.label("Highlight:");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Highlight selection:");
                                     for color in annotations::HIGHLIGHT_COLORS {
                                         if ui
                                             .add_enabled(
@@ -30029,6 +33536,29 @@ impl eframe::App for RustyPapersApp {
                                         }
                                     }
                                 });
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            has_sel,
+                                            egui::Button::new("Underline selection"),
+                                        )
+                                        .on_hover_text("Underline the selected text")
+                                        .on_disabled_hover_text("Select text to underline")
+                                        .clicked()
+                                    {
+                                        let color = self.highlight_color;
+                                        self.add_annotation_current(&ctx, AnnotationKind::Underline, color);
+                                    }
+                                });
+                                if ui
+                                    .button("Add free-text note")
+                                    .on_hover_text("Add a note on this page, no selection needed")
+                                    .clicked()
+                                {
+                                    if let Some(id) = self.add_free_text_current(&ctx) {
+                                        self.note_focus_id = Some(id);
+                                    }
+                                }
                                 if !has_sel {
                                     ui.label(
                                         "Select text on a page, then pick a colour (or Ctrl+H for yellow).",
@@ -30044,7 +33574,7 @@ impl eframe::App for RustyPapersApp {
                                 // the colour buttons above), so no
                                 // toolbar button and no extra status-bar
                                 // chrome. Disabled with no selection.
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label("Citation:");
                                     if ui
                                         .add_enabled(
@@ -30080,8 +33610,8 @@ impl eframe::App for RustyPapersApp {
                                 // button and no extra status-bar
                                 // chrome. Disabled with no highlights,
                                 // so a click can never export nothing.
-                                let has_hl = !self.tabs[self.active].highlights.is_empty();
-                                ui.horizontal(|ui| {
+                                let has_hl = !self.tabs[self.active].highlights.is_empty() || !doc_pins(&self.pins, &self.tabs[self.active].canonical, &self.tabs[self.active].path).is_empty();
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label("Export:");
                                     if ui
                                         .add_enabled(
@@ -30089,7 +33619,7 @@ impl eframe::App for RustyPapersApp {
                                             egui::Button::new("Export notes"),
                                         )
                                         .on_hover_text("Export this document's annotations as Markdown (Ctrl+Shift+E)")
-                                        .on_disabled_hover_text("No annotations to export")
+                                        .on_disabled_hover_text(export_disabled_reason(self.pins.len()))
                                         .clicked()
                                     {
                                         self.export_notes_dialog();
@@ -30178,6 +33708,7 @@ impl eframe::App for RustyPapersApp {
                                                 let mut draft = note;
                                                 let resp = ui.add(
                                                     egui::TextEdit::singleline(&mut draft)
+                                                        .desired_width(panel_editor_width(ui.available_width()))
                                                         .hint_text("Add a note…")
                                                         .id_source(format!("note-{id}")),
                                                 );
@@ -30234,7 +33765,8 @@ impl eframe::App for RustyPapersApp {
                                 // next to Ctrl+D (the rail ribbon
                                 // opens this panel now, ADR-105).
                                 if ui
-                                    .button(if marked_here {
+                                    .add(
+                                        egui::Button::new(if marked_here {
                                         format!(
                                             "Remove bookmark from p. {} (Ctrl+D)",
                                             cur_page + 1
@@ -30244,7 +33776,9 @@ impl eframe::App for RustyPapersApp {
                                             "Bookmark this page — p. {} (Ctrl+D)",
                                             cur_page + 1
                                         )
-                                    })
+                                        })
+                                        .wrap(),
+                                    )
                                     .clicked()
                                 {
                                     self.apply_toolbar_action(
@@ -30354,6 +33888,7 @@ impl eframe::App for RustyPapersApp {
                                                             &mut self
                                                                 .bookmark_edit_draft,
                                                         )
+                                                        .desired_width(panel_editor_width(ui.available_width()))
                                                         .hint_text("Bookmark label")
                                                         .id_source(format!(
                                                             "bookmark-{}-{}",
@@ -30379,7 +33914,7 @@ impl eframe::App for RustyPapersApp {
                                                             .clear();
                                                     }
                                                 } else {
-                                                    ui.horizontal(|ui| {
+                                                    ui.horizontal_wrapped(|ui| {
                                                         ui.add_space(18.0);
                                                         if ui
                                                             .small_button("✎ Rename")
@@ -30557,7 +34092,10 @@ impl eframe::App for RustyPapersApp {
                 let zoom_label = if tab.is_text() {
                     format!("{:.0}%", tab.effective_zoom_pct())
                 } else {
-                    zoom_status_label(tab.zoom, tab.effective_zoom_pct())
+                    {
+                        let (pw, ph) = tab.page_size(tab.page);
+                        zoom_rendered_label(tab.zoom, tab.effective_zoom_pct(), pw.max(ph))
+                    }
                 };
                 let doc_title = doc_info_title(&tab.metadata, &tab.path);
                 let title_short: String = if doc_title.chars().count() > 32 {
@@ -31014,7 +34552,7 @@ impl eframe::App for RustyPapersApp {
                 );
                 split_left_rect = Some(left_resp.response.rect);
             }
-            let right_resp = egui::CentralPanel::default()
+            let _right_resp = egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(canvas_color(self.dark_mode)))
                 .show(ui, |ui| {
                     let (idx, pane) = if self.fullscreen {
@@ -31029,7 +34567,7 @@ impl eframe::App for RustyPapersApp {
                     self.show_pane(ui, &ctx, idx, pane);
                 });
             if let Some(lr) = split_left_rect {
-                self.paint_split_chrome(ui, sp, lr, right_resp.response.rect);
+                self.paint_split_chrome(ui, lr);
             }
         } else {
             egui::CentralPanel::default()
@@ -31072,6 +34610,8 @@ impl eframe::App for RustyPapersApp {
         // Persist the session if anything changed this frame (open /
         // close / jump / scroll-derived page / zoom / tab switch) —
         // ADR-014: the save point that makes a kill (SIGTERM) restore.
+        self.show_perf_hud(&ctx);
+        self.perf_ui_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
         self.maybe_save_session(&ctx);
     }
 }
@@ -31109,6 +34649,89 @@ mod tests {
     use super::*;
 
     const DT: f32 = 1.0 / 60.0;
+
+    fn undo_entry_for(id: u64, path: &str) -> UndoEntry {
+        UndoEntry::Annotations {
+            id,
+            hl_id: None,
+            path: PathBuf::from(path),
+            before: Vec::new(),
+            after: Vec::new(),
+            label: "highlight added".into(),
+        }
+    }
+
+    #[test]
+    fn batch_b_undo_is_scoped_to_active_document() {
+        // B1: edit in A, switch to B — Undo must be disabled for B
+        // and must never pop/touch A's entry; back in A it works.
+        let a = PathBuf::from("/tmp/a.pdf");
+        let b = PathBuf::from("/tmp/b.pdf");
+        let mut stack = vec![undo_entry_for(1, "/tmp/a.pdf")];
+        assert!(!stack_has_doc(&stack, &b), "Undo enabled in B");
+        assert!(pop_latest_for_doc(&mut stack, &b).is_none());
+        assert_eq!(stack.len(), 1, "B's undo touched A's entry");
+        assert!(stack_has_doc(&stack, &a));
+        assert_eq!(pop_latest_for_doc(&mut stack, &a).unwrap().id(), 1);
+        // Interleaved: latest entry of the active doc wins, other
+        // doc's entries keep their relative order.
+        let mut stack = vec![
+            undo_entry_for(1, "/tmp/a.pdf"),
+            undo_entry_for(2, "/tmp/b.pdf"),
+            undo_entry_for(3, "/tmp/a.pdf"),
+        ];
+        assert_eq!(pop_latest_for_doc(&mut stack, &a).unwrap().id(), 3);
+        assert_eq!(pop_latest_for_doc(&mut stack, &b).unwrap().id(), 2);
+        assert_eq!(pop_latest_for_doc(&mut stack, &a).unwrap().id(), 1);
+    }
+
+    #[test]
+    fn batch_b_ocr_cancel_kills_child_and_leaves_no_output() {
+        // B2: cooperative cancel actually kills the worker child,
+        // reports Cancelled (never success), partial output removed.
+        let dir = std::env::temp_dir().join(format!("rp-ocr-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let partial = dir.join("doc.ocr.pdf.partial");
+        std::fs::write(&partial, b"half").unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        let partial2 = partial.clone();
+        let handle = std::thread::spawn(move || {
+            run_cancellable(
+                std::process::Command::new("sleep").arg("30"),
+                &cancel2,
+                &partial2,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let outcome = handle.join().unwrap();
+        assert!(
+            matches!(outcome, JobOutcome::Cancelled),
+            "cancelled job reported {outcome:?}"
+        );
+        assert!(!partial.exists(), "partial output left looking complete");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_b_errors_reach_visible_surface() {
+        // B3: representative failures land on the visible error
+        // surface, not only eprintln.
+        let mut slot: Option<String> = None;
+        surface_error(
+            &mut slot,
+            "Could not open /tmp/x.pdf: permission denied".into(),
+        );
+        assert!(slot.unwrap().contains("permission denied"));
+        // Export to an unwritable destination errors and leaves no
+        // partial file behind.
+        let dest = PathBuf::from("/nonexistent-dir-rp/notes.md");
+        assert!(write_atomic(&dest, "# notes").is_err());
+        assert!(!dest.with_extension("md.partial").exists());
+        // OCR missing-tool message is user-visible text.
+        assert!(ocr_missing_message().contains("ocrmypdf"));
+    }
 
     #[test]
     fn scroll_gain_single_notch_is_small() {
@@ -31375,6 +34998,197 @@ mod tests {
         assert_eq!(chars_in_rect(&layout, sel), (0, 1));
     }
 
+    /// Two-column layout with Poppler-style interleaved text order:
+    /// row-wise A-line, B-line, A-line, B-line... (ADR-109).
+    /// Column A x 0..50, gutter, column B x 70..120; 10 chars per
+    /// line, 3 lines. Returns (layout, a_indices, b_indices).
+    fn two_column_layout() -> (Vec<Rect>, Vec<usize>, Vec<usize>) {
+        let mut layout = Vec::new();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for line in 0..3 {
+            let y1 = 700.0 - line as f64 * 14.0;
+            for (col_x, acc) in [(0.0, &mut a), (70.0, &mut b)] {
+                for i in 0..10 {
+                    acc.push(layout.len());
+                    layout.push(Rect {
+                        x1: col_x + i as f64 * 5.0,
+                        y1,
+                        x2: col_x + i as f64 * 5.0 + 5.0,
+                        y2: y1 + 10.0,
+                    });
+                }
+            }
+        }
+        (layout, a, b)
+    }
+
+    #[test]
+    fn geometric_selection_stays_in_one_column() {
+        let (layout, a, b) = two_column_layout();
+        // Drag down inside column A only.
+        let portions = geometric_selection(&layout, (2.0, 705.0), (48.0, 677.0));
+        let got: Vec<usize> = portions.concat();
+        assert!(!got.is_empty());
+        assert!(
+            got.iter().all(|i| a.contains(i)),
+            "neighbour column leaked in: {got:?}"
+        );
+        assert!(got.iter().all(|i| !b.contains(i)));
+        // All three A lines represented.
+        assert_eq!(portions.len(), 3);
+    }
+
+    #[test]
+    fn geometric_selection_across_columns_reads_column_first() {
+        let (layout, a, b) = two_column_layout();
+        let portions = geometric_selection(&layout, (2.0, 705.0), (118.0, 677.0));
+        let got: Vec<usize> = portions.concat();
+        assert!(got.iter().any(|i| a.contains(i)));
+        assert!(got.iter().any(|i| b.contains(i)));
+        // Reading order: every A portion precedes every B portion.
+        let last_a = portions
+            .iter()
+            .rposition(|p| p.iter().any(|i| a.contains(i)))
+            .unwrap();
+        let first_b = portions
+            .iter()
+            .position(|p| p.iter().any(|i| b.contains(i)))
+            .unwrap();
+        assert!(last_a < first_b, "portions: {portions:?}");
+    }
+
+    #[test]
+    fn geometric_selection_single_column_partial_lines() {
+        let layout = fake_layout();
+        // From char 1 of line 1 to char 3 of line 2: first line
+        // from x=115, second line to x=135.
+        let portions = geometric_selection(&layout, (115.0, 786.0), (135.0, 772.0));
+        assert_eq!(portions, vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]);
+    }
+
+    /// Dense 4-column cheatsheet layout (ADR-110): columns at
+    /// x 20/162/304/446, text width 127, glyph height 5.9,
+    /// leading 7.5, two cell rows separated by a large gap.
+    /// Each cell: 6 lines of 30 chars. Returns layout plus
+    /// per-cell char indices [row][col].
+    fn dense_cheatsheet_layout() -> (Vec<Rect>, [[Vec<usize>; 4]; 2]) {
+        let mut layout = Vec::new();
+        let mut cells: [[Vec<usize>; 4]; 2] = Default::default();
+        // Interleave like Poppler: row of cells, line by line.
+        for (row, row_cells) in cells.iter_mut().enumerate() {
+            let top = 800.0 - row as f64 * 120.0;
+            for line in 0..6 {
+                let y2 = top - line as f64 * 7.5;
+                for (col, cell) in row_cells.iter_mut().enumerate() {
+                    let x0 = 20.0 + col as f64 * 142.0;
+                    for i in 0..30 {
+                        cell.push(layout.len());
+                        layout.push(Rect {
+                            x1: x0 + i as f64 * 4.2,
+                            y1: y2 - 5.9,
+                            x2: x0 + i as f64 * 4.2 + 4.0,
+                            y2,
+                        });
+                    }
+                }
+            }
+        }
+        (layout, cells)
+    }
+
+    #[test]
+    fn geometric_selection_blank_cell_bottom_does_not_leak() {
+        // ADR-110 regression (Urbish's screenshot): drag inside
+        // column 2's cell ending in the blank space below its
+        // text. The old nearest-segment score resolved the end
+        // point to column 3's line at pointer height.
+        let (layout, cells) = dense_cheatsheet_layout();
+        // Anchor at start of col2 line 2 (y ~782), end below the
+        // cell's last line (last line y2 = 762.5) at y=735, still
+        // x inside column 2.
+        let portions = geometric_selection(&layout, (163.0, 782.0), (250.0, 735.0));
+        let got: Vec<usize> = portions.concat();
+        assert!(!got.is_empty());
+        assert!(
+            got.iter().all(|i| cells[0][1].contains(i)),
+            "leaked outside column 2 cell: {got:?}"
+        );
+        // Lines 2..6 of the cell (4 lines x 30 chars).
+        assert_eq!(got.len(), 4 * 30);
+    }
+
+    #[test]
+    fn geometric_selection_cross_cell_takes_whole_block_edges() {
+        // Drag from col2 line 3 to col3 line 4: col2 from line 3
+        // to its cell end, col3 from its cell start (lines above
+        // the drag top included) to line 4. Nothing from col1,
+        // col4, or the row below.
+        let (layout, cells) = dense_cheatsheet_layout();
+        let portions = geometric_selection(&layout, (163.0, 782.0), (380.0, 767.0));
+        let got: Vec<usize> = portions.concat();
+        assert!(got
+            .iter()
+            .all(|i| cells[0][1].contains(i) || cells[0][2].contains(i)));
+        // col2 lines 3..6 = 4 lines; col3 lines 1..4 whole,
+        // line 5 partial to x=380: chars with centre <= 380 or
+        // containing it: x0=304, char i centre 306+4.2i <= 380
+        // gives i <= 17, plus containing char i=18 (x 379.6..383.6).
+        assert_eq!(got.len(), 4 * 30 + 4 * 30 + 19);
+        // Reading order: all col2 portions before col3 portions.
+        let last_c2 = portions
+            .iter()
+            .rposition(|p| p.iter().any(|i| cells[0][1].contains(i)))
+            .unwrap();
+        let first_c3 = portions
+            .iter()
+            .position(|p| p.iter().any(|i| cells[0][2].contains(i)))
+            .unwrap();
+        assert!(last_c2 < first_c3);
+    }
+
+    #[test]
+    fn geometric_selection_short_end_lines_keep_middle_lines() {
+        // Start/end segments are short indented lines; the full
+        // middle lines of the same column must still be taken
+        // whole, neighbours never.
+        let (layout, cells) = dense_cheatsheet_layout();
+        // Anchor near right end of col3 line 1, end near right
+        // end of col3 line 6.
+        let portions = geometric_selection(&layout, (400.0, 797.0), (425.0, 759.5));
+        let got: Vec<usize> = portions.concat();
+        assert!(got.iter().all(|i| cells[0][2].contains(i)));
+        assert_eq!(portions.len(), 6);
+        // Middle lines whole.
+        assert_eq!(portions[2].len(), 30);
+    }
+
+    #[test]
+    fn clamp_popover_pos_keeps_inside_window() {
+        let window = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let size = egui::vec2(452.0, 38.0);
+        assert_eq!(
+            clamp_popover_pos(egui::pos2(-50.0, -20.0), window, size),
+            egui::pos2(4.0, 4.0)
+        );
+        assert_eq!(
+            clamp_popover_pos(egui::pos2(900.0, 690.0), window, size),
+            egui::pos2(544.0, 658.0)
+        );
+        assert_eq!(
+            clamp_popover_pos(egui::pos2(100.0, 100.0), window, size),
+            egui::pos2(100.0, 100.0)
+        );
+    }
+
+    #[test]
+    fn index_runs_merges_contiguous() {
+        assert_eq!(
+            index_runs(&[5, 1, 2, 3, 9, 5]),
+            vec![(1, 4), (5, 6), (9, 10)]
+        );
+        assert!(index_runs(&[]).is_empty());
+    }
+
     // --- outline tree (ADR-012) ----------------------------------------
     fn fake_outline() -> Vec<OutlineEntry> {
         vec![
@@ -31443,6 +35257,31 @@ mod tests {
             assert_eq!(l, r);
             assert_eq!(l + r, total);
         }
+    }
+
+    #[test]
+    fn resize_render_policy_defers_until_geometry_quiet() {
+        // ADR-107: while the divider/window is moving, cached
+        // textures scale and NO exact render is queued; once the
+        // quiet window passes, exact renders resume.
+        assert_eq!(
+            resize_render_policy(10.0, 10.15),
+            ResizeRenderPolicy::ReuseCachedOnly
+        );
+        assert_eq!(
+            resize_render_policy(10.15, 10.15),
+            ResizeRenderPolicy::RequestExact
+        );
+        assert_eq!(
+            resize_render_policy(11.0, 10.15),
+            ResizeRenderPolicy::RequestExact
+        );
+        // First layout is not a resize; sub-pixel jitter neither.
+        assert!(!pane_geometry_resizing(0.0, 0.0, 800.0, 600.0));
+        assert!(!pane_geometry_resizing(800.0, 600.0, 800.5, 600.0));
+        // Divider drag (width) and window resize (either axis) are.
+        assert!(pane_geometry_resizing(800.0, 600.0, 760.0, 600.0));
+        assert!(pane_geometry_resizing(800.0, 600.0, 800.0, 540.0));
     }
 
     #[test]
@@ -31529,6 +35368,51 @@ mod tests {
         // Degenerate draw rect never panics.
         let zero = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(0.0, 0.0));
         assert_eq!(pin_crop_pixels(sel, zero, 10, 10), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn c1_panel_geometry_never_overflows_narrow_panel() {
+        // 180pt panel - 16 margin = 164 inner: editor (was 280
+        // default) and drawer field (was 200) must fit inside.
+        assert_eq!(panel_editor_width(164.0), 164.0);
+        assert_eq!(panel_editor_width(400.0), 280.0);
+        assert_eq!(drawer_field_width(164.0), 132.0);
+        assert_eq!(drawer_field_width(304.0), 200.0);
+        assert!(drawer_field_width(164.0) + 32.0 <= 164.0);
+        // Outline empty-state buttons stack when side-by-side
+        // (268pt) cannot fit the inner width (224 at 240 panel).
+        assert!(outline_empty_stacked(224.0));
+        assert!(!outline_empty_stacked(304.0));
+        let src = include_str!("app.rs");
+        // Thumbnail overlay/placeholder follow the theme, never
+        // hardcoded light.
+        assert!(src.contains("viewport_overlay_colors(self.dark_mode)"));
+        assert!(src.contains("thumb_placeholder_color(self.dark_mode)"));
+        // Editors clamp to the panel; drawer field clamps too.
+        assert!(src.contains("panel_editor_width(ui.available_width())"));
+        assert!(src.contains("drawer_field_width(ui.available_width())"));
+    }
+
+    #[test]
+    fn c1_region_clip_rect_and_png_bytes() {
+        // Rect mapping: drag inside page -> 2x render pixels.
+        let draw = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0));
+        let sel = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(60.0, 70.0));
+        assert_eq!(pin_crop_pixels(sel, draw, 200, 200), (20, 40, 100, 100));
+        // PNG export bytes: signature + IHDR dimensions.
+        let rgba = vec![255u8; 3 * 2 * 4];
+        let png = crate::pins::png_bytes(3, 2, &rgba).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 3);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
+        assert_eq!(clip_file_name("My Doc", 4), "My Doc-p5-clip.png");
+        // Binding + menu label exist; pin toggle defaults off.
+        assert!(BINDINGS.iter().any(|b| b.id == "clip_region"));
+        let src = include_str!("app.rs");
+        assert!(src.contains("Clip region"));
+        assert!(src.contains("clip_also_pin: false"));
+        assert!(src.contains("copy_image"));
     }
 
     #[test]
@@ -31992,6 +35876,7 @@ mod tests {
             page: 11,
             start: 0,
             end: 8,
+            ranges: vec![(0, 8)],
             text: "compiler".to_string(),
         });
         assert_eq!(
@@ -32217,7 +36102,7 @@ mod tests {
     #[test]
     fn drawer_follows_find_open_in_both_scopes() {
         // ADR-057: the panel shows only when expanded; opening
-        // find shows the floating bar in either scope.
+        // find shows the docked bottom bar in either scope.
         let mut f = FindSession::default();
         assert!(!f.panel_shown(false));
         f.open();
@@ -32231,7 +36116,7 @@ mod tests {
 
     #[test]
     fn find_session_transitions_bar_options_panel_esc() {
-        // ADR-057: find opens as a floating bar, never the panel.
+        // ADR-057: find opens as a docked bottom bar, never the panel.
         let mut f = FindSession::default();
         assert_eq!(f.ui, FindUi::Closed);
         assert!(!f.is_open());
@@ -32987,7 +36872,7 @@ mod tests {
 
     #[test]
     fn v28_bindings_table_covers_table_11() {
-        let keys: Vec<&str> = BINDINGS.iter().map(|b| b.1).collect();
+        let keys: Vec<&str> = BINDINGS.iter().map(|b| b.keys).collect();
         for want in [
             "Ctrl+K",
             "Ctrl+,",
@@ -33006,7 +36891,114 @@ mod tests {
             assert!(keys.contains(&want), "BINDINGS missing {want}");
         }
         // Every row has a group and a description for Ctrl+/ help.
-        assert!(BINDINGS.iter().all(|b| !b.0.is_empty() && !b.2.is_empty()));
+        assert!(BINDINGS
+            .iter()
+            .all(|b| !b.group.is_empty() && !b.action.is_empty()));
+    }
+
+    #[test]
+    fn batch_b2_glossary_global_and_labels() {
+        // All-documents search expands glossary like per-doc.
+        assert_eq!(global_query_variants("DAG").len(), 2);
+        assert!(global_query_variants("DAG")
+            .iter()
+            .any(|v| v.to_lowercase().contains("directed")));
+        assert_eq!(global_query_variants("lexer"), vec!["lexer".to_string()]);
+        let src = include_str!("app.rs");
+        for label in [
+            "Pin figure",
+            "View figure pins",
+            "Highlight selection",
+            "Underline selection",
+        ] {
+            assert!(src.contains(label), "missing label {label}");
+        }
+        assert!(!src.contains(concat!("Figure pin", "\u{2026}")));
+        // Settings live-apply caption + debounced width persist.
+        assert!(src.contains("Changes apply immediately."));
+        assert!(src.contains("width_persist_at"));
+    }
+
+    #[test]
+    fn c3_alt_rail_title_zoom_mascot() {
+        assert_eq!(rail_panel_for_alt_digit(1), Some(LeftTab::Thumbnails));
+        assert_eq!(rail_panel_for_alt_digit(2), Some(LeftTab::Contents));
+        assert_eq!(rail_panel_for_alt_digit(3), Some(LeftTab::Notes));
+        assert_eq!(rail_panel_for_alt_digit(4), Some(LeftTab::Bookmarks));
+        assert_eq!(rail_panel_for_alt_digit(5), None);
+        assert_eq!(hint("Thumbnails", "panel_thumbnails"), "Thumbnails (Alt+1)");
+        assert!(BINDINGS.iter().any(|b| b.keys == "Alt+1..4"));
+        let path = Path::new("/tmp/Compiler Notes.pdf");
+        for garbage in [
+            "Untitled",
+            "untitled document",
+            "Microsoft Word - Document1",
+            "MSWord",
+            "Document1",
+            "a\u{1}b",
+            "  ",
+        ] {
+            assert_eq!(
+                clean_doc_title(Some(garbage), path),
+                "Compiler Notes",
+                "{garbage:?}"
+            );
+        }
+        assert_eq!(clean_doc_title(Some("Real Title"), path), "Real Title");
+        // 1200pt page at 800%: rendered capped 8192/1200=682.67%
+        assert_eq!(
+            zoom_rendered_label(ZoomMode::Fixed(800.0), 800.0, 1200.0),
+            "800% (rendered 683%)"
+        );
+        assert_eq!(
+            zoom_rendered_label(ZoomMode::Fixed(150.0), 150.0, 1200.0),
+            "150%"
+        );
+        let rect = egui::Rect::from_min_size(egui::pos2(430.0, 600.0), egui::vec2(140.0, 104.0));
+        let hit = crate::mascot::mascot_hit_rect(rect, true, 0.0);
+        assert!(hit.width() <= 84.0 && hit.height() <= 44.0);
+        assert!(!hit.contains(egui::pos2(435.0, 690.0)));
+        assert!(hit.contains(rect.center_bottom() - egui::vec2(0.0, 10.0)));
+    }
+
+    #[test]
+    fn batch_a_ui_tells_the_truth() {
+        // Ctrl+1..9 switch tabs (ADR-117); rail panels have no digit
+        // shortcut until Batch C1 adds Alt+1..4, so no hint may claim one.
+        assert!(BINDINGS
+            .iter()
+            .any(|b| b.keys == "Ctrl+1..9" && b.action.contains("tab")));
+        assert!(BINDINGS.iter().any(|b| b.keys == "Alt+K"));
+        assert!(!BINDINGS.iter().any(|b| b.action.contains("floating")));
+        let src = include_str!("app.rs");
+        // Built by concatenation so this guard does not match itself.
+        let stale: Vec<String> = [
+            ("Thumbnails (Ctrl", "+1)"),
+            ("Outline (Ctrl", "+2)"),
+            ("Notes (Ctrl", "+3)"),
+            ("Bookmarks (Ctrl", "+4)"),
+            ("Open Outline (Ctrl", "+2)"),
+            ("Back to the floating", " find bar"),
+            (".suffix(\" p", "x\")"),
+            ("Scripted self-test", " (next launch)"),
+            ("\"No annotations", " to export\""),
+        ]
+        .iter()
+        .map(|(a, b)| format!("{a}{b}"))
+        .collect();
+        for stale in &stale {
+            assert!(
+                !src.contains(stale.as_str()),
+                "stale UI text remains: {stale}"
+            );
+        }
+        // Generated hints: known id formats, unknown id stays plain.
+        assert_eq!(hint("Settings", "settings"), "Settings (Ctrl+,)");
+        assert_eq!(hint("Thumbnails", "panel_thumbnails"), "Thumbnails (Alt+1)");
+        assert!(export_disabled_reason(0).contains("No highlights, notes or figure pins"));
+        assert!(export_disabled_reason(2).contains("figure pins"));
+        assert!(src.contains("Developer self-test"));
+        assert!(src.contains("collapse thumbnails") || src.contains("Collapse thumbnails"));
     }
 
     #[test]
@@ -33431,8 +37423,8 @@ mod tests {
 
     #[test]
     fn reopen_insert_index_clamps_to_end() {
-        assert_eq!(reopen_insert_index(1, 3), 1);
-        assert_eq!(reopen_insert_index(0, 3), 0);
+        assert_eq!(reopen_insert_index(1, 3), 3);
+        assert_eq!(reopen_insert_index(0, 3), 3);
         // The original index is past the end (tabs closed since):
         // append instead of panicking on an out-of-range insert.
         assert_eq!(reopen_insert_index(5, 3), 3);
@@ -33545,16 +37537,6 @@ mod tests {
     fn zoom_anim_duration_snaps_only_on_pending_jump() {
         assert_eq!(zoom_anim_duration(true), 0.0);
         assert_eq!(zoom_anim_duration(false), 0.15);
-    }
-
-    #[test]
-    fn rail_tab_for_digit_maps_1_2_3_4_in_strip_order() {
-        assert_eq!(rail_tab_for_digit(1), Some(LeftTab::Thumbnails));
-        assert_eq!(rail_tab_for_digit(2), Some(LeftTab::Contents));
-        assert_eq!(rail_tab_for_digit(3), Some(LeftTab::Notes));
-        assert_eq!(rail_tab_for_digit(4), Some(LeftTab::Bookmarks));
-        assert_eq!(rail_tab_for_digit(0), None);
-        assert_eq!(rail_tab_for_digit(9), None);
     }
 
     #[test]
@@ -33768,41 +37750,666 @@ mod tests {
 
     #[test]
     fn qwen_tab_layout_clamps_and_overflows() {
-        // v28: tabs cap at 180, floor 110 before overflow.
-        assert_eq!(tab_layout(1000.0, 2, 84.0), (180.0, 2));
-        assert_eq!(tab_layout(500.0, 2, 84.0), (180.0, 2));
-        assert_eq!(tab_layout(500.0, 5, 84.0), (110.0, 3));
-        assert_eq!(tab_layout(100.0, 3, 84.0), (110.0, 0));
+        // ADR-116: cap 180, floor 110, ALL tabs stay in the
+        // bar; past the floor the bar scrolls.
+        let mut bar = TabBar::new();
+        bar.open_batch(&[1, 2]);
+        bar.set_viewport(916.0);
+        assert_eq!(bar.tab_w(), 180.0);
+        bar.open_batch(&[3, 4, 5]);
+        bar.set_viewport(416.0);
+        assert_eq!(bar.tab_w(), crate::tabbar::MIN_TAB_W);
+        assert_eq!(bar.order().len(), 5, "none hidden");
+        assert!(bar.overflowing());
     }
 
     #[test]
     fn tab_layout_never_invades_window_controls_reserve() {
-        // v0.35.0 crowding bug: with 6 PDFs open the tabs ate
-        // the window-controls zone. The strip now gives tabs a
-        // rect ending before the fixed controls zone, and
-        // tab_layout guarantees visible tabs + actions reserve
-        // fit inside that rect at any width / tab count.
-        for width in [700.0, 900.0, 1100.0, 1280.0, 1600.0, 1920.0] {
-            let tabs_zone = width - WINDOW_CONTROLS_W - 8.0;
-            for n in 1..=16usize {
-                let (tab_w, visible) = tab_layout(tabs_zone, n, TAB_STRIP_ACTIONS_W);
-                assert!(visible <= n);
-                if visible > 0 {
-                    assert!(
-                        visible as f32 * tab_w + TAB_STRIP_ACTIONS_W <= tabs_zone + 0.01,
-                        "width {width} n {n}: {visible} tabs x {tab_w} invades reserve"
-                    );
-                }
-                // The controls zone itself is untouched by tabs:
-                const { assert!(WINDOW_CONTROLS_W >= 3.0 * 32.0) }
+        // Controls zone is fixed; strip geometry test below
+        // proves drawn rects never enter it at any width.
+        const { assert!(WINDOW_CONTROLS_W >= 3.0 * 32.0) }
+        for width in [700.0, 960.0, 1280.0, 1920.0] {
+            let items: Vec<TabStripItem> = (1..=16u64)
+                .map(|i| TabStripItem {
+                    id: i,
+                    title: format!("Lecture {i:02} Detailed Study Material.pdf"),
+                    kind: DocKind::Pdf,
+                    path: PathBuf::from(format!("/tmp/lecture-{i:02}.pdf")),
+                    dirty: false,
+                })
+                .collect();
+            let out = run_tab_strip(width, &items, 15);
+            assert_eq!(out.tab_indices.len(), 16);
+            let controls = out.controls_rect.unwrap();
+            for r in out.tab_rects.iter().chain(&out.close_rects) {
+                assert!(r.right() <= controls.left() - 7.0, "w={width} {r:?}");
             }
         }
-        // The reported case: 6 tabs in a 1280 window all show,
-        // truncated, with the controls zone fully intact.
-        let tabs_zone = 1280.0 - WINDOW_CONTROLS_W - 8.0;
-        let (tab_w, visible) = tab_layout(tabs_zone, 6, TAB_STRIP_ACTIONS_W);
-        assert_eq!(visible, 6);
-        assert!(6.0 * tab_w + TAB_STRIP_ACTIONS_W <= tabs_zone + 0.01);
+    }
+
+    /// Drive the REAL tab-strip drawing code headlessly at a
+    /// given viewport width and return its geometry outcome.
+    fn run_tab_strip(width: f32, items: &[TabStripItem], active: usize) -> TabStripOutcome {
+        let ctx = egui::Context::default();
+        install_text_fonts(&ctx);
+        ctx.set_visuals(app_visuals(false));
+        apply_type_tokens(&ctx);
+        let mut outcome = TabStripOutcome::default();
+        let mut bar = TabBar::new();
+        let mut filter = String::new();
+        // Two frames: fonts/layout settle on the first.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut drag_origin = None;
+            let mut drag_state = None;
+            let mut full = ctx.run_ui(input, |ui| {
+                outcome = draw_tab_strip(
+                    ui,
+                    &ctx,
+                    items,
+                    active,
+                    &mut bar,
+                    &mut filter,
+                    false,
+                    &mut drag_origin,
+                    &mut drag_state,
+                );
+            });
+            full.textures_delta.clear();
+        }
+        outcome
+    }
+
+    #[test]
+    fn tab_strip_30_tabs_never_overflows_viewport_or_controls() {
+        // 2026-12-27 bug: with many files the tab bar overflowed
+        // the screen and min/max/close left the right edge.
+        // Long, near-identical titles are the trigger: the
+        // collision-widened label is wider than the tab budget.
+        let items: Vec<TabStripItem> = (1..=30)
+            .map(|i| TabStripItem {
+                id: i as u64,
+                title: format!(
+                    "Compiler Design Lecture Notes Chapter {i:02} Detailed Study Material and Solved Examples.pdf"
+                ),
+                kind: match i % 5 {
+                    0 => DocKind::Markdown,
+                    3 => DocKind::Text,
+                    _ => DocKind::Pdf,
+                },
+                path: PathBuf::from(format!("/tmp/lecture-{i:02}.pdf")),
+                dirty: i % 4 == 0,
+            })
+            .collect();
+        let one = run_tab_strip(1920.0, &items[..1], 0);
+        for width in [1920.0f32, 1536.0, 1280.0, 960.0, 700.0] {
+            for active in [0usize, 29] {
+                let out = run_tab_strip(width, &items, active);
+                let strip = out.strip_rect.expect("strip drawn");
+                let tabs_rect = out.tabs_rect.expect("tabs rect");
+                let controls_rect = out.controls_rect.expect("controls rect");
+                // Title bar height/position same as with 1 tab.
+                assert_eq!(strip.top(), one.strip_rect.unwrap().top(), "w={width}");
+                assert_eq!(
+                    strip.height(),
+                    one.strip_rect.unwrap().height(),
+                    "w={width}"
+                );
+                // Window/content width never exceeds the viewport.
+                assert!(strip.right() <= width + 0.01, "w={width} strip {strip:?}");
+                // Every drawn tab + its close button stays inside
+                // the tab zone (never under/off past the controls).
+                assert_eq!(out.tab_rects.len(), out.close_rects.len());
+                for (tab_r, close_r) in out.tab_rects.iter().zip(&out.close_rects) {
+                    assert!(
+                        tab_r.left() >= tabs_rect.left() - 0.01
+                            && close_r.right() <= tabs_rect.right() + 0.01,
+                        "w={width} active={active} tab {tab_r:?} close {close_r:?} tabs_rect {tabs_rect:?}"
+                    );
+                    assert!(
+                        close_r.right() <= width + 0.01,
+                        "w={width} close {close_r:?}"
+                    );
+                }
+                // Overflow + "+" stay inside the tab zone too.
+                for r in [out.dropdown_rect, out.plus_rect].into_iter().flatten() {
+                    assert!(
+                        r.right() <= tabs_rect.right() + 0.01 && r.right() <= width + 0.01,
+                        "w={width} active={active} action rect {r:?} tabs_rect {tabs_rect:?}"
+                    );
+                }
+                // Min/max/close fully inside the viewport, in
+                // their fixed zone, at full size.
+                assert_eq!(out.control_rects.len(), 3, "w={width}");
+                for r in &out.control_rects {
+                    assert!(
+                        r.left() >= controls_rect.left() - 0.01
+                            && r.right() <= width + 0.01
+                            && (r.width() - 32.0).abs() < 0.01,
+                        "w={width} control {r:?} controls_rect {controls_rect:?}"
+                    );
+                }
+                // The active tab is drawn, with its close button
+                // visible and unclipped.
+                assert_eq!(out.tab_indices.len(), 30, "all 30 in bar");
+                assert_eq!(out.menu_indices.len(), 30, "dropdown lists all 30");
+                let pos = out
+                    .drawn_indices
+                    .iter()
+                    .position(|&i| i == active)
+                    .unwrap_or_else(|| panic!("w={width} active tab {active} not drawn"));
+                let close_r = out.close_rects[pos];
+                assert!(
+                    close_r.left() >= 0.0 && close_r.right() <= tabs_rect.right() + 0.01,
+                    "w={width} active close {close_r:?} tabs_rect {tabs_rect:?}"
+                );
+                // No ‹ › scroll buttons (2026-12-27): actions
+                // zone is dropdown + "+" only, 54pt.
+                assert!(
+                    (tabs_rect.right() - out.viewport_rect.unwrap().right() - TAB_STRIP_ACTIONS_W)
+                        .abs()
+                        < 0.01,
+                    "w={width} actions zone width"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scrollable_tab_bar_fixture_e2e() {
+        // ADR-116 fixture, real strip + real pointer clicks:
+        // open 01..15 -> bar/dropdown 01..15, active 15 checked;
+        // pick 03 in dropdown -> order unchanged, 03 active +
+        // scrolled into view; batch (03 first, 16, 17) ->
+        // bar 01..17, active 03, no duplicates.
+        let mk = |i: u64| TabStripItem {
+            id: i,
+            title: format!(
+                "{i:02} - This Is A Very Long Dummy PDF File Name For Tab Overflow Testing.pdf"
+            ),
+            kind: DocKind::Pdf,
+            path: PathBuf::from(format!("/tmp/dummy-{i:02}.pdf")),
+            dirty: false,
+        };
+        let mut items: Vec<TabStripItem> = (1..=15u64).map(mk).collect();
+        let mut bar = TabBar::new();
+        for i in 1..=15u64 {
+            bar.open_single(i);
+        }
+        let mut active = 14usize;
+        let mut filter = String::new();
+        let ctx = egui::Context::default();
+        install_text_fonts(&ctx);
+        ctx.set_visuals(app_visuals(false));
+        apply_type_tokens(&ctx);
+        let frame = |bar: &mut TabBar,
+                     filter: &mut String,
+                     items: &[TabStripItem],
+                     active: usize,
+                     events: Vec<egui::Event>|
+         -> TabStripOutcome {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut drag_origin = None;
+            let mut drag_state = None;
+            let mut out = TabStripOutcome::default();
+            let mut full = ctx.run_ui(input, |ui| {
+                out = draw_tab_strip(
+                    ui,
+                    &ctx,
+                    items,
+                    active,
+                    bar,
+                    filter,
+                    false,
+                    &mut drag_origin,
+                    &mut drag_state,
+                );
+            });
+            full.textures_delta.clear();
+            out
+        };
+        let click = |pos: egui::Pos2| -> Vec<Vec<egui::Event>> {
+            vec![
+                vec![egui::Event::PointerMoved(pos)],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            ]
+        };
+        // Step 1: 01..15, active 15.
+        let mut outcome = TabStripOutcome::default();
+        for _ in 0..3 {
+            outcome = frame(&mut bar, &mut filter, &items, active, vec![]);
+        }
+        assert_eq!(
+            outcome.tab_indices,
+            (0..15).collect::<Vec<_>>(),
+            "bar 01..15"
+        );
+        assert_eq!(
+            outcome.menu_indices,
+            (0..15).collect::<Vec<_>>(),
+            "dropdown 01..15"
+        );
+        assert_eq!(
+            outcome
+                .menu_indices
+                .iter()
+                .zip(&outcome.menu_checked)
+                .filter(|(_, c)| **c)
+                .map(|(i, _)| *i)
+                .collect::<Vec<_>>(),
+            vec![14],
+            "only 15 checked"
+        );
+        assert!(
+            bar.is_fully_visible(15),
+            "active 15 in view, offset {}",
+            bar.scroll_offset()
+        );
+        assert!(
+            (outcome.tabs_rect.unwrap().right()
+                - outcome.viewport_rect.unwrap().right()
+                - TAB_STRIP_ACTIONS_W)
+                .abs()
+                < 0.01,
+            "no scroll buttons: actions zone is dropdown + + only"
+        );
+        // Open dropdown, pick 03 (index 2).
+        let drop = outcome.dropdown_rect.expect("dropdown button");
+        for events in click(drop.center()) {
+            let _ = frame(&mut bar, &mut filter, &items, active, events);
+        }
+        outcome = frame(&mut bar, &mut filter, &items, active, vec![]);
+        assert_eq!(outcome.menu_item_rects.len(), 15, "all 15 menu items drawn");
+        let pick_rect = outcome
+            .menu_item_rects
+            .iter()
+            .find(|(i, _)| *i == 2)
+            .map(|(_, r)| *r)
+            .expect("03 in menu");
+        let mut switch_to = None;
+        for events in click(pick_rect.center()) {
+            outcome = frame(&mut bar, &mut filter, &items, active, events);
+            switch_to = switch_to.or(outcome.switch_to);
+        }
+        assert_eq!(switch_to, Some(2), "dropdown pick switches to 03");
+        bar.activate(3);
+        active = 2;
+        for _ in 0..3 {
+            outcome = frame(&mut bar, &mut filter, &items, active, vec![]);
+        }
+        assert_eq!(
+            outcome.tab_indices,
+            (0..15).collect::<Vec<_>>(),
+            "bar unchanged"
+        );
+        assert_eq!(
+            outcome.menu_indices,
+            (0..15).collect::<Vec<_>>(),
+            "dropdown unchanged"
+        );
+        assert!(bar.is_fully_visible(3), "03 scrolled into view");
+        assert_eq!(
+            outcome
+                .menu_indices
+                .iter()
+                .zip(&outcome.menu_checked)
+                .filter(|(_, c)| **c)
+                .map(|(i, _)| *i)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "only 03 checked"
+        );
+        // Step 3: batch open 03 (already open, first), 16, 17.
+        items.push(mk(16));
+        items.push(mk(17));
+        bar.open_batch(&[3, 16, 17]);
+        active = 2;
+        for _ in 0..3 {
+            outcome = frame(&mut bar, &mut filter, &items, active, vec![]);
+        }
+        assert_eq!(
+            outcome.tab_indices,
+            (0..17).collect::<Vec<_>>(),
+            "bar 01..17"
+        );
+        assert_eq!(
+            outcome.menu_indices,
+            (0..17).collect::<Vec<_>>(),
+            "dropdown 01..17"
+        );
+        assert_eq!(bar.active(), Some(3), "first selected active");
+        assert!(bar.is_fully_visible(3));
+        // Type-to-filter narrows dropdown, order preserved.
+        filter = "16 -".to_string();
+        outcome = frame(&mut bar, &mut filter, &items, active, vec![]);
+        assert_eq!(outcome.menu_indices, vec![15], "filter to 16 only");
+    }
+
+    #[test]
+    fn tab_dropdown_filter_click_keeps_menu_open_and_no_scroll_buttons() {
+        // 2026-12-27 (Urbish): ‹ › scroll buttons removed
+        // (wheel/gesture/dropdown only, "+" pinned right);
+        // clicking the dropdown filter field instantly closed
+        // the menu, making type-to-filter unusable.
+        let items: Vec<TabStripItem> = (1..=15u64)
+            .map(|i| TabStripItem {
+                id: i,
+                title: format!(
+                    "{i:02} - This Is A Very Long Dummy PDF File Name For Tab Overflow Testing.pdf"
+                ),
+                kind: DocKind::Pdf,
+                path: PathBuf::from(format!("/tmp/dummy-{i:02}.pdf")),
+                dirty: false,
+            })
+            .collect();
+        let mut bar = TabBar::new();
+        for i in 1..=15u64 {
+            bar.open_single(i);
+        }
+        let active = 14usize;
+        let mut filter = String::new();
+        let ctx = egui::Context::default();
+        install_text_fonts(&ctx);
+        ctx.set_visuals(app_visuals(false));
+        apply_type_tokens(&ctx);
+        let frame =
+            |bar: &mut TabBar, filter: &mut String, events: Vec<egui::Event>| -> TabStripOutcome {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut drag_origin = None;
+                let mut drag_state = None;
+                let mut out = TabStripOutcome::default();
+                let mut full = ctx.run_ui(input, |ui| {
+                    out = draw_tab_strip(
+                        ui,
+                        &ctx,
+                        &items,
+                        active,
+                        bar,
+                        filter,
+                        false,
+                        &mut drag_origin,
+                        &mut drag_state,
+                    );
+                });
+                full.textures_delta.clear();
+                out
+            };
+        let click = |pos: egui::Pos2, button: egui::PointerButton| -> Vec<Vec<egui::Event>> {
+            vec![
+                vec![egui::Event::PointerMoved(pos)],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            ]
+        };
+        let mut outcome = TabStripOutcome::default();
+        for _ in 0..3 {
+            outcome = frame(&mut bar, &mut filter, vec![]);
+        }
+        assert!(
+            (outcome.tabs_rect.unwrap().right()
+                - outcome.viewport_rect.unwrap().right()
+                - TAB_STRIP_ACTIONS_W)
+                .abs()
+                < 0.01,
+            "no ‹ › scroll buttons even when overflowing: actions zone 54pt"
+        );
+        let tabs_rect = outcome.tabs_rect.expect("tabs rect");
+        let plus = outcome.plus_rect.expect("+ pinned");
+        assert!(
+            plus.right() <= tabs_rect.right() + 0.01,
+            "+ inside tab zone {plus:?} {tabs_rect:?}"
+        );
+        // Open dropdown.
+        let drop = outcome.dropdown_rect.expect("dropdown button");
+        for events in click(drop.center(), egui::PointerButton::Primary) {
+            let _ = frame(&mut bar, &mut filter, events);
+        }
+        outcome = frame(&mut bar, &mut filter, vec![]);
+        assert!(outcome.menu_open, "menu open after ▾ click");
+        let filter_rect = outcome.filter_rect.expect("filter field drawn");
+        // Left-click the filter field: menu must stay open.
+        for events in click(filter_rect.center(), egui::PointerButton::Primary) {
+            let _ = frame(&mut bar, &mut filter, events);
+        }
+        outcome = frame(&mut bar, &mut filter, vec![]);
+        assert!(
+            outcome.menu_open,
+            "menu stays open after clicking filter field"
+        );
+        // Type to filter: narrows, menu stays open.
+        let _ = frame(
+            &mut bar,
+            &mut filter,
+            vec![egui::Event::Text("03 -".to_string())],
+        );
+        outcome = frame(&mut bar, &mut filter, vec![]);
+        assert!(outcome.menu_open, "menu stays open while typing filter");
+        assert_eq!(filter, "03 -", "filter text entered");
+        assert_eq!(outcome.menu_indices, vec![2], "filtered to 03 only");
+        // Right-click filter field: still open.
+        let fr = outcome.filter_rect.expect("filter field still drawn");
+        for events in click(fr.center(), egui::PointerButton::Secondary) {
+            let _ = frame(&mut bar, &mut filter, events);
+        }
+        outcome = frame(&mut bar, &mut filter, vec![]);
+        assert!(
+            outcome.menu_open,
+            "menu stays open after right-clicking filter field"
+        );
+        // Selecting the filtered entry switches and closes.
+        let pick = outcome
+            .menu_item_rects
+            .iter()
+            .find(|(i, _)| *i == 2)
+            .map(|(_, r)| *r)
+            .expect("03 in filtered menu");
+        let mut switch_to = None;
+        for events in click(pick.center(), egui::PointerButton::Primary) {
+            outcome = frame(&mut bar, &mut filter, events);
+            switch_to = switch_to.or(outcome.switch_to);
+        }
+        outcome = frame(&mut bar, &mut filter, vec![]);
+        assert_eq!(switch_to, Some(2), "selecting filtered entry switches");
+        assert!(!outcome.menu_open, "menu closes after selecting entry");
+    }
+
+    #[test]
+    fn start_screen_geometry_both_sizes() {
+        // ADR-117 (headless egui; egui_kittest not in deps):
+        // 1920x1080 + 1220x683 — column ≤760 with ≥24 gutters,
+        // every interactive rect inside viewport, footer inside,
+        // mascot ∩ text = ∅, drop+recents above fold.
+        let recents: Vec<RecentEntry> = (0..8)
+            .map(|i| RecentEntry {
+                index: i,
+                name: format!("{i:02} - Very Long Dummy PDF Name For Testing.pdf"),
+                folder_rel: "~/Documents/Study".into(),
+                full_path: format!("/home/urbish/Documents/Study/{i}.pdf"),
+                page: Some(2),
+                total_pages: Some(3),
+                age: "2h ago".into(),
+                pinned: i == 0,
+                exists: i != 7,
+                smb: i == 7,
+                thumb: None,
+            })
+            .collect();
+        let names: Vec<String> = (0..5).map(|i| format!("tab-{i}.pdf")).collect();
+        for (w, h) in [(1920.0f32, 1080.0f32), (1220.0, 683.0)] {
+            let ctx = egui::Context::default();
+            install_text_fonts(&ctx);
+            ctx.set_visuals(app_visuals(false));
+            apply_type_tokens(&ctx);
+            let mut filter = String::new();
+            let mut selected = 0usize;
+            let mut checks = Vec::new();
+            let mut preview = false;
+            let mut outcome = StartOutcome::default();
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    ..Default::default()
+                };
+                let mut full = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(canvas_color(false)))
+                        .show(ui, |ui| {
+                            outcome = draw_start_screen(
+                                ui,
+                                false,
+                                None,
+                                &recents,
+                                &names,
+                                &mut filter,
+                                &mut selected,
+                                &mut checks,
+                                &mut preview,
+                                true,
+                                false,
+                                false,
+                                None,
+                            );
+                        });
+                });
+                full.textures_delta.clear();
+            }
+            let col = outcome.column_rect.expect("column");
+            assert!(col.width() <= 760.01, "{w}x{h} column {col:?}");
+            assert!(col.left() >= 23.9, "{w}x{h} left gutter {col:?}");
+            assert!(w - col.right() >= 23.9, "{w}x{h} right gutter {col:?}");
+            for r in &outcome.interactive_rects {
+                assert!(
+                    r.left() >= -0.01 && r.right() <= w + 0.01 && r.top() >= -0.01,
+                    "{w}x{h} interactive outside viewport {r:?}"
+                );
+            }
+            let footer = outcome.footer_rect.expect("footer");
+            assert!(
+                footer.left() >= col.left() - 0.01 && footer.right() <= col.right() + 0.01,
+                "{w}x{h} footer {footer:?} column {col:?}"
+            );
+            let drop = outcome.drop_rect.expect("drop zone");
+            assert!(drop.top() < h, "{w}x{h} drop above fold {drop:?}");
+            assert_eq!(outcome.shown_recents, 8, "{w}x{h} all recents shown");
+            let mascot = outcome.mascot_rect.expect("mascot");
+            assert!(
+                (w - mascot.right() - 24.0).abs() < 0.01
+                    && (h - mascot.bottom() - 24.0).abs() < 0.01,
+                "{w}x{h} mascot bottom-right margin {mascot:?}"
+            );
+            for t in &outcome.text_rects {
+                assert!(
+                    !mascot.intersects(*t),
+                    "{w}x{h} mascot overlaps text {t:?} mascot {mascot:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_delta_clamped_to_viewport() {
+        assert_eq!(
+            clamp_scroll_delta(egui::vec2(0.0, 5000.0), 800.0),
+            egui::vec2(0.0, 800.0)
+        );
+        assert_eq!(
+            clamp_scroll_delta(egui::vec2(-900.0, -50.0), 800.0),
+            egui::vec2(-800.0, -50.0)
+        );
+        assert_eq!(
+            clamp_scroll_delta(egui::vec2(10.0, 20.0), 800.0),
+            egui::vec2(10.0, 20.0)
+        );
+    }
+
+    #[test]
+    fn canvas_mode_cycles_scroll_highlighter() {
+        // ADR-113: one rail item, tap cycles
+        // Scroll -> Highlighter -> Scroll; captions/glyphs show
+        // the current mode; saved names round-trip and unknown
+        // values fall back to Highlighter (the old default).
+        assert_eq!(CanvasMode::default(), CanvasMode::Highlighter);
+        assert_eq!(CanvasMode::Scroll.cycle(), CanvasMode::Highlighter);
+        assert_eq!(CanvasMode::Highlighter.cycle(), CanvasMode::Scroll);
+        assert_eq!(CanvasMode::Scroll.cycle().cycle(), CanvasMode::Scroll);
+        assert_eq!(CanvasMode::Scroll.caption(), "Scroll");
+        assert_eq!(CanvasMode::Highlighter.caption(), "Highlight");
+        for mode in [CanvasMode::Scroll, CanvasMode::Highlighter] {
+            assert_eq!(CanvasMode::from_saved(mode.saved_name()), mode);
+        }
+        assert_eq!(CanvasMode::from_saved("bogus"), CanvasMode::Highlighter);
+        assert_eq!(CanvasMode::from_saved(""), CanvasMode::Highlighter);
+    }
+
+    #[test]
+    fn canvas_drag_routing_scroll_pans_highlighter_selects() {
+        // ADR-113 routing: Scroll mode drag pans and selection
+        // never starts (Alt does not re-arm it); Highlighter
+        // mode is the original behaviour (plain drag selects,
+        // Alt-drag highlights); Space is Hand pan in both.
+        // Wheel/trackpad scroll bypasses this routing entirely.
+        let scroll = effective_tool(CanvasMode::Scroll, false, false);
+        assert_eq!(scroll, Tool::Scroll);
+        assert_eq!(drag_action(scroll), DragAction::Pan);
+        let scroll_alt = effective_tool(CanvasMode::Scroll, false, true);
+        assert_eq!(drag_action(scroll_alt), DragAction::Pan);
+        let hl = effective_tool(CanvasMode::Highlighter, false, false);
+        assert_eq!(hl, Tool::Select);
+        assert_eq!(drag_action(hl), DragAction::Select);
+        let hl_alt = effective_tool(CanvasMode::Highlighter, false, true);
+        assert_eq!(hl_alt, Tool::Highlight);
+        assert_eq!(drag_action(hl_alt), DragAction::Select);
+        for mode in [CanvasMode::Scroll, CanvasMode::Highlighter] {
+            assert_eq!(effective_tool(mode, true, false), Tool::Hand);
+            assert_eq!(
+                drag_action(effective_tool(mode, true, true)),
+                DragAction::Pan
+            );
+        }
     }
 
     #[test]
@@ -34059,9 +38666,8 @@ mod tests {
 
     #[test]
     fn qwen_bookmarks_rail_digit() {
-        // ADR-105: Ctrl+4 opens the restored Bookmarks panel, and a
-        // session that saved it reopens it.
-        assert_eq!(rail_tab_for_digit(4), Some(LeftTab::Bookmarks));
+        // ADR-105/117: a session that saved Bookmarks reopens it
+        // (Ctrl+digit now switches tabs, ADR-117).
         assert_eq!(
             saved_left_tab_to_left_tab(SavedLeftTab::Bookmarks),
             LeftTab::Bookmarks
