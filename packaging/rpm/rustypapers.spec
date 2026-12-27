@@ -14,7 +14,7 @@
 %global __strip /bin/true
 
 Name:           rustypapers
-Version:        0.35.2
+Version:        0.36.0
 Release:        1%{?dist}
 Summary:        Minimal tabbed PDF, Markdown and text viewer
 
