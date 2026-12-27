@@ -16,12 +16,37 @@ pub struct PinRecord {
     pub id: u64,
     /// PDF file name (for the caption), not a path.
     pub source: String,
+    /// Canonical document path (ADR-121). Empty in legacy
+    /// filename-only records; those still match by `source`.
+    #[serde(default)]
+    pub source_path: String,
     /// 0-based page the crop came from.
     pub page: usize,
+    /// Crop rect in page points [x, y, w, h]; None in legacy records.
+    #[serde(default)]
+    pub rect: Option<[f64; 4]>,
+    /// Unix seconds when pinned; 0 in legacy records.
+    #[serde(default)]
+    pub created_at: u64,
     pub w: u32,
     pub h: u32,
     /// PNG file name inside `pins_dir()`.
     pub png: String,
+}
+
+/// Pins belonging to one document: exact canonical-path match,
+/// plus legacy filename-only records matching the file name.
+pub fn pins_for_doc<'a>(
+    records: &'a [PinRecord],
+    canonical_path: &str,
+    file_name: &str,
+) -> Vec<&'a PinRecord> {
+    records
+        .iter()
+        .filter(|r| {
+            r.source_path == canonical_path || (r.source_path.is_empty() && r.source == file_name)
+        })
+        .collect()
 }
 
 pub fn pins_dir() -> PathBuf {
@@ -93,9 +118,37 @@ pub fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Result<(), Str
             }
         }
     }
-    let mut f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    surf.write_to_png(&mut f)
-        .map_err(|e| format!("png write: {e:?}"))
+    let bytes = png_bytes_from_surface(&surf)?;
+    std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+}
+
+/// ADR-122 C1b: encode an RGBA buffer to PNG bytes in memory
+/// (clip export + tests), same cairo path as `write_png`.
+pub fn png_bytes(w: usize, h: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32)
+        .map_err(|e| format!("cairo surface: {e:?}"))?;
+    let stride = surf.stride() as usize;
+    {
+        let mut data = surf.data().map_err(|e| format!("cairo data: {e:?}"))?;
+        for row in 0..h {
+            for col in 0..w {
+                let s = (row * w + col) * 4;
+                let d = row * stride + col * 4;
+                data[d] = rgba[s + 2];
+                data[d + 1] = rgba[s + 1];
+                data[d + 2] = rgba[s];
+                data[d + 3] = rgba[s + 3];
+            }
+        }
+    }
+    png_bytes_from_surface(&surf)
+}
+
+fn png_bytes_from_surface(surf: &cairo::ImageSurface) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    surf.write_to_png(&mut out)
+        .map_err(|e| format!("png write: {e:?}"))?;
+    Ok(out)
 }
 
 /// Read a PNG written by `write_png` back to `(w, h, RGBA)`.
@@ -167,13 +220,36 @@ mod tests {
         let recs = vec![PinRecord {
             id: 7,
             source: "a.pdf".into(),
+            source_path: "/docs/a.pdf".into(),
             page: 3,
+            rect: Some([1.0, 2.0, 30.0, 40.0]),
+            created_at: 1_700_000_000,
             w: 10,
             h: 20,
             png: "7.png".into(),
         }];
         save_records(&dir, &recs).unwrap();
         assert_eq!(load_records(&dir), recs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_b2_old_filename_only_index_migrates() {
+        let dir = std::env::temp_dir().join(format!("pv-pins-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.json"),
+            br#"[{"id":1,"source":"a.pdf","page":0,"w":5,"h":6,"png":"1.png"}]"#,
+        )
+        .unwrap();
+        let recs = load_records(&dir);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].source_path, "");
+        assert_eq!(recs[0].rect, None);
+        assert_eq!(recs[0].created_at, 0);
+        // Filename-only legacy pin still belongs to its document.
+        assert_eq!(pins_for_doc(&recs, "/docs/a.pdf", "a.pdf").len(), 1);
+        assert_eq!(pins_for_doc(&recs, "/docs/b.pdf", "b.pdf").len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
