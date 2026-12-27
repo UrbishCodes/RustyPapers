@@ -25,6 +25,7 @@
 use crate::jsonfile::{self, LoadOutcome};
 use crate::pathkey;
 use crate::pdf::Rect;
+use crate::pins::PinRecord;
 use crate::store::data_dir;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -63,6 +64,7 @@ pub enum AnnotationKind {
     #[default]
     Highlight,
     Underline,
+    FreeText,
 }
 
 impl AnnotationKind {
@@ -70,6 +72,7 @@ impl AnnotationKind {
         match self {
             AnnotationKind::Highlight => "Highlight",
             AnnotationKind::Underline => "Underline",
+            AnnotationKind::FreeText => "Free-text note",
         }
     }
 }
@@ -80,6 +83,7 @@ impl FromStr for AnnotationKind {
         match s {
             "Highlight" => Ok(AnnotationKind::Highlight),
             "Underline" => Ok(AnnotationKind::Underline),
+            "FreeText" => Ok(AnnotationKind::FreeText),
             _ => Err(()),
         }
     }
@@ -364,7 +368,8 @@ impl TryFrom<StoredHighlight> for Highlight {
             // list, where next_id could not advance past it.
             return Err(());
         }
-        if s.end <= s.start {
+        let kind = AnnotationKind::from_str(&s.kind).unwrap_or_default();
+        if s.end < s.start || (s.end == s.start && kind != AnnotationKind::FreeText) {
             return Err(());
         }
         Ok(Highlight {
@@ -373,7 +378,7 @@ impl TryFrom<StoredHighlight> for Highlight {
             start: s.start,
             end: s.end,
             color,
-            kind: AnnotationKind::from_str(&s.kind).unwrap_or_default(),
+            kind,
             note: s.note,
             snippet: s.snippet,
         })
@@ -540,7 +545,13 @@ pub fn export_markdown(doc_name: &str, date: &str, highlights: &[Highlight]) -> 
         return out;
     }
     for h in &sorted {
-        if h.kind == AnnotationKind::Underline {
+        if h.kind == AnnotationKind::FreeText {
+            out.push_str(&format!(
+                "\n## p. {} \u{2014} Free-text note \u{b7} {}\n",
+                h.page + 1,
+                h.color.label()
+            ));
+        } else if h.kind == AnnotationKind::Underline {
             out.push_str(&format!(
                 "\n## p. {} — Underline · {}\n",
                 h.page + 1,
@@ -567,6 +578,52 @@ pub fn export_markdown(doc_name: &str, date: &str, highlights: &[Highlight]) -> 
         out.push_str(&format!(
             "\n{}\n",
             crate::app::format_page_reference(doc_name, h.page + 1)
+        ));
+    }
+    out
+}
+
+/// Unified export (ADR-121): highlights/underlines/notes plus
+/// this document's figure pins, one Markdown file. Pins carry
+/// page, source identity, crop rect and timestamp; the PNG file
+/// name is listed so the image can be found in the pins folder.
+pub fn export_markdown_unified(
+    doc_name: &str,
+    date: &str,
+    highlights: &[Highlight],
+    pins: &[&PinRecord],
+) -> String {
+    if pins.is_empty() {
+        return export_markdown(doc_name, date, highlights);
+    }
+    let mut out = export_markdown(doc_name, date, highlights);
+    if highlights.is_empty() {
+        // Replace the empty-annotations body: pins follow.
+        out = format!("# Notes \u{2014} {doc_name}\n\nExported {date} \u{00b7} 0 annotations\n");
+    }
+    out.push_str(&format!("\n# Figure pins ({})\n", pins.len()));
+    let mut sorted: Vec<&&PinRecord> = pins.iter().collect();
+    sorted.sort_by_key(|r| (r.page, r.id));
+    for r in sorted {
+        out.push_str(&format!("\n## p. {} \u{2014} Figure pin\n", r.page + 1));
+        let identity = if r.source_path.is_empty() {
+            r.source.clone()
+        } else {
+            r.source_path.clone()
+        };
+        out.push_str(&format!("\nSource: {identity}\n"));
+        if let Some([x, y, w, h]) = r.rect {
+            out.push_str(&format!(
+                "\nCrop (page pt): x={x:.1} y={y:.1} w={w:.1} h={h:.1}\n"
+            ));
+        }
+        if r.created_at > 0 {
+            out.push_str(&format!("\nPinned: {} (unix)\n", r.created_at));
+        }
+        out.push_str(&format!("\nImage: {}\n", r.png));
+        out.push_str(&format!(
+            "\n{}\n",
+            crate::app::format_page_reference(doc_name, r.page + 1)
         ));
     }
     out
@@ -920,6 +977,32 @@ mod tests {
     }
 
     #[test]
+    fn batch_b2_unified_export_includes_pins_and_notes() {
+        let mut h = hl(1, 0, 0, 5);
+        h.note = "remember".into();
+        let pin = PinRecord {
+            id: 2,
+            source: "a.pdf".into(),
+            source_path: "/docs/a.pdf".into(),
+            page: 4,
+            rect: Some([1.0, 2.0, 30.0, 40.0]),
+            created_at: 1_700_000_000,
+            w: 10,
+            h: 20,
+            png: "2.png".into(),
+        };
+        let md = export_markdown_unified("a", "2026-12-27", &[h], &[&pin]);
+        assert!(md.contains("Note: remember"), "{md}");
+        assert!(md.contains("# Figure pins (1)"), "{md}");
+        assert!(md.contains("Source: /docs/a.pdf"), "{md}");
+        assert!(md.contains("Image: 2.png"), "{md}");
+        // Pins-only export is not the empty body.
+        let md2 = export_markdown_unified("a", "2026-12-27", &[], &[&pin]);
+        assert!(md2.contains("# Figure pins (1)"), "{md2}");
+        assert!(!md2.contains("No annotations"), "{md2}");
+    }
+
+    #[test]
     fn export_filename_is_stem_notes_md() {
         assert_eq!(
             export_filename("CDC-complete notes"),
@@ -1106,5 +1189,29 @@ mod tests {
         });
         let _ = std::fs::remove_file(&doc);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c3_free_text_roundtrip_export() {
+        let dir = tmp_dir("free-text");
+        let doc = dir.join("doc.pdf");
+        let h = Highlight {
+            id: 1,
+            page: 2,
+            start: 0,
+            end: 0,
+            color: HighlightColor::Sky,
+            kind: AnnotationKind::FreeText,
+            note: "remember this".into(),
+            snippet: String::new(),
+        };
+        save_for(&doc, &[h]).unwrap();
+        let back = load_for(&doc);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].kind, AnnotationKind::FreeText);
+        assert_eq!(back[0].color, HighlightColor::Sky);
+        let md = export_markdown("doc", "2026-12-27", &back);
+        assert!(md.contains("Free-text note"), "{md}");
+        assert!(md.contains("remember this"));
     }
 }
