@@ -48,7 +48,7 @@ at once.
   pane carries an accent ring (no title header — tabs already
   name each PDF). Entering split restores each PDF's remembered
   split zoom; leaving restores the active PDF's single zoom.
-- **Floating find bar** — `Ctrl+F` / `/` searches the active
+- **Docked find bar** — `Ctrl+F` / `/` searches the active
   document from a compact browser-style bar at the bottom of
   the window that never shifts the layout (split panes stay
   put, pane clicks never dismiss it). Typing never searches
@@ -93,8 +93,16 @@ at once.
   outline, recents), `w`/`p` fit width/page, `[`/`]` page keys,
   `Ctrl+G` go-to, `Ctrl+P` print, `Ctrl+,` Settings, `Ctrl+/`
   shortcut list generated from the one binding table.
-- **Study tools** — one-click OCR for scanned PDFs, glossary-
-  expanded search, figure pins (`Alt+K`), and zoom to 800%.
+- **Page operations** — rotate, delete, extract, reorder,
+  merge and split pages, always writing a new file; the
+  original is never modified.
+- **Region clip** — `Alt+Shift+K`, drag over a page to copy
+  the region as an image and save it as PNG.
+- **Study tools** — glossary-expanded search (including
+  across all open documents), figure pins (`Alt+K`) with
+  unified export of highlights, notes and pins, free-text
+  notes, per-document undo, and zoom to 800%. Rail panels
+  switch with `Alt+1`..`Alt+4`; `Ctrl+1`..`Ctrl+9` switch tabs.
 - **Rusty the crab** — a logo-true procedural mascot pet (no
   sprites) who docks at the bottom centre or sidebar, peeks when
   idle, crab-walks sideways as you scroll, reacts to search,
@@ -115,35 +123,35 @@ RustyPapers as default in your system settings if you want it.
 **AppImage** (any distro, Poppler bundled):
 
 ```sh
-chmod +x RustyPapers-0.35.2-x86_64.AppImage
-./RustyPapers-0.35.2-x86_64.AppImage [file.pdf ...]
+chmod +x RustyPapers-0.36.0-x86_64.AppImage
+./RustyPapers-0.36.0-x86_64.AppImage [file.pdf ...]
 ```
 
 **Debian / Ubuntu** (`.deb`):
 
 ```sh
-sudo apt install ./rustypapers_0.35.2_amd64.deb
+sudo apt install ./rustypapers_0.36.0_amd64.deb
 ```
 
 **Arch / CachyOS** (`.pkg.tar.zst`, or build from
 `packaging/arch/PKGBUILD`):
 
 ```sh
-sudo pacman -U rustypapers-bin-0.35.2-1-x86_64.pkg.tar.zst
+sudo pacman -U rustypapers-bin-0.36.0-1-x86_64.pkg.tar.zst
 ```
 
 **Fedora / RHEL** (`.rpm`):
 
 ```sh
-sudo dnf install ./rustypapers-0.35.2-1.x86_64.rpm
+sudo dnf install ./rustypapers-0.36.0-1.x86_64.rpm
 ```
 
 **Tarball** (per-user install, no sudo — binary, app-grid entry
 and icons into `~/.local`):
 
 ```sh
-tar -xzf rustypapers-0.35.2-x86_64.tar.gz
-cd rustypapers-0.35.2-x86_64 && ./install.sh
+tar -xzf rustypapers-0.36.0-x86_64.tar.gz
+cd rustypapers-0.36.0-x86_64 && ./install.sh
 ```
 
 The `.deb`, Arch, RPM and tarball builds use your system's
