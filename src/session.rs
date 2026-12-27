@@ -339,6 +339,9 @@ pub struct SavedTab {
     pub path: String,
     /// 0-based page index.
     pub page: usize,
+    /// Total pages when last saved (ADR-117 progress p.x/y).
+    #[serde(default)]
+    pub n_pages: usize,
     pub zoom: SavedZoom,
     /// View rotation, quarter-turns clockwise (ADR-016). Defaults to
     /// 0 for session files written before TASK-026 (serde default),
@@ -391,6 +394,7 @@ impl Default for SavedTab {
         SavedTab {
             path: String::new(),
             page: 0,
+            n_pages: 0,
             zoom: SavedZoom::default(),
             rotation: 0,
             scroll_frac: 0.0,
@@ -416,13 +420,13 @@ pub struct Session {
     pub active: usize,
     #[serde(default)]
     pub recent: Vec<String>,
-    /// Left-rail width in points (ADR-021). eframe's own persistence
+    /// Left side-panel width (pt) in points (ADR-021). eframe's own persistence
     /// is OFF in this build (the `persistence` feature is not in
     /// eframe 0.38's default features, and no storage file exists),
     /// so the rail reset to `default_size(170.0)` on every launch
     /// before this field — a resized rail never survived a restart.
     /// 0.0 (or an old file without the key) means "never saved":
-    /// the accessor reports the 170.0 default instead.
+    /// the accessor reports the 240.0 pt default instead.
     #[serde(default)]
     pub rail_width: f32,
     /// Dark mode (ADR-026): the whole app — chrome + inverted pages
@@ -490,6 +494,28 @@ pub struct Session {
     /// that never zoomed stays byte-identical to the old format.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zoom_memory: Vec<SavedZoomMemoryEntry>,
+    /// Canvas mode (ADR-113): "scroll" (touch/mouse drag pans the
+    /// page, no text selection) or "highlighter" (the original
+    /// selection/highlight drag). Stored as a string like
+    /// `highlight_color` so an unknown future value falls back in
+    /// the UI layer; old files default to "highlighter", the
+    /// behaviour they were written under.
+    #[serde(default = "default_canvas_mode")]
+    pub canvas_mode: String,
+    /// ADR-116: open new files in a background tab.
+    #[serde(default)]
+    pub open_in_background: bool,
+    /// ADR-116: inactive tabs drop text/layout caches too
+    /// (textures always release; Poppler docs stay open).
+    #[serde(default)]
+    pub lazy_reopen: bool,
+    /// ADR-117: pinned recents (identity strings), shown first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_recents: Vec<String>,
+}
+
+fn default_canvas_mode() -> String {
+    "highlighter".to_string()
 }
 
 impl Default for Session {
@@ -512,6 +538,10 @@ impl Default for Session {
             mascot_bottom_migrated: true,
             mascot_peek: true,
             zoom_memory: Vec::new(),
+            canvas_mode: default_canvas_mode(),
+            open_in_background: false,
+            lazy_reopen: false,
+            pinned_recents: Vec::new(),
         }
     }
 }
@@ -619,6 +649,20 @@ impl SessionStore {
         self.save()
     }
 
+    pub fn pinned_recents(&self) -> &[String] {
+        &self.session.pinned_recents
+    }
+
+    pub fn toggle_pin_recent(&mut self, path: &Path) -> io::Result<()> {
+        let canon = pathkey::identity(path);
+        if let Some(i) = self.session.pinned_recents.iter().position(|p| p == &canon) {
+            self.session.pinned_recents.remove(i);
+        } else {
+            self.session.pinned_recents.push(canon);
+        }
+        self.save()
+    }
+
     /// Remove a path from the recent list (if present) and persist.
     /// The password self-test uses this to undo opening its throwaway
     /// protected test PDF, so the recent list still holds exactly the
@@ -666,8 +710,8 @@ impl SessionStore {
         self.session.zoom_memory = clean_zoom_memory(entries);
     }
 
-    /// Left-rail width to lay the panel out at (ADR-021): the saved
-    /// width, or the 170.0 default when nothing was ever saved (0.0)
+    /// Left side-panel width (pt) to lay the panel out at (ADR-021): the saved
+    /// width, or the 240.0 pt default when nothing was ever saved (0.0)
     /// or the file predates the field.
     pub fn rail_width(&self) -> f32 {
         if self.session.rail_width > 0.0 {
@@ -736,6 +780,22 @@ impl SessionStore {
     pub fn set_sidebar_collapsed(&mut self, collapsed: bool) -> io::Result<()> {
         if self.session.sidebar_collapsed != collapsed {
             self.session.sidebar_collapsed = collapsed;
+            return self.save();
+        }
+        Ok(())
+    }
+
+    /// Saved canvas mode name (ADR-113): "scroll" or
+    /// "highlighter" (anything else falls back in the UI layer).
+    pub fn canvas_mode(&self) -> &str {
+        &self.session.canvas_mode
+    }
+
+    /// Record a canvas-mode change, persisted on change like the
+    /// other session toggles, so a relaunch restores the mode.
+    pub fn set_canvas_mode(&mut self, mode: &str) -> io::Result<()> {
+        if self.session.canvas_mode != mode {
+            self.session.canvas_mode = mode.to_string();
             return self.save();
         }
         Ok(())
@@ -824,6 +884,30 @@ impl SessionStore {
         Ok(())
     }
 
+    pub fn open_in_background(&self) -> bool {
+        self.session.open_in_background
+    }
+
+    pub fn set_open_in_background(&mut self, on: bool) -> io::Result<()> {
+        if self.session.open_in_background != on {
+            self.session.open_in_background = on;
+            return self.save();
+        }
+        Ok(())
+    }
+
+    pub fn lazy_reopen(&self) -> bool {
+        self.session.lazy_reopen
+    }
+
+    pub fn set_lazy_reopen(&mut self, on: bool) -> io::Result<()> {
+        if self.session.lazy_reopen != on {
+            self.session.lazy_reopen = on;
+            return self.save();
+        }
+        Ok(())
+    }
+
     /// Rusty placement, sanitised (non-finite free coordinates
     /// restore docked to the sidebar).
     pub fn mascot_placement(&self) -> SavedMascotPlacement {
@@ -884,6 +968,7 @@ mod tests {
                 SavedTab {
                     path: "/tmp/a.pdf".to_string(),
                     page: 9,
+                    n_pages: 42,
                     zoom: SavedZoom::Fixed(150.0),
                     rotation: 0,
                     scroll_frac: 0.5,
@@ -930,6 +1015,10 @@ mod tests {
                 single: Some(SavedZoom::Fixed(200.0)),
                 split: Some(SavedZoom::Fixed(90.0)),
             }],
+            canvas_mode: "scroll".to_string(),
+            open_in_background: true,
+            lazy_reopen: true,
+            pinned_recents: Vec::new(),
         }
     }
 
@@ -1140,6 +1229,26 @@ mod tests {
         .unwrap();
         let old = SessionStore::load_at(path2.clone());
         assert_eq!(old.session.tabs[0].rotation, 0);
+        let _ = std::fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn canvas_mode_round_trips_and_defaults_to_highlighter() {
+        // ADR-113: the Scroll/Highlighter mode persists across
+        // relaunch; a session file from before the field existed
+        // defaults to "highlighter" (the behaviour it was
+        // written under).
+        let path = tmp_path("canvas-mode");
+        let mut store = SessionStore::load_at(path.clone());
+        assert_eq!(store.canvas_mode(), "highlighter");
+        store.set_canvas_mode("scroll").unwrap();
+        let reloaded = SessionStore::load_at(path.clone());
+        assert_eq!(reloaded.canvas_mode(), "scroll");
+        let _ = std::fs::remove_file(&path);
+        let path2 = tmp_path("canvas-mode-old");
+        std::fs::write(&path2, r#"{"tabs": []}"#).unwrap();
+        let old = SessionStore::load_at(path2.clone());
+        assert_eq!(old.canvas_mode(), "highlighter");
         let _ = std::fs::remove_file(&path2);
     }
 
