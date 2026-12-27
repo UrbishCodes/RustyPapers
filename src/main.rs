@@ -35,6 +35,7 @@ enum Cli {
         out: PathBuf,
     },
     Help,
+    BenchScroll(PathBuf),
 }
 
 fn parse_cli(args: &[OsString]) -> Result<Cli, String> {
@@ -57,6 +58,16 @@ fn parse_cli(args: &[OsString]) -> Result<Cli, String> {
                     return Err("only one action flag may be given".to_string());
                 }
                 action = Some(Cli::Help);
+            }
+            Some("--bench-scroll") => {
+                if action.is_some() {
+                    return Err("only one action flag may be given".to_string());
+                }
+                let pdf = args
+                    .get(i + 1)
+                    .ok_or_else(|| "usage: rustypapers --bench-scroll <file.pdf>".to_string())?;
+                action = Some(Cli::BenchScroll(PathBuf::from(pdf)));
+                i += 1;
             }
             Some("--pages") => {
                 if action.is_some() {
@@ -144,6 +155,12 @@ fn main() {
             dpi,
             out,
         } => std::process::exit(dump_page(&path, &page, &dpi, &out)),
+        Cli::BenchScroll(p) => {
+            // ADR-115: bench mode via env (app reads it), CSV
+            // path from RUSTYPAPERS_BENCH_OUT or default.
+            std::env::set_var("RUSTYPAPERS_BENCH_SCROLL", "1");
+            vec![p]
+        }
         Cli::Open(files) => files,
     };
 
@@ -168,12 +185,18 @@ fn main() {
         }
     };
 
+    let bench = std::env::var_os("RUSTYPAPERS_BENCH_SCROLL").is_some();
     let mut viewport = egui::ViewportBuilder::default()
         // ADR-069/072: no OS title bar — the tab strip is the
         // title bar. Default window 1280x840 (was 1150x780).
-        .with_inner_size([1280.0, 840.0])
+        .with_inner_size(if bench {
+            [1536.0, 864.0]
+        } else {
+            [1280.0, 840.0]
+        })
         .with_min_inner_size([700.0, 450.0])
         .with_decorations(false)
+        .with_transparent(false)
         .with_title("RustyPapers")
         // Match rustypapers.desktop so GNOME/Wayland associates the
         // window with the installed entry (and its icon) instead of
